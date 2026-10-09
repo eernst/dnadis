@@ -360,7 +360,7 @@ Aggregated synteny chains (macro-blocks). Each row represents one collinear chai
 
 ## rearrangements.tsv
 
-Candidate structural rearrangements found in phase 12 from `macro_blocks.tsv`, for every contig with an assigned reference. The file is written only when there is at least one call. Each row is one call. A contig can have several rows for the same partner reference: one for each separate run of blocks to that reference.
+Candidate structural rearrangements found in phase 12 from `macro_blocks.tsv`, for every contig with an assigned reference. The file is written only when there is at least one call. Each row is one call; the last eight columns are filled for `fusion` rows only. A contig can have several rows for the same partner reference: one for each separate run of blocks to that reference.
 
 | Column | Type | Description |
 |--------|------|-------------|
@@ -376,6 +376,13 @@ Candidate structural rearrangements found in phase 12 from `macro_blocks.tsv`, f
 | `confidence` | string | `high`, `medium` or `low` (below) |
 | `evidence` | string | Short description; says when the partner reference has several runs on the contig; for fusions, the junction and each side's span, reference positions and why it counts (chromosome-scale, joins at a chromosome end) |
 | `misassembly_mimic` | string | Assembly errors that produce the same pattern |
+| `junction_start`, `junction_end` | int | Query interval between the two reference arms (equal-ish when arms abut) |
+| `depth_flank_ratio` | float | min/max of left and right flank median depth (≈1 = symmetric) |
+| `depth_junction_ratio` | float | Junction median depth ÷ mean flank depth (≈1 supports a real fusion) |
+| `depth_junction_cv` | float | Coefficient of variation of junction-zone depth |
+| `fusion_call` | string | `biological_fusion`, `assembly_artifact`, or `inconclusive` |
+| `fusion_confidence` | string | `high`, `medium`, or `low` |
+| `evidence_codes` | string | Comma-separated evidence lines supporting the call: `Aln` (arms abut / gap), `Depth`, `Split` (spanning vs clipped reads) |
 
 **Runs.** Blocks to one off-target reference (translocations), and consecutive inverted blocks on the assigned reference (inversions), are grouped into runs along the contig, and each run is gated and scored on its own. Fusions are built from the same runs (below).
 
@@ -417,6 +424,10 @@ A translocation run must cover ≥ 50 kb of the contig with ≥ 10 kb aligned (`
 - Other translocations are `medium` above 1 Mb and `low` otherwise. In protein mode, translocations and fusions with a homeolog partner are `low` (see *Protein mode*).
 - Fusions are `high` when both sides span > 1 Mb of the contig, and `low` otherwise. A sub-Mb piece of another chromosome's end at a contig end can also be a small terminal translocation, or subtelomeric sequence that several chromosome ends share. In protein mode a homeolog partner is `low`, as for translocations.
 - Fissions (one reference split across contigs that together cover ≥ 50% of it, none covering > 90%) are scored like reciprocal calls when the contigs cover > 80% of the reference, and like other translocations otherwise.
+
+## fusion_junctions.tsv
+
+Written when at least one fusion junction is scored. One row per junction with arm references and spans, per-zone median depths (`depth_left_median`, `depth_junction_median`, `depth_right_median`), ratios and CVs, `depth_verdict` (`uniform`, `drop`, `spike`, `discontinuous`, `asymmetric`, `insufficient_depth`), `aln_gap_bp` and `aln_verdict` (`abutting`, `gapped`, `overlapping`), `clip_spanning`/`clip_clipped` read counts (empty without `--fusion-split-reads`), and the final `fusion_call`, `fusion_confidence`, `evidence_codes`.
 
 ---
 
