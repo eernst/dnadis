@@ -106,8 +106,7 @@ def _identify_parser(sub) -> None:
                    help="a junction whose two sides are both aligned over less than this "
                         "fraction of their extent is reviewed, not broken")
     g.add_argument("--max-insert-bp", type=int, default=d.max_insert_bp,
-                   help="a run between two runs of one chromosome that is shorter on the "
-                        "contig (or, when sparse, has fewer aligned bp) is an insertion, "
+                   help="a shorter run between two runs of one chromosome is an insertion, "
                         "not a misjoin")
     g = p.add_argument_group("telomeres")
     g.add_argument("--telomere-motif", default=d.telomere_motif,

@@ -361,23 +361,6 @@ def test_short_run_between_one_chromosome_is_an_insertion():
     assert [x.action for x in (a, b)] == ["break", "break"]
 
 
-def test_short_insert_by_aligned_bp():
-    # 90 kb aligned in blocks spread over 2 Mb of satellite
-    a = _call("c", 1, "chr1A", "chr6A", (0, 1_300_000), (2_900_000, 4_900_000))
-    b = _call("c", 2, "chr6A", "chr1A", (2_900_000, 4_900_000), (5_100_000, 9_000_000))
-    a.junction.right.aligned_bp = 90_000
-    idf.mark_short_inserts([a, b], 300_000, 0.1)
-    assert [(x.call, x.action) for x in (a, b)] == [("insertion", "review")] * 2
-    # a segment aligned over a tenth or more of its extent, or with more
-    # aligned bp, is not an insertion
-    for aligned in (220_000, 1_500_000):
-        a = _call("c", 1, "chr1A", "chr6A", (0, 1_300_000), (2_900_000, 4_900_000))
-        b = _call("c", 2, "chr6A", "chr1A", (2_900_000, 4_900_000), (5_100_000, 9_000_000))
-        a.junction.right.aligned_bp = aligned
-        idf.mark_short_inserts([a, b], 300_000, 0.1)
-        assert [x.call for x in (a, b)] == ["misjoin"] * 2
-
-
 def _sister(tmp_path, name, contigs, lengths):
     s = sis.SisterAssembly(name, tmp_path / f"{name}.fa")
     for cname, ref, sg, group, length in contigs:
