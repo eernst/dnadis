@@ -52,9 +52,9 @@ raises a ``misjoin`` or ``repeat_misjoin`` call to high confidence and is
 flagged ``interstitial_telomere``; other calls keep their action (a
 sister-supported join of chromosome ends is a fusion shared with sisters).
 
-A short run of another chromosome (contig extent or aligned bp under
-``max_insert_bp``: a few aligned blocks can spread over Mb of satellite)
-between two runs of one chromosome gives two junctions; a break at either
+A short run of another chromosome (contig extent under ``max_insert_bp``,
+or aligned bp under it in a sparse run: a few blocks spread through a knob
+or satellite array) between two runs of one chromosome gives two junctions; a break at either
 would cut that chromosome, so a ``misjoin`` call there becomes
 ``insertion`` (review, flag ``short_insert``), unless the break is at a
 scaffold gap.  A run within the other side's extent on the contig (flag
@@ -333,18 +333,23 @@ def _side_density(s) -> float:
     return s.aligned_bp / max(1, s.qend - s.qstart)
 
 
-def mark_short_inserts(calls: Sequence[JunctionCall], max_bp: int) -> None:
-    """Turn misjoin calls around a short run between two runs of one chromosome
-    into insertions (*calls*: the junctions in contig order).  A run is short
-    when its extent or its aligned bp is under *max_bp* (blocks scattered
-    through a satellite array spread a short run over Mb).  Breaks at
-    scaffold gaps are kept: cutting both gaps lifts a scaffolded contig out."""
+def _short_run(s, max_bp: int, min_density: float) -> bool:
+    """Under *max_bp* on the contig, or a sparse run (aligned over less than
+    *min_density* of its extent: blocks scattered through a knob or
+    satellite array) with under *max_bp* aligned."""
+    return s.qend - s.qstart < max_bp or (s.aligned_bp < max_bp and _side_density(s) < min_density)
+
+
+def mark_short_inserts(calls: Sequence[JunctionCall], max_bp: int, min_density: float = 0.0) -> None:
+    """Turn misjoin calls around a short run (``_short_run``) between two runs
+    of one chromosome into insertions (*calls*: the junctions in contig
+    order).  Breaks at scaffold gaps are kept: cutting both gaps lifts a
+    scaffolded contig out."""
     for a, b in zip(calls, calls[1:]):
         ja, jb = a.junction, b.junction
-        mid = ja.right
         if (ja.contig != jb.contig or jb.index != ja.index + 1
                 or ja.left.ref_id != jb.right.ref_id
-                or min(mid.qend - mid.qstart, mid.aligned_bp) >= max_bp):
+                or not _short_run(ja.right, max_bp, min_density)):
             continue
         for jc in (a, b):
             if jc.call in ("misjoin", "repeat_misjoin") and "scaffold_gap" not in jc.flags:
@@ -882,7 +887,7 @@ def identify(
             mark_tandem(jc, seqs.get((name, j.contig)), params.reads)
             mark_telomere(jc, seqs.get((name, j.contig)), params)
             calls.append(jc)
-        mark_short_inserts(calls, params.max_insert_bp)
+        mark_short_inserts(calls, params.max_insert_bp, params.min_side_density)
         for jc in calls:
             j = jc.junction
             if bam is not None:
