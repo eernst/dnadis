@@ -943,6 +943,11 @@ _MIN_SUBGENOME_SEPARATION = 3.0
 # contig aligns, so genuine sets overlap there (D 1.3-6.2), and paired
 # validation alone has not split a single genome on that score.
 _MIN_SUBGENOME_SEPARATION_COVERAGE_SCORE = 0.0
+# Smallest cluster width used in the separation test.  A GMM component fitted
+# to a few identical scores has a width near 0 (the EM floor is 1e-8), which
+# would make D huge whatever the other cluster looks like; sets of real
+# chromosomes have widths of 0.002 or more in gap-compressed identity.
+_MIN_CLUSTER_STD = 0.002
 
 
 def _cluster_separation(sorted_means: List[float], sorted_stds: List[float]) -> float:
@@ -951,14 +956,15 @@ def _cluster_separation(sorted_means: List[float], sorted_stds: List[float]) -> 
     D = sqrt(2) * |m1 - m2| / sqrt(s1^2 + s2^2).  It scales the gap between
     means by the clusters' widths, so two tight clusters a small identity gap
     apart are separated, and a narrow cluster beside a wide one with nearly
-    the same mean is not.
+    the same mean is not.  Widths below ``_MIN_CLUSTER_STD`` count as that.
     """
     d_min = math.inf
     for (m1, s1), (m2, s2) in zip(zip(sorted_means, sorted_stds),
                                   zip(sorted_means[1:], sorted_stds[1:])):
+        s1, s2 = max(s1, _MIN_CLUSTER_STD), max(s2, _MIN_CLUSTER_STD)
         spread = math.sqrt(s1 * s1 + s2 * s2)
         gap = abs(m1 - m2)
-        d = math.sqrt(2) * gap / spread if spread > 0 else (math.inf if gap > 0 else 0.0)
+        d = math.sqrt(2) * gap / spread
         d_min = min(d_min, d)
     return d_min
 
@@ -1081,7 +1087,7 @@ def _select_subgenome_k(
         if d < min_separation:
             logger.info(
                 f"Subgenome clustering ({label}): k={k} passes paired validation but its "
-                f"clusters overlap (Ashman's D={d:.2f} < {min_separation:g}); not split"
+                f"clusters overlap (Ashman's D={d:.2f} < {min_separation:g}); not used"
             )
             return False
         return True

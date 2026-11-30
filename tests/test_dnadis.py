@@ -2058,7 +2058,12 @@ def test_cluster_separation_ashman_d():
     assert _cluster_separation([0.8935, 0.8935], [0.022, 0.012]) == 0.0
     # Smallest adjacent pair decides for three clusters
     assert _cluster_separation([0.95, 0.94, 0.90], [0.002, 0.002, 0.002]) == pytest.approx(5.0)
-    assert _cluster_separation([0.95, 0.94], [0.0, 0.0]) == math.inf
+    # Widths below the floor count as the floor: a component fitted to a few
+    # identical scores does not make the clusters look separated
+    assert _cluster_separation([0.95, 0.94], [0.0, 0.0]) == pytest.approx(5.0)
+    assert _cluster_separation([0.999, 0.99], [1e-8, 0.004]) < 3.0
+    assert _cluster_separation([0.999, 0.99], [0.002, 0.004]) == pytest.approx(
+        math.sqrt(2) * 0.009 / math.sqrt(0.002 ** 2 + 0.004 ** 2))
 
 
 def test_select_subgenome_k_rejects_overlapping_clusters():
