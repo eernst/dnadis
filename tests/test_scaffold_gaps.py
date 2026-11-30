@@ -17,7 +17,6 @@ from dnadis.output.scaffolding import (
     orientations_from_agp,
     scaffold_chromosomes,
 )
-from dnadis.output.tsv_output import chimera_fractions
 from dnadis.utils.sequence_utils import reverse_complement
 
 REF = "chr1A"
@@ -117,10 +116,10 @@ def test_fit_with_flanks_on_opposite_strands():
 
 # --- Placement ---------------------------------------------------------------
 
-def _place(anchor_rows, frag_rows, gaps, lengths, chimeric=None):
+def _place(anchor_rows, frag_rows, gaps, lengths):
     blocks = _index_ref_blocks(anchor_rows + frag_rows)
     frags = sorted({r[0] for r in frag_rows} | {f for f in lengths if f != "a"})
-    return _place_fragments_in_gaps(["a"], frags, REF, gaps, blocks, lengths, chimeric=chimeric)
+    return _place_fragments_in_gaps(["a"], frags, REF, gaps, blocks, lengths)
 
 
 def test_fragment_placed_into_its_gap():
@@ -249,20 +248,33 @@ def test_off_target_end_block_at_the_limit_is_not_placed():
     assert set(placed) == {"f"} and unplaced == {}
 
 
-def test_chimeric_flag_keeps_fragment_out_of_gaps():
+def test_homeolog_alignments_are_on_target():
     rows, lengths = _fitting_fragment()
-    comps, placed, unplaced = _place(_ANCHOR, rows, _ANCHOR_GAPS, lengths, chimeric={"f"})
-    assert comps == {} and placed == {}
-    assert unplaced == {"f": "chimeric_fragment"}
+    rows += [
+        # The whole fragment also aligns to the homeolog.
+        _row("f", "+", 0, 300_000, 1_900_000, 2_200_000, ref="chr1B"),
+        # A stretch aligns to the homeolog only (own subgenome's reference
+        # divergent or missing the segment).
+        _row("f", "+", 300_000, 370_000, 2_200_000, 2_270_000, ref="chr1B"),
+    ]
+    by_ref = {ref: blocks for (_, ref), blocks in _index_ref_blocks(rows).items()}
+    assert _off_target_bp(by_ref, REF) == 0
+    comps, placed, unplaced = _place(_ANCHOR, rows, _ANCHOR_GAPS, lengths)
+    assert set(placed) == {"f"} and unplaced == {}
 
 
-def test_chimera_fractions():
-    # Best reference 70% of aligned bp, second 25%: chimeric.
-    assert chimera_fractions(1_000, 2, 700, 250, 0.8, 0.2) == (0.7, 0.25)
-    # Second reference below its minimum, or a single reference: not.
-    assert chimera_fractions(1_000, 2, 700, 150, 0.8, 0.2) is None
-    assert chimera_fractions(1_000, 1, 500, 0, 0.8, 0.2) is None
-    assert chimera_fractions(0, 2, 0, 0, 0.8, 0.2) is None
+def test_organelle_and_unplaced_reference_blocks_are_not_off_target():
+    # A plastid-derived insertion and a stretch aligned to an unplaced
+    # reference scaffold, each above the limit.
+    rows, lengths = _fitting_fragment(length=500_000)
+    rows += [
+        _row("f", "+", 300_000, 380_000, 0, 80_000, ref="chrC"),
+        _row("f", "+", 400_000, 480_000, 0, 80_000, ref="scaffold_12"),
+    ]
+    by_ref = {ref: blocks for (_, ref), blocks in _index_ref_blocks(rows).items()}
+    assert _off_target_bp(by_ref, REF) == 0
+    _, placed, unplaced = _place(_ANCHOR, rows, _ANCHOR_GAPS, lengths)
+    assert set(placed) == {"f"} and unplaced == {}
 
 
 # --- Scaffolds ---------------------------------------------------------------
@@ -339,9 +351,16 @@ def test_t2t_scaffold_with_fragment_in_its_gap(tmp_path, monkeypatch):
 def test_t2t_scaffold_keeps_chimeric_fragment_out_of_its_gap(tmp_path, monkeypatch):
     monkeypatch.setattr(scaffolding, "have_exe", lambda exe: False)
     seqs, clfs, kwargs = _gapped_inputs(tmp_path)
+    # The fragment's last 100 bp align to another chromosome only.  These
+    # sequences are short, so the limit is lowered to their scale.
+    monkeypatch.setattr(scaffolding, "OFF_TARGET_MAX_BP", 100)
+    kwargs["macro_block_rows"] = [
+        _row("f", "-", 0, 200, 1_950_000, 2_250_000) if r[0] == "f" else r
+        for r in kwargs["macro_block_rows"]
+    ] + [_row("f", "+", 200, 300, 0, 100_000, ref="chr5A")]
     scaffolded, agp, _ = scaffold_chromosomes(
         contig_orientations={"a": False, "f": False, "g": False},
-        work_dir=tmp_path / "s", chimeric={"f"}, **kwargs,
+        work_dir=tmp_path / "s", **kwargs,
     )
     # The gap stays open; the fragment is written on its own.
     assert scaffolded == {"chr1A": seqs["a"], "chr1A_f1": seqs["f"], "chr1A_f2": seqs["g"]}

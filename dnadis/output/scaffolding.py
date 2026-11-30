@@ -24,6 +24,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from dnadis.models import ContigClassification
 from dnadis.utils.io_utils import have_exe, merge_intervals
 from dnadis.utils.logging_config import get_logger
+from dnadis.utils.reference_utils import is_nuclear_chromosome, split_chrom_subgenome
 from dnadis.utils.sequence_utils import (
     read_fasta_sequences,
     reverse_complement,
@@ -208,10 +209,10 @@ BRACKET_SLACK = 50_000
 # on the reference.
 MIN_FLANK_BP = 20_000
 
-# A fragment with at least this much of its sequence in macro blocks on other
-# reference chromosomes (and in none on the group's) is not placed into a
-# gap, since placing it would insert that sequence into the chromosome.  It
-# equals BRACKET_SLACK: off-target sequence shorter than that is within the
+# A fragment with at least this much of its sequence in macro blocks on
+# other chromosomes (``_off_target_bp``) is not placed into a gap, since
+# placing it would insert that sequence into the chromosome.  It equals
+# BRACKET_SLACK: off-target sequence shorter than that is within the
 # reference imprecision placement accepts at each side of a gap.
 OFF_TARGET_MAX_BP = BRACKET_SLACK
 
@@ -350,15 +351,25 @@ def _dominant_strand(blocks: List[_RefBlock]) -> str:
 
 
 def _off_target_bp(blocks_by_ref: Dict[str, List[_RefBlock]], ref_id: str) -> int:
-    """Contig bp in macro blocks on references other than ``ref_id`` and in
-    none on ``ref_id`` (block spans on the contig), from one contig's blocks
-    by reference."""
-    own = [(b.qstart, b.qend) for b in blocks_by_ref.get(ref_id, ())]
-    other = [
-        (b.qstart, b.qend)
-        for r, blocks in blocks_by_ref.items() if r != ref_id
-        for b in blocks
-    ]
+    """Contig bp in macro blocks on nuclear chromosomes with another
+    chromosome number than ``ref_id`` and in none on ``ref_id``'s chromosome
+    number (block spans on the contig), from one contig's blocks by reference.
+
+    Blocks on any subgenome of the same chromosome number count as on
+    target: a fragment aligns to both homeologs over the same stretch, and to
+    the homeolog alone where its own subgenome's reference is divergent or
+    lacks the segment.  Blocks on organelles and unplaced reference
+    sequences are not counted (plastid- and mitochondrion-derived insertions
+    in nuclear chromosomes).
+    """
+    chrom = split_chrom_subgenome(ref_id)[0]
+    own: List[Tuple[int, int]] = []
+    other: List[Tuple[int, int]] = []
+    for r, blocks in blocks_by_ref.items():
+        if split_chrom_subgenome(r)[0] == chrom:
+            own.extend((b.qstart, b.qend) for b in blocks)
+        elif is_nuclear_chromosome(r):
+            other.extend((b.qstart, b.qend) for b in blocks)
     if not other:
         return 0
     return merge_intervals(own + other)[1] - merge_intervals(own)[1]
@@ -371,14 +382,14 @@ def _place_fragments_in_gaps(
     query_gaps: Dict[str, List[Tuple[int, int]]],
     ref_blocks: Dict[Tuple[str, str], List[_RefBlock]],
     query_lengths: Dict[str, int],
-    chimeric: Optional[Set[str]] = None,
 ) -> Tuple[Dict[str, List[_Part]], Dict[str, str], Dict[str, str]]:
     """Place fragments into the input scaffold gaps of anchor contigs.
 
-    Fragments in ``chimeric`` (the contig_summary ``chimeric`` flag), and
-    fragments with at least ``OFF_TARGET_MAX_BP`` in macro blocks on other
-    references only (``_off_target_bp``), are not placed: their sequence
-    from other chromosomes would be inserted with them.
+    Fragments with at least ``OFF_TARGET_MAX_BP`` in macro blocks on other
+    chromosomes only (``_off_target_bp``) are not placed: their sequence
+    from other chromosomes would be inserted with them.  The contig_summary
+    ``chimeric`` flag is not used: its fractions are of the bp summed over
+    references, so a fragment aligned to both homeologs is flagged.
 
     A fragment's reference footprint on ``ref_id`` runs from its first to its
     last macro block, and its strand is the dominant one.  It is placed into
@@ -420,7 +431,6 @@ def _place_fragments_in_gaps(
         defaultdict(list)
     )
     bracket_of: Dict[Tuple[str, Tuple[int, int]], _GapBracket] = {}
-    chimeric = chimeric or set()
     frag_set = set(fragments)
     frag_blocks: Dict[str, Dict[str, List[_RefBlock]]] = defaultdict(dict)
     for (contig, ref), blocks in ref_blocks.items():
@@ -428,12 +438,11 @@ def _place_fragments_in_gaps(
             frag_blocks[contig][ref] = blocks
     for frag in fragments:
         off_target = _off_target_bp(frag_blocks.get(frag, {}), ref_id)
-        if frag in chimeric or off_target >= OFF_TARGET_MAX_BP:
+        if off_target >= OFF_TARGET_MAX_BP:
             unplaced[frag] = "chimeric_fragment"
             logger.info(
-                f"Not placing {frag} into a gap: "
-                + ("flagged chimeric" if frag in chimeric else
-                   f"{off_target:,} bp aligned only to other references")
+                f"Not placing {frag} into a gap: {off_target:,} bp aligned "
+                f"only to other chromosomes"
             )
             continue
         blocks = ref_blocks.get((frag, ref_id), [])
@@ -1132,7 +1141,6 @@ def scaffold_chromosomes(
     no_join: Optional[Set[str]] = None,
     query_gaps: Optional[Dict[str, List[Tuple[int, int]]]] = None,
     macro_block_rows=None,
-    chimeric: Optional[Set[str]] = None,
 ) -> Tuple[Dict[str, str], List[str], Dict[str, Tuple[float, float, float]]]:
     """Produce scaffolded chromosome pseudomolecules.
 
@@ -1175,8 +1183,6 @@ def scaffold_chromosomes(
             a gap.
         macro_block_rows: Macro block tuples from chain parsing, which give
             the reference positions of gap flanks and fragments.
-        chimeric: Contigs flagged ``chimeric`` in contig_summary; they are
-            not placed into gaps.
 
     Returns:
         Tuple of (scaffolded_sequences, agp_lines, scaffold_confidences) where:
@@ -1260,7 +1266,6 @@ def scaffold_chromosomes(
                 continue
             fills, placed, unplaced = _place_fragments_in_gaps(
                 gapped, fragments, ref_id, query_gaps, ref_blocks, query_lengths,
-                chimeric=chimeric,
             )
             composites.update(fills)
             gap_unplaced.update(unplaced)
