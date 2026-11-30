@@ -22,8 +22,9 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from dnadis.models import ContigClassification
-from dnadis.utils.io_utils import have_exe
+from dnadis.utils.io_utils import have_exe, merge_intervals
 from dnadis.utils.logging_config import get_logger
+from dnadis.utils.reference_utils import is_nuclear_chromosome, split_chrom_subgenome
 from dnadis.utils.sequence_utils import (
     read_fasta_sequences,
     reverse_complement,
@@ -208,6 +209,13 @@ BRACKET_SLACK = 50_000
 # on the reference.
 MIN_FLANK_BP = 20_000
 
+# A fragment with at least this much of its sequence in macro blocks on
+# other chromosomes (``_off_target_bp``) is not placed into a gap, since
+# placing it would insert that sequence into the chromosome.  It equals
+# BRACKET_SLACK: off-target sequence shorter than that is within the
+# reference imprecision placement accepts at each side of a gap.
+OFF_TARGET_MAX_BP = BRACKET_SLACK
+
 
 @dataclass(frozen=True)
 class _RefBlock:
@@ -342,6 +350,31 @@ def _dominant_strand(blocks: List[_RefBlock]) -> str:
     return "+" if plus >= minus else "-"
 
 
+def _off_target_bp(blocks_by_ref: Dict[str, List[_RefBlock]], ref_id: str) -> int:
+    """Contig bp in macro blocks on nuclear chromosomes with another
+    chromosome number than ``ref_id`` and in none on ``ref_id``'s chromosome
+    number (block spans on the contig), from one contig's blocks by reference.
+
+    Blocks on any subgenome of the same chromosome number count as on
+    target: a fragment aligns to both homeologs over the same stretch, and to
+    the homeolog alone where its own subgenome's reference is divergent or
+    lacks the segment.  Blocks on organelles and unplaced reference
+    sequences are not counted (plastid- and mitochondrion-derived insertions
+    in nuclear chromosomes).
+    """
+    chrom = split_chrom_subgenome(ref_id)[0]
+    own: List[Tuple[int, int]] = []
+    other: List[Tuple[int, int]] = []
+    for r, blocks in blocks_by_ref.items():
+        if split_chrom_subgenome(r)[0] == chrom:
+            own.extend((b.qstart, b.qend) for b in blocks)
+        elif is_nuclear_chromosome(r):
+            other.extend((b.qstart, b.qend) for b in blocks)
+    if not other:
+        return 0
+    return merge_intervals(own + other)[1] - merge_intervals(own)[1]
+
+
 def _place_fragments_in_gaps(
     anchors: List[str],
     fragments: List[str],
@@ -351,6 +384,12 @@ def _place_fragments_in_gaps(
     query_lengths: Dict[str, int],
 ) -> Tuple[Dict[str, List[_Part]], Dict[str, str], Dict[str, str]]:
     """Place fragments into the input scaffold gaps of anchor contigs.
+
+    Fragments with at least ``OFF_TARGET_MAX_BP`` in macro blocks on other
+    chromosomes only (``_off_target_bp``) are not placed: their sequence
+    from other chromosomes would be inserted with them.  The contig_summary
+    ``chimeric`` flag is not used: its fractions are of the bp summed over
+    references, so a fragment aligned to both homeologs is flagged.
 
     A fragment's reference footprint on ``ref_id`` runs from its first to its
     last macro block, and its strand is the dominant one.  It is placed into
@@ -374,8 +413,9 @@ def _place_fragments_in_gaps(
         (composites, placed, unplaced) where ``composites`` maps an anchor to
         its parts with fragments in its gaps, ``placed`` maps each placed
         fragment to a log description, and ``unplaced`` maps each fragment
-        that was not placed to ``gap_ambiguous`` (it fits several gaps, or
-        overlaps another fragment fitting the same gap) or ``no_gap_bracket``.
+        that was not placed to ``chimeric_fragment``, ``gap_ambiguous`` (it
+        fits several gaps, or overlaps another fragment fitting the same gap)
+        or ``no_gap_bracket``.
     """
     brackets: List[_GapBracket] = []
     for anchor in anchors:
@@ -391,7 +431,20 @@ def _place_fragments_in_gaps(
         defaultdict(list)
     )
     bracket_of: Dict[Tuple[str, Tuple[int, int]], _GapBracket] = {}
+    frag_set = set(fragments)
+    frag_blocks: Dict[str, Dict[str, List[_RefBlock]]] = defaultdict(dict)
+    for (contig, ref), blocks in ref_blocks.items():
+        if contig in frag_set:
+            frag_blocks[contig][ref] = blocks
     for frag in fragments:
+        off_target = _off_target_bp(frag_blocks.get(frag, {}), ref_id)
+        if off_target >= OFF_TARGET_MAX_BP:
+            unplaced[frag] = "chimeric_fragment"
+            logger.info(
+                f"Not placing {frag} into a gap: {off_target:,} bp aligned "
+                f"only to other chromosomes"
+            )
+            continue
         blocks = ref_blocks.get((frag, ref_id), [])
         hits = []
         if blocks:
@@ -1300,11 +1353,13 @@ def scaffold_chromosomes(
                 if contig in gap_unplaced:
                     clf_lookup[contig].scaffold_exclusion = gap_unplaced[contig]
             if dropped:
-                n_gap = sum(1 for c in dropped if c in gap_unplaced)
-                reason = (
-                    f"T2T copy exists; {n_gap} fit no single input gap"
-                    if n_gap else "T2T copy exists"
-                )
+                n_chim = sum(1 for c in dropped if gap_unplaced.get(c) == "chimeric_fragment")
+                n_gap = sum(1 for c in dropped if c in gap_unplaced) - n_chim
+                reason = "T2T copy exists"
+                if n_gap:
+                    reason += f"; {n_gap} fit no single input gap"
+                if n_chim:
+                    reason += f"; {n_chim} chimeric"
                 logger.info(
                     f"{scaffold_name}: leaving {len(dropped)} fragment contig(s) "
                     f"unplaced ({reason})"
