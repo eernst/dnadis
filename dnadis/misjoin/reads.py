@@ -116,14 +116,22 @@ def tandem_run(seq: str, pos: int, p: ReadParams) -> Optional[Tuple[int, int]]:
 def split_clusters(
     bam, contig: str, lo: int, hi: int, p: ReadParams,
     repeat: Optional[Tuple[int, int]] = None,
+    bounds: Optional[Tuple[Optional[int], Optional[int]]] = None,
 ) -> List[Tuple[int, List[Tuple[int, str]]]]:
     """Clusters of clipped read ends in [lo - pad, hi + pad], largest first.
 
     Ends inside *repeat* (a tandem array), more than ``flank`` from its
-    edges, are left out.  Returns [(position, [(pos, read name), ...]), ...];
-    position is the low median of the cluster.
+    edges, are left out; with *bounds* (either end None: open), so are
+    ends outside them.  Returns
+    [(position, [(pos, read name), ...]), ...]; position is the low median
+    of the cluster.
     """
     a, b = max(0, lo - p.pad), hi + p.pad
+    if bounds is not None:
+        if bounds[0] is not None:
+            a = max(a, bounds[0])
+        if bounds[1] is not None:
+            b = min(b, bounds[1])
     inner = (repeat[0] + p.flank, repeat[1] - p.flank) if repeat else None
     ends: List[Tuple[int, str]] = []
     for r in bam.fetch(contig, a, b):
@@ -201,8 +209,9 @@ def open_alignments(path: Path, reference: Optional[Path] = None):
 def read_evidence(
     bam, contig: str, lo: int, hi: int, span_lo: int, span_hi: int, p: ReadParams,
     repeat: Optional[Tuple[int, int]] = None, whole: bool = False,
+    bounds: Optional[Tuple[Optional[int], Optional[int]]] = None,
 ) -> Optional[ReadEvidence]:
-    """Split reads in [lo, hi]; reads through [span_lo, span_hi].
+    """Split reads in [lo, hi] (within *bounds*); reads through [span_lo, span_hi].
 
     Spanning reads are the fewest through any point of [span_lo, span_hi],
     or with *whole* (a shared repeat segment) those covering all of it.
@@ -213,7 +222,7 @@ def read_evidence(
     if contig not in bam.references:
         return None
     ev = ReadEvidence()
-    clusters = split_clusters(bam, contig, lo, hi, p, repeat)
+    clusters = split_clusters(bam, contig, lo, hi, p, repeat, bounds)
     if clusters:
         pos, group = clusters[0]
         ev.split_reads = len({n for _, n in group})

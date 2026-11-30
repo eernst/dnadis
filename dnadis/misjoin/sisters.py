@@ -132,6 +132,8 @@ def discover_assemblies(results_dir: Path) -> Dict[str, AssemblyOutputs]:
     """
     results_dir = Path(results_dir)
     found: Dict[str, AssemblyOutputs] = {}
+    if not results_dir.is_dir():
+        return found
     candidates = [results_dir] + sorted(p for p in results_dir.iterdir() if p.is_dir())
     for d in candidates:
         a = AssemblyOutputs(d.name, d)
@@ -576,8 +578,8 @@ def copy_profile(
         for h in hits_by_sister[sister]:
             if h.identity < p.repeat_identity:
                 continue
-            a = max(0, (h.rstart - lo) // step)
-            b = min(n, (h.rend - lo) // step)      # bins fully covered
+            a = max(0, -(-(h.rstart - lo) // step))   # bins fully covered
+            b = min(n, (h.rend - lo) // step)
             for i in range(a, b):
                 depth[i] += 1
         per_sister.append(depth)

@@ -396,6 +396,12 @@ def test_query_files_are_keyed_by_region_set(tmp_path):
     # another run's targets: another query and another PAF for the same sister
     assert q1 != q2 and paf1 != paf2
     assert idf._query_files({"sis": s}, [r1], seqs, tmp_path, "regions")[0][2] == paf1
+    # an assembly derived from the target is not aligned to its regions
+    assert idf._query_files({"sis": s}, [r1], seqs, tmp_path, "regions", {"t1": {"sis"}}) == []
+
+
+def test_discover_assemblies_of_a_missing_folder(tmp_path):
+    assert sis.discover_assemblies(tmp_path / "nope") == {}
 
 
 def test_decide_same_genotype_carrier_does_not_keep():
@@ -477,6 +483,9 @@ def test_copy_profile_and_repeat_runs():
     hits = {"s1": [own] + copies, "s2": [own] + copies, "s3": [own]}
     prof = sis.copy_profile(hits, 0, 30_000, p)
     assert prof[0] == (0, 1) and prof[150] == (15_000, 31)
+    # only bins a copy covers fully count
+    part = {"s1": [hit(10_050, 10_250, "x", 0, 200, 9e6)]}
+    assert [c for _, c in sis.copy_profile(part, 10_000, 10_300, p)] == [0, 1, 0]
     assert sis.repeat_runs(prof, 3, 1_000, p.profile_bin) == [(10_000, 21_200, 31)]
     hits["s2"] = [own]
     assert sis.repeat_runs(sis.copy_profile(hits, 0, 30_000, p), 3, 1_000, 100) == []
@@ -744,6 +753,21 @@ def test_split_cluster_with_reads_running_through_is_not_a_break(tmp_path):
     assert not {"reads_split", "reads_mixed", "reads_span"} & set(jc.flags)
 
 
+def test_repeat_edges_take_split_reads_from_their_own_side(tmp_path):
+    # shared segment 50,000-53,000: 8 reads end at its right edge, 4 at its left
+    reads = [(f"r{k}", 40_000 + k * 10, [(0, 13_000 - k * 10), (4, 3_000)]) for k in range(8)]
+    reads += [(f"l{k}", 50_000, [(4, 3_000), (0, 10_000)]) for k in range(4)]
+    bam = _write_bam(tmp_path / "e.bam", reads)
+    p = rd.ReadParams()
+    breaks = idf._edges(50_000, 53_000)
+    evs = [rd.read_evidence(bam, "ctg", b.lo, b.hi, 50_000, 53_000, p, None, True, bounds)
+           for b, bounds in zip(breaks, idf._split_bounds(breaks))]
+    assert [e.split_pos for e in evs] == [50_000, 53_000]
+    # without bounds, both edges would take the larger cluster at 53,000
+    assert rd.read_evidence(bam, "ctg", 50_000, 50_000, 50_000, 53_000, p,
+                            None, True).split_pos == 53_000
+
+
 def test_reads_do_not_break_a_sister_supported_join():
     jc = idf.decide("asm", _junction(), _units(["carries"] * 3), idf.IdentifyParams(), [])
     idf.apply_reads(jc, [rd.ReadEvidence(split_reads=12, split_pos=2_950_000, spanning=0)],
@@ -829,7 +853,8 @@ def test_break_rejects_unknown_contig_and_multi_assembly_tsv(tmp_path):
     fa = tmp_path / "in.fa"
     fa.write_text(">a\nACGT\n")
     with pytest.raises(ValueError, match="not in"):
-        breaker.break_fasta(fa, {"zz": [2]}, tmp_path / "o.fa", tmp_path / "o.agp")
+        breaker.break_fasta(fa, {"zz": [2]}, tmp_path / "o.fa.gz", tmp_path / "o.agp")
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["in.fa"]
     tsv = tmp_path / "m.tsv"
     _write_tsv(tsv, [{"assembly": "x", "contig": "a", "break_pos": "2", "action": "break"},
                      {"assembly": "y", "contig": "a", "break_pos": "2", "action": "break"}])
@@ -936,3 +961,23 @@ def test_partner_segments_find_the_swapped_repeat(tmp_path):
         probes=probes, seqs=seqs, work_dir=tmp_path, params=idf.IdentifyParams(),
     )
     assert got == {("asm", "x:j1"): (60_000, 68_000), ("asm", "y:j1"): (60_000, 68_000)}
+
+
+@pytest.mark.skipif(shutil.which("minimap2") is None, reason="minimap2 not installed")
+def test_partner_segments_of_partners_that_are_not_reciprocal(tmp_path):
+    rng = random.Random(3)
+    rep = _rand(8_000, rng)
+    a1, b1, a2, b2 = (_rand(60_000, rng) for _ in range(4))
+    seqs = {("asm", "x"): a1 + rep + b1, ("asm", "y"): b2 + rep + a2,
+            ("asm", "z"): _rand(128_000, rng)}
+    probes = {c: sis.Region(c, "asm", c, 30_000, 98_000) for c in "xyz"}
+    # y names x, but x names z: y still gets the segment it shares with x;
+    # x shares nothing with its own partner
+    got = idf._partner_segments(
+        junctions={}, partners={"asm": {"y:j1": "x:j1", "x:j1": "z:j1", "z:j1": "x:j1"}},
+        probe_of={("asm", f"{c}:j1"): c for c in "xyz"},
+        interval_of={("asm", "x:j1"): (59_000, 61_000), ("asm", "y:j1"): (67_000, 69_000),
+                     ("asm", "z:j1"): (60_000, 62_000)},
+        probes=probes, seqs=seqs, work_dir=tmp_path, params=idf.IdentifyParams(),
+    )
+    assert got == {("asm", "y:j1"): (60_000, 68_000)}

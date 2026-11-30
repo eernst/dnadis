@@ -62,9 +62,12 @@ evidence.  When both sides' runs are sparse (aligned over less than
 in a knob, satellite or transposon-rich region, not chromosome segments),
 a ``break`` becomes ``review`` (flag ``sparse_sides``).
 
-Reads override the action when they are clear: ``min_split`` split reads at
-the break with fewer than two spanning reads give ``break``; ``min_spanning``
-spanning reads with fewer than ``min_split`` split reads give ``keep``.
+Reads override the action when they are clear (``reads.py``).  A clipped-end
+cluster of ``min_split`` or more reads that are at least ``min_split_share``
+of the reads at its position, with fewer than two spanning reads, gives
+``break``, except that a ``sister_supported`` join goes to ``review``;
+``min_spanning`` spanning reads without such a cluster give ``keep``; such a
+cluster with two or more spanning reads turns a ``break`` into ``review``.
 """
 from __future__ import annotations
 
@@ -396,6 +399,16 @@ def mark_telomere(jc: JunctionCall, seq: Optional[str], p: IdentifyParams) -> No
         jc.confidence = "high"
 
 
+def _split_bounds(breaks: Sequence[Break]) -> List[Optional[Tuple[Optional[int], Optional[int]]]]:
+    """Where each break may take its split-read cluster from: the two edges
+    of a segment each keep to their half, so a cluster at one edge cannot
+    move both breaks to one position."""
+    if len(breaks) != 2:
+        return [None] * len(breaks)
+    mid = (breaks[0].pos + breaks[1].pos) // 2
+    return [(None, mid), (mid + 1, None)]
+
+
 def apply_reads(jc: JunctionCall, evs: List[Optional[rd.ReadEvidence]], p: rd.ReadParams) -> None:
     """Refine positions and override the action from read evidence."""
     jc.reads = evs
@@ -461,8 +474,10 @@ def _evidence_text(jc: JunctionCall) -> str:
                 "scaffold_gap": "scaffold gap"}[kind]
         cp = f", {jc.core_copies} copies per sister" if jc.core_copies is not None else ""
         parts.append(f"{hi - lo:,} bp {what}{cp}")
-    for t in dict.fromkeys(b.tandem for b in jc.breaks if b.tandem):
-        parts.append(f"break in a {t[1] - t[0]:,} bp tandem array")
+    for t, inside in dict.fromkeys((b.tandem, b.tandem[0] <= b.pos <= b.tandem[1])
+                                   for b in jc.breaks if b.tandem):
+        where = "at the break" if inside else "at an end of the break interval"
+        parts.append(f"{t[1] - t[0]:,} bp tandem array {where}")
     if jc.telomere:
         side, lo, hi, bp = jc.telomere
         what = {"left": "ends the left side", "right": "starts the right side",
@@ -636,11 +651,14 @@ def _query_files(
     seqs: Dict[Tuple[str, str], str],
     work_dir: Path,
     stem: str,
+    derived: Optional[Dict[str, Set[str]]] = None,
 ) -> List[Tuple[str, Path, Path]]:
     """Per sister: the query FASTA (regions of the other assemblies) and PAF path.
 
     A sister gets the regions of the other assemblies whose junctions involve
-    a subgenome it has; sisters with the same set share one query file.
+    a subgenome it has, except those of assemblies it is derived from or
+    that derive from it (*derived*); sisters with the same set share one
+    query file.
     Query files and PAFs are named by the set of regions, so runs with other
     targets sharing the work folder never reuse each other's alignments.
     """
@@ -650,7 +668,8 @@ def _query_files(
     plan = []
     for name in sorted(sisters):
         sgs = sisters[name].subgenomes
-        mine = [r for r in regions if r.assembly != name and sgs.intersection(r.subgenomes)]
+        mine = [r for r in regions if r.assembly != name and sgs.intersection(r.subgenomes)
+                and name not in (derived or {}).get(r.assembly, ())]
         if not mine:
             continue
         key = tuple(r.name for r in mine)
@@ -687,19 +706,23 @@ def _partner_segments(
     work_dir: Path,
     params: IdentifyParams,
 ) -> Dict[Tuple[str, str], Tuple[int, int]]:
-    """Segment each reciprocal pair of junctions shares at the break.
+    """Segment each pair of partner junctions shares at the break.
 
     The probes (break interval +- ``probe_flank``) of the two partner
     contigs are aligned to each other; the longest alignment at
     ``partner_identity`` or more, at least ``shared_min_bp`` long and within
     ``repeat_edge_tol`` of both break intervals, is the shared segment.
+    Partners need not be reciprocal (each junction names its closest one):
+    every pair is aligned once, and a junction takes the segment of the
+    pair with its own partner.
     """
     out: Dict[Tuple[str, str], Tuple[int, int]] = {}
     tol = params.repeat_edge_tol
     for name in sorted(partners):
-        for jid, pid in sorted(partners[name].items()):
+        mine = partners[name]
+        for jid, pid in sorted({tuple(sorted(x)) for x in mine.items()}):
             a, b = (name, jid), (name, pid)
-            if jid > pid or a not in probe_of or b not in probe_of:
+            if a not in probe_of or b not in probe_of:
                 continue
             pa, pb = probes[probe_of[a]], probes[probe_of[b]]
             hits = sis.align_pair(seqs[(name, pa.contig)][pa.start:pa.end],
@@ -716,8 +739,10 @@ def _partner_segments(
                 if best is None or (qe - qs, -qs) > (best[1] - best[0], -best[0]):
                     best = (qs, qe, ts, te)
             if best:
-                out[a] = (best[0], best[1])
-                out[b] = (best[2], best[3])
+                if mine.get(jid) == pid:
+                    out[a] = (best[0], best[1])
+                if mine.get(pid) == jid:
+                    out[b] = (best[2], best[3])
     return out
 
 
@@ -783,7 +808,7 @@ def identify(
     if has_sisters and any(junctions.values()):
         sp = params.sisters
         regions = sis.build_regions(junctions, sp.flank)
-        plan = _query_files(sister_asms, regions, seqs, work_dir, "regions")
+        plan = _query_files(sister_asms, regions, seqs, work_dir, "regions", inputs.derived)
         logger.info(f"Aligning {len(regions)} junction regions to {len(plan)} sister assemblies")
         pafs = _run_alignments(plan, sister_asms, threads, jobs, copies=False)
         by_name = {r.name: r for r in regions}
@@ -808,21 +833,22 @@ def identify(
                 lo, hi = max(0, lo - sp.probe_flank), min(j.contig_len, hi + sp.probe_flank)
                 if hi - lo > params.max_probe_bp:
                     continue
-                r = sis.Region(f"probe{sis._SEP}{name}{sis._SEP}{j.contig}{sis._SEP}{lo}",
+                r = sis.Region(f"probe{sis._SEP}{name}{sis._SEP}{j.contig}{sis._SEP}{lo}-{hi}",
                                name, j.contig, lo, hi, j.subgenomes)
                 if r.name not in {x.name for x in probes}:
                     probes.append(r)
                 probe_of[key] = r.name
         if probes:
-            plan = _query_files(sister_asms, probes, seqs, work_dir, "probes")
+            plan = _query_files(sister_asms, probes, seqs, work_dir, "probes", inputs.derived)
             logger.info(f"Counting sister copies around {len(probes)} breaks")
             pafs = _run_alignments(plan, sister_asms, threads, jobs, copies=True)
             by_name = {r.name: r for r in probes}
             probe_hits = {name: sis.parse_sister_paf(paf, by_name) for name, paf in pafs.items()}
             for key, pname in probe_of.items():
                 pr = by_name[pname]
+                skip = {key[0]} | inputs.derived.get(key[0], set())
                 per_sister = {s: h.get(pname, []) for s, h in probe_hits.items()
-                              if s != key[0] and set(pr.subgenomes) & sister_asms[s].subgenomes}
+                              if s not in skip and set(pr.subgenomes) & sister_asms[s].subgenomes}
                 prof = sis.copy_profile(per_sister, pr.start, pr.end, sp)
                 repeats[key] = sis.repeat_runs(prof, params.repeat_min_copies,
                                                params.shared_min_bp, sp.profile_bin)
@@ -849,13 +875,13 @@ def identify(
             j = jc.junction
             if bam is not None:
                 evs = []
-                for b in jc.breaks:
+                for b, bounds in zip(jc.breaks, _split_bounds(jc.breaks)):
                     # a single break: reads through every point of its interval;
                     # a repeat break: reads across the whole shared segment
                     whole = b.kind != "single" and jc.core is not None
                     span = (jc.core[1], jc.core[2]) if whole else (b.lo, b.hi)
                     evs.append(rd.read_evidence(bam, j.contig, b.lo, b.hi, span[0], span[1],
-                                                params.reads, b.tandem, whole))
+                                                params.reads, b.tandem, whole, bounds))
                 apply_reads(jc, evs, params.reads)
         if bam is not None:
             bam.close()

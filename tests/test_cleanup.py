@@ -35,6 +35,7 @@ def results(tmp_path):
         root / "pairwise" / "a_vs_b.paf.gz",
         root / "misjoin_work" / "regions.1.fa",
         root / "misjoin_work" / "paf" / "regions.asm2.paf.gz",
+        root / "misjoin_work" / "partners" / "asm1.x_j1.y_j1.a.fa",
     ]
     keep = [
         asm / "asm1.chrs.fasta.gz",

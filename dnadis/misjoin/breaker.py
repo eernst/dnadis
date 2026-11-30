@@ -104,13 +104,36 @@ def break_fasta(
     wrap: int = 80,
     threads: int = 1,
 ) -> List[Piece]:
-    """Write the broken assembly and its AGP; returns the broken contigs' pieces."""
+    """Write the broken assembly and its AGP; returns the broken contigs' pieces.
+
+    Both files are written under temporary names and renamed at the end, so
+    a failed run leaves neither behind.
+    """
+    out_fasta.parent.mkdir(parents=True, exist_ok=True)
+    # the prefix keeps the suffix that selects compression
+    tmp_fasta = out_fasta.with_name(f".partial.{out_fasta.name}")
+    tmp_agp = out_agp.with_name(out_agp.name + ".tmp")
+    try:
+        broken = _write_pieces(fasta, breaks, tmp_fasta, tmp_agp, wrap, threads)
+    except BaseException:
+        for t in (tmp_fasta, tmp_agp):
+            t.unlink(missing_ok=True)
+        raise
+    tmp_fasta.replace(out_fasta)
+    tmp_agp.replace(out_agp)
+    n_contigs = len({p.contig for p in broken})
+    logger.done(f"Split {n_contigs} contigs into {len(broken)} pieces: {out_fasta}, {out_agp}")
+    return broken
+
+
+def _write_pieces(
+    fasta: Path, breaks: Dict[str, List[int]], out_fasta: Path, out_agp: Path,
+    wrap: int, threads: int,
+) -> List[Piece]:
     names: Set[str] = set()
     broken: List[Piece] = []
     seen: Set[str] = set()
-    out_fasta.parent.mkdir(parents=True, exist_ok=True)
-    tmp_agp = out_agp.with_name(out_agp.name + ".tmp")
-    with open_text_writer(out_fasta, threads=threads) as fa, tmp_agp.open("w") as agp:
+    with open_text_writer(out_fasta, threads=threads) as fa, out_agp.open("w") as agp:
         agp.write("##agp-version\t2.1\n")
         agp.write(f"# pieces of {fasta.name} split at misjoin breaks\n")
         for contig, seq in _fasta_records(fasta):
@@ -132,9 +155,5 @@ def break_fasta(
                 ])) + "\n")
     missing = sorted(set(breaks) - seen)
     if missing:
-        tmp_agp.unlink()
         raise ValueError(f"contigs in the break list are not in {fasta}: {', '.join(missing[:5])}")
-    tmp_agp.replace(out_agp)
-    n_contigs = len({p.contig for p in broken})
-    logger.done(f"Split {n_contigs} contigs into {len(broken)} pieces: {out_fasta}, {out_agp}")
     return broken

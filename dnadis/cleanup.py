@@ -161,7 +161,7 @@ def build_plan(
 
     misjoin = results_dir / "misjoin_work"
     if misjoin.is_dir():
-        plan.add("misjoin alignments", [*misjoin.glob("*.fa"), misjoin / "paf"])
+        plan.add("misjoin alignments", [*misjoin.glob("*.fa"), misjoin / "paf", misjoin / "partners"])
 
     if sister_anchors:
         sister = results_dir / "sister_anchoring"
