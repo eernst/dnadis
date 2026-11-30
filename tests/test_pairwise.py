@@ -463,6 +463,9 @@ def test_minimap2_paf_reused_only_when_newer_than_inputs(tmp_path, monkeypatch):
     kwargs = dict(threads=1, preset="asm20", k=None, w=None,
                   err_path=tmp_path / "err.log")
 
+    options = et.synteny_minimap2_options("asm20", None, None)
+    et.synteny_options_record(paf).write_text(" ".join(options) + "\n")
+
     old = qry.stat().st_mtime - 100
     os.utime(ref, (old, old))
     os.utime(qry, (old, old))
@@ -472,3 +475,112 @@ def test_minimap2_paf_reused_only_when_newer_than_inputs(tmp_path, monkeypatch):
     os.utime(qry, (newer, newer))
     with pytest.raises(Realigned):
         et.run_minimap2_synteny(ref, qry, paf, **kwargs)
+
+
+def test_minimap2_paf_reused_only_with_same_options(tmp_path, monkeypatch):
+    import os
+    import dnadis.alignment.external_tools as et
+
+    ref = tmp_path / "ref.fa"
+    qry = tmp_path / "qry.fa"
+    paf = tmp_path / "out.paf.gz"
+    for p in (ref, qry, paf):
+        p.write_text(">a\nACGT\n")
+    old = paf.stat().st_mtime - 100
+    os.utime(ref, (old, old))
+    os.utime(qry, (old, old))
+
+    class Realigned(Exception):
+        pass
+
+    def no_mapper():
+        raise Realigned
+
+    monkeypatch.setattr(et, "get_minimap2_exe", no_mapper)
+    kwargs = dict(threads=1, preset="asm20", k=None, w=None,
+                  err_path=tmp_path / "err.log", permissive=True)
+    record = et.synteny_options_record(paf)
+
+    # No record: the PAF predates options records and is realigned.
+    with pytest.raises(Realigned):
+        et.run_minimap2_synteny(ref, qry, paf, **kwargs)
+
+    # Record from other options (here without --no-long-join): realigned.
+    opts = et.synteny_minimap2_options("asm20", None, None, permissive=True)
+    record.write_text(" ".join(o for o in opts if o != "--no-long-join") + "\n")
+    with pytest.raises(Realigned):
+        et.run_minimap2_synteny(ref, qry, paf, **kwargs)
+
+    record.write_text(" ".join(opts) + "\n")
+    et.run_minimap2_synteny(ref, qry, paf, **kwargs)  # cached: no mapper call
+
+    # Threads are not part of the record.
+    et.run_minimap2_synteny(ref, qry, paf, **{**kwargs, "threads": 8})
+
+
+def test_minimap2_synteny_writes_options_record(tmp_path, monkeypatch):
+    import dnadis.alignment.external_tools as et
+
+    calls = []
+
+    def fake_run_to_gzip(cmd, gz_out, err_path):
+        calls.append(cmd)
+        gz_out.write_text("")
+
+    monkeypatch.setattr(et, "get_minimap2_exe", lambda: "minimap2")
+    monkeypatch.setattr(et, "run_to_gzip", fake_run_to_gzip)
+    ref, qry, paf = tmp_path / "ref.fa", tmp_path / "qry.fa", tmp_path / "out.paf.gz"
+    for p in (ref, qry):
+        p.write_text(">a\nACGT\n")
+    et.run_minimap2_synteny(ref, qry, paf, threads=4, preset="asm20", k=None, w=None,
+                            err_path=tmp_path / "err.log", permissive=True)
+
+    cmd = calls[0]
+    assert "--no-long-join" in cmd
+    assert cmd[-2:] == [str(ref), str(qry)]
+    assert cmd[cmd.index("-t") + 1] == "4"
+    assert et.synteny_options_match(
+        paf, et.synteny_minimap2_options("asm20", None, None, permissive=True),
+    )
+
+
+def test_pairwise_cache_requires_same_paf_options(tmp_path):
+    import os
+    import dnadis.alignment.external_tools as et
+    import dnadis.alignment.pairwise as pw
+
+    left = tmp_path / "left.fa"
+    right = tmp_path / "right.fa"
+    left.write_text(">chr1A\nACGT\n")
+    right.write_text(">chr1A\nACGT\n")
+    macro = tmp_path / "a_vs_b.macro_blocks.tsv"
+    macro.write_text(
+        "contig\tcontig_len\tref_id\nchr1A\t4\tchr1A\n"
+    )
+    old = macro.stat().st_mtime - 100
+    os.utime(left, (old, old))
+    os.utime(right, (old, old))
+    paf = tmp_path / "a_vs_b.paf.gz"
+    opts = et.synteny_minimap2_options("asm20", None, None, permissive=True)
+
+    # Neither PAF nor record (PAF removed by cleanup): nothing says it changed.
+    assert pw.pairwise_cache_is_current(macro, left, right, opts)
+
+    # PAF without a record predates records.
+    import gzip
+    with gzip.open(paf, "wt") as fh:
+        fh.write("q\t4\t0\t4\t+\tchr1A\t4\t0\t4\t4\t4\t60\n")
+    os.utime(paf, (old, old))
+    assert not pw.pairwise_cache_is_current(macro, left, right, opts)
+
+    et.synteny_options_record(paf).write_text(" ".join(opts[:-2]) + "\n")
+    assert not pw.pairwise_cache_is_current(macro, left, right, opts)
+
+    et.synteny_options_record(paf).write_text(" ".join(opts) + "\n")
+    assert pw.pairwise_cache_is_current(macro, left, right, opts)
+
+    # Record kept after cleanup removes the PAF still decides.
+    paf.unlink()
+    assert pw.pairwise_cache_is_current(macro, left, right, opts)
+    et.synteny_options_record(paf).write_text("-c -x asm5\n")
+    assert not pw.pairwise_cache_is_current(macro, left, right, opts)

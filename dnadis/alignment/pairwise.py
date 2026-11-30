@@ -20,7 +20,13 @@ from dnadis.alignment.chain_parsing import (
     _filter_overlapping_hits_by_identity,
     parse_paf_chain_evidence_and_segments,
 )
-from dnadis.alignment.external_tools import run_minimap2_synteny, run_miniprot
+from dnadis.alignment.external_tools import (
+    run_minimap2_synteny,
+    run_miniprot,
+    synteny_minimap2_options,
+    synteny_options_match,
+    synteny_options_record,
+)
 from dnadis.models import Block
 from dnadis.output.tsv_output import write_macro_blocks_tsv
 from dnadis.utils.io_utils import file_exists_and_valid, open_maybe_gzip, output_is_current
@@ -63,10 +69,33 @@ def _cached_ref_ids_match(macro_blocks_tsv: Path) -> bool:
     return True
 
 
+def _paf_options_changed(paf_gz: Path, options: List[str]) -> bool:
+    """True if *paf_gz* was made with minimap2 options other than *options*.
+
+    A PAF without an options record predates the record and counts as
+    changed.  With neither file present (PAF removed by ``dnadis cleanup``
+    before records were written), nothing says the options changed.
+    """
+    if synteny_options_record(paf_gz).exists():
+        return not synteny_options_match(paf_gz, options)
+    return file_exists_and_valid(paf_gz)
+
+
 def pairwise_cache_is_current(
-    macro_blocks_tsv: Path, left_fasta: Path, right_fasta: Path,
+    macro_blocks_tsv: Path,
+    left_fasta: Path,
+    right_fasta: Path,
+    paf_options: Optional[List[str]] = None,
 ) -> bool:
-    """True if a cached pairwise macro_blocks TSV can be reused as is."""
+    """True if a cached pairwise macro_blocks TSV can be reused as is.
+
+    With *paf_options* (nucleotide mode), the PAF beside the TSV must also
+    have been made with those minimap2 options.
+    """
+    if paf_options is not None:
+        paf_gz = Path(str(macro_blocks_tsv).removesuffix(".macro_blocks.tsv") + ".paf.gz")
+        if _paf_options_changed(paf_gz, paf_options):
+            return False
     return output_is_current(
         macro_blocks_tsv, left_fasta, right_fasta,
     ) and _cached_ref_ids_match(macro_blocks_tsv)
@@ -170,6 +199,19 @@ def compute_pairwise_synteny(
         logger.info(
             f"Pairwise {left_name} vs {right_name}: cached macro_blocks names "
             f"contigs absent from {left_fasta}; recomputing"
+        )
+        macro_blocks_tsv.unlink()
+    if (
+        synteny_mode != "protein"
+        and file_exists_and_valid(macro_blocks_tsv)
+        and _paf_options_changed(
+            Path(str(outprefix) + ".paf.gz"),
+            synteny_minimap2_options(preset, kmer, window, permissive=True),
+        )
+    ):
+        logger.info(
+            f"Pairwise {left_name} vs {right_name}: minimap2 options changed "
+            f"since {macro_blocks_tsv}; recomputing"
         )
         macro_blocks_tsv.unlink()
     if file_exists_and_valid(macro_blocks_tsv):

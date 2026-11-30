@@ -150,6 +150,76 @@ def run_minimap2(
     return True
 
 
+def synteny_minimap2_options(
+    preset: Optional[str],
+    k: Optional[int],
+    w: Optional[int],
+    permissive: bool = False,
+) -> List[str]:
+    """minimap2 options for :func:`run_minimap2_synteny`, without threads or paths.
+
+    These options decide the alignments, so a cached PAF is reused only when
+    it was made with the same list (see :func:`synteny_paf_is_current`).
+    """
+    if permissive:
+        opts = [
+            "-c",  # Generate CIGAR
+            "-f1",  # Seed only from minimizers occurring once in the reference (mid_occ=1)
+            "-B2",  # Mismatch penalty (low for nearly identical sequences)
+            "-O1,24",  # Gap open penalty (low extension, high open)
+            "-s", "10",  # Minimal chaining score
+            "--max-chain-skip=300",  # Allow skipping many seeds (chain through repeats)
+            "-z", "10000,1000",  # High Z-drop (tolerate long gaps in chain)
+            "-r", "50000",  # Large bandwidth (50kb - tolerate structural variations)
+            # No long-join: joining the chains on either side of a short insert
+            # of another chromosome turns the insert's own chain secondary, and
+            # it is not restored when z-drop splits the joined chain.
+            "--no-long-join",
+        ]
+    else:
+        # Conservative chaining (legacy, not used in dnadis)
+        opts = [
+            "-c",
+            "-f1",
+            "-B2",
+            "-O1,24",
+            "-s", "10",
+            "--max-chain-skip=80",
+            "-z", "2000,200",
+        ]
+    if preset:
+        opts += ["-x", preset]
+    if k is not None:
+        opts += ["-k", str(k)]
+    if w is not None:
+        opts += ["-w", str(w)]
+    return opts
+
+
+def synteny_options_record(paf_gz: Path) -> Path:
+    """Sidecar file holding the minimap2 options a synteny PAF was made with."""
+    return Path(f"{paf_gz}.args")
+
+
+def synteny_options_match(paf_gz: Path, options: List[str]) -> bool:
+    """True if *paf_gz*'s options record exists and equals *options*."""
+    record = synteny_options_record(paf_gz)
+    try:
+        return record.read_text().split() == options
+    except OSError:
+        return False
+
+
+def synteny_paf_is_current(
+    paf_gz: Path, ref: Path, qry: Path, options: List[str],
+) -> bool:
+    """True if *paf_gz* is newer than both inputs and was made with *options*.
+
+    A PAF without an options record predates the record and is realigned.
+    """
+    return output_is_current(paf_gz, ref, qry) and synteny_options_match(paf_gz, options)
+
+
 def run_minimap2_synteny(
     ref: Path,
     qry: Path,
@@ -182,10 +252,13 @@ def run_minimap2_synteny(
 
     Permissive mode (default for nucleotide mode):
         Parameters: -c -f1 -B2 -O1,24 -s 10 --max-chain-skip=300 -z 10000,1000 -r 50000
+        --no-long-join
         - -f1 sets the minimizer occurrence cutoff to 1: only minimizers that
           occur once in the reference seed alignments (an explicit count is not
           raised to the preset's -U lower bound)
         - Chains through repetitive regions and small gaps (kb-scale)
+        - --no-long-join keeps chains on either side of a short insert of
+          another chromosome apart, so the insert's own alignment stays primary
         - Creates continuous megabase-scale blocks for chromosome architecture analysis
         - Suitable for both within-species and cross-species comparisons
         - Balanced by downstream filtering (identity, length, gate thresholds)
@@ -197,12 +270,15 @@ def run_minimap2_synteny(
         - Not suitable for chromosome classification (too fragmented)
 
     Output:
-        Gzipped PAF file with whole-genome alignment records
+        Gzipped PAF file with whole-genome alignment records, and
+        ``<paf_gz_out>.args`` with the options used. A cached PAF is reused only
+        when it is newer than both inputs and its options match.
 
     Raises:
         RuntimeError: If neither mm2plus nor minimap2 is available
     """
-    if output_is_current(paf_gz_out, ref, qry):
+    options = synteny_minimap2_options(preset, k, w, permissive=permissive)
+    if synteny_paf_is_current(paf_gz_out, ref, qry, options):
         logger.info(f"PAF.gz exists, reusing: {paf_gz_out}")
         return
 
@@ -210,45 +286,12 @@ def run_minimap2_synteny(
     if not mapper:
         raise RuntimeError("Neither mm2plus nor minimap2 found in PATH")
 
-    if permissive:
-        # Permissive chaining for within-species structural analysis
-        cmd = [
-            mapper,
-            "-c",  # Generate CIGAR
-            "-f1",  # Seed only from minimizers occurring once in the reference (mid_occ=1)
-            "-B2",  # Mismatch penalty (low for nearly identical sequences)
-            "-O1,24",  # Gap open penalty (low extension, high open)
-            "-s", "10",  # Minimal chaining score
-            "--max-chain-skip=300",  # Allow skipping many seeds (chain through repeats)
-            "-z", "10000,1000",  # High Z-drop (tolerate long gaps in chain)
-            "-r", "50000",  # Large bandwidth (50kb - tolerate structural variations)
-            "-t", str(threads),
-        ]
-    else:
-        # Conservative chaining for cross-species comparisons
-        cmd = [
-            mapper,
-            "-c",
-            "-f1",
-            "-B2",
-            "-O1,24",
-            "-s", "10",
-            "--max-chain-skip=80",
-            "-z", "2000,200",
-            "-t", str(threads),
-        ]
-
-    if preset:
-        cmd += ["-x", preset]
-    if k is not None:
-        cmd += ["-k", str(k)]
-    if w is not None:
-        cmd += ["-w", str(w)]
-    cmd += [str(ref), str(qry)]
+    cmd = [mapper, *options, "-t", str(threads), str(ref), str(qry)]
 
     mode = "permissive" if permissive else "conservative"
     logger.info(f"Running {mapper} ({mode} mode) -> {paf_gz_out} (stderr: {err_path})")
     run_to_gzip(cmd, paf_gz_out, err_path)
+    synteny_options_record(paf_gz_out).write_text(" ".join(options) + "\n")
 
 
 def run_gffread_extract_proteins(

@@ -926,8 +926,9 @@ Minimap2 alignments use permissive chaining parameters to create continuous chro
 - `--max-chain-skip=300`: Chain through repetitive regions
 - `-z 10000,1000`: Tolerate long gaps in alignment chains
 - `-r 50000`: Large bandwidth (50kb) to accommodate structural variations
+- `--no-long-join`: No joining of chains across long gaps, so a short insert of another chromosome inside a contig keeps its own alignment instead of being bridged over
 
-This permissive approach chains through homopolymer runs, tandem repeats, and ambiguous regions that would otherwise fragment alignments. The resulting megabase-scale blocks are suitable for chromosome classification and compositional analysis, balanced by downstream filtering (identity thresholds, minimum alignment length, gate filtering) to prevent spurious assignments.
+This permissive approach chains through homopolymer runs, tandem repeats, and ambiguous regions that would otherwise fragment alignments. The resulting megabase-scale blocks are suitable for chromosome classification and compositional analysis, balanced by downstream filtering (identity thresholds, minimum alignment length, gate filtering) to prevent spurious assignments. A cached PAF is reused only if it was made with the same minimap2 options (recorded in `<paf>.args`), so PAFs from earlier versions are realigned.
 
 #### Protein mode pipeline
 
