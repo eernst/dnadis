@@ -62,6 +62,10 @@ def _identify_parser(sub) -> None:
     p.add_argument("--derived", action="append", default=[], metavar="NAME=OF",
                    help="NAME was built from OF's contigs (e.g. scaffolds of them), or OF from "
                         "NAME's; neither is a sister of the other (repeatable)")
+    p.add_argument("--same-run-sisters", action="store_true",
+                   help="use the primary and haplotype contigs of one hifiasm run (FASTA paths, "
+                        "or names, that differ only in the .hap1/.hap2/.p_ctg suffix) as "
+                        "sisters of each other")
     p.add_argument("--no-sisters", action="store_true", help="reference evidence only")
     p.add_argument("--bam", action="append", metavar="NAME=PATH",
                    help="reads aligned to an assembly's input contigs (indexed BAM/CRAM)")
@@ -93,7 +97,8 @@ def _identify_parser(sub) -> None:
                    help="copies per sister that make the segment between the sides a repeat")
     g.add_argument("--min-chrom-frac", type=float, default=s.min_chrom_frac,
                    help="fraction of each junction chromosome a sister unit's chromosome "
-                        "contigs must hold for the unit to count")
+                        "contigs must hold (assigned length or macro-block reference span) "
+                        "for the unit to count")
     g.add_argument("--min-genotype-carriers", type=int, default=d.min_genotype_carriers,
                    help="same-genotype carriers (with no same-genotype contradiction) that "
                         "make a join genotype_specific instead of a misjoin")
@@ -101,8 +106,8 @@ def _identify_parser(sub) -> None:
                    help="a junction whose two sides are both aligned over less than this "
                         "fraction of their extent is reviewed, not broken")
     g.add_argument("--max-insert-bp", type=int, default=d.max_insert_bp,
-                   help="a shorter run between two runs of one chromosome is an insertion, "
-                        "not a misjoin")
+                   help="a run between two runs of one chromosome that is shorter on the "
+                        "contig, or has fewer aligned bp, is an insertion, not a misjoin")
     g = p.add_argument_group("telomeres")
     g.add_argument("--telomere-motif", default=d.telomere_motif,
                    help="telomere repeat motif ('' to skip the telomere check)")
@@ -171,6 +176,12 @@ def run_identify(args) -> int:
     fastas = _fofn_paths(args.fofn)
     fastas.update(_name_path_pairs(args.fasta, "fasta"))
     derived: Dict[str, Set[str]] = {}
+    if not args.same_run_sisters:
+        labels = {name: str(fastas.get(name, name)) for name in set(found) | set(sisters)}
+        for name, others in sorted(sis.same_run_groups(labels).items()):
+            derived.setdefault(name, set()).update(others)
+        for group in sorted({tuple(sorted(o | {n})) for n, o in derived.items()}):
+            logger.info(f"One hifiasm run, not sisters of each other: {', '.join(group)}")
     for item in args.derived:
         if "=" not in item:
             raise SystemExit(f"--derived expects NAME=OF, got {item}")

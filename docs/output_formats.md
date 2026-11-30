@@ -441,7 +441,7 @@ Organelle columns: `chrC_found` / `chrM_found` are `yes` (one `organelle_complet
 | `carriers`, `nearby`, `same_genotype_carriers`, `contradictors` | Unit labels per status (`<assembly>` or `<assembly>_<group>`) |
 | `reads_split`, `reads_split_pos`, `reads_split_through`, `reads_spanning` | With `--bam`: reads in the largest clipped-end cluster, its position and the reads running through that position, and the fewest reads through any point of the break interval (all of the shared segment, for a repeat break) |
 | `partner_junction` | Junction in another contig joining the same two chromosomes at nearby reference positions (the reciprocal product) |
-| `flags` | `homeolog_switch` (same chromosome number, different subgenomes), `reads_split`, `reads_span`, `reads_mixed`, `tandem_repeat` (a tandem array at the break or at an end of its interval), `interstitial_telomere` (a telomere array at the break), `short_insert` (a short run of another chromosome between two runs of one chromosome), `sparse_sides` (both sides aligned over less than 10% of their extent; reviewed, not broken) |
+| `flags` | `homeolog_switch` (same chromosome number, different subgenomes), `reads_split`, `reads_span`, `reads_mixed`, `tandem_repeat` (a tandem array at the break or at an end of its interval), `interstitial_telomere` (a telomere array at the break), `short_insert` (a short run of another chromosome between two runs of one chromosome), `nested_runs` (one side's run lies within the other's extent on the contig: an insertion in the outer chromosome's macro block; reviewed unless reads split it), `sparse_sides` (both sides aligned over less than 10% of their extent; reviewed, not broken) |
 | `evidence` | The counts in words |
 
 ## cobionts.tsv

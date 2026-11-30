@@ -46,10 +46,12 @@ reads) are that close to the target as well, so a same-genotype carrier may
 be a structural variant of that genotype rather than an inherited misjoin.
 
 A unit is a sister for a junction only when its chromosome contigs
-(``chrom_assigned``/``chrom_fragment``) assigned to each junction
-chromosome of a subgenome it holds add up to ``min_chrom_frac`` of that
-chromosome's reference length: a near-empty haplotype (a few Mb of
-fragments) cannot show where a chromosome continues.
+(``chrom_assigned``/``chrom_fragment``) hold ``min_chrom_frac`` of each
+junction chromosome of a subgenome it holds: a near-empty haplotype (a few
+Mb of fragments) cannot show where a chromosome continues.  What a unit
+holds of a chromosome is the larger of the length of its contigs assigned
+to it and the reference span of its macro blocks on it, so a chromosome
+fused to another (and assigned to that one) still counts.
 
 The chain ends refine the break: ``x_left`` is where the left side's sister
 chain stops on the junction contig, ``x_right`` where the right side's
@@ -68,7 +70,7 @@ from statistics import median_low
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from dnadis.alignment.external_tools import get_minimap2_exe
-from dnadis.misjoin.junctions import Junction, read_reference_lengths
+from dnadis.misjoin.junctions import Junction, read_macro_blocks, read_reference_lengths
 from dnadis.utils.io_utils import (
     merge_intervals,
     open_maybe_gzip,
@@ -157,6 +159,8 @@ class SisterContig:
     group: str           # query_subgenome ('' when the assembly has one copy)
     length: int
     ref_id: str = ""     # assigned reference chromosome
+    # reference intervals of its macro blocks: (ref_id, ref_start, ref_end)
+    ref_spans: Tuple[Tuple[str, int, int], ...] = ()
 
 
 @dataclass
@@ -181,6 +185,15 @@ class SisterAssembly:
                 out[self._label(c)].add(c.name)
         return dict(out)
 
+    def held_bp(self, label: str, ref: str) -> int:
+        """bp of reference chromosome *ref* that unit *label* holds: the
+        larger of its contigs assigned to *ref* and the merged reference span
+        of its macro blocks on *ref* (contigs assigned elsewhere included)."""
+        mine = [c for c in self.contigs.values() if self._label(c) == label]
+        assigned = sum(c.length for c in mine if c.ref_id == ref)
+        _, spanned = merge_intervals([(s, e) for c in mine for r, s, e in c.ref_spans if r == ref])
+        return max(assigned, spanned)
+
     def covers(self, label: str, sides: Sequence[Tuple[str, str]], min_frac: float) -> bool:
         """Whether unit *label* holds enough of each junction chromosome.
 
@@ -188,34 +201,73 @@ class SisterAssembly:
         the unit does not hold, or whose reference length is unknown (an
         older run, another reference), is not tested.
         """
-        mine = [c for c in self.contigs.values() if self._label(c) == label]
-        held = {c.subgenome for c in mine}
+        held = {c.subgenome for c in self.contigs.values() if self._label(c) == label}
         for ref, sg in sides:
             if sg not in held or ref not in self.ref_lengths:
                 continue
-            bp = sum(c.length for c in mine if c.ref_id == ref)
-            if bp < min_frac * self.ref_lengths[ref]:
+            if self.held_bp(label, ref) < min_frac * self.ref_lengths[ref]:
                 return False
         return True
 
 
-def load_sister(a: AssemblyOutputs) -> Optional[SisterAssembly]:
+def load_sister(a: AssemblyOutputs, min_block_bp: int = 10_000) -> Optional[SisterAssembly]:
+    """Chromosome contigs of a sister, with the reference spans of their
+    macro blocks (``min_block_bp`` aligned bp or more) on nuclear chromosomes."""
     fasta = a.chrs_fasta
     if fasta is None:
         return None
     s = SisterAssembly(a.name, fasta)
-    for row in read_contig_summary(a.contig_summary):
-        if row.get("classification") not in CHROM_CLASSES:
-            continue
+    s.ref_lengths, nuclear = read_reference_lengths(a.directory.parent)
+    rows = [r for r in read_contig_summary(a.contig_summary)
+            if r.get("classification") in CHROM_CLASSES]
+    # macro blocks name contigs by their input names
+    spans: Dict[str, List[Tuple[str, int, int]]] = defaultdict(list)
+    if rows and a.macro_blocks.exists():
+        for contig, blocks in read_macro_blocks(a.macro_blocks, nuclear).items():
+            spans[contig] = [(b.ref_id, b.ref_start, b.ref_end) for b in blocks
+                             if b.union_bp >= min_block_bp]
+    for row in rows:
         s.contigs[row["contig"]] = SisterContig(
             name=row["contig"],
             subgenome=row.get("assigned_subgenome") or "",
             group=row.get("query_subgenome") or "",
             length=int(row["length"]),
             ref_id=row.get("assigned_ref_id") or "",
+            ref_spans=tuple(spans.get(row.get("original_name") or row["contig"], ())),
         )
-    s.ref_lengths, _ = read_reference_lengths(a.directory.parent)
     return s if s.contigs else None
+
+
+_FASTA_EXT = re.compile(r"\.(?:fa|fasta|fna)(?:\.b?gz)?$")
+_HIFIASM_OUTPUT = re.compile(
+    r"\.(?:(?:bp|hic|dip)\.)?(?:hap[12]\.p_ctg|hap[12]|p_ctg|a_ctg|p_utg|r_utg)$")
+
+
+def hifiasm_run(label: str) -> Optional[str]:
+    """The hifiasm run an assembly comes from: its FASTA path (or name) with
+    the FASTA extension and hifiasm's output suffix (``.hic.hap1.p_ctg``,
+    ``.bp.p_ctg``, ``.hap2``, ...) removed; None without such a suffix."""
+    stem = _FASTA_EXT.sub("", str(label))
+    m = _HIFIASM_OUTPUT.search(stem)
+    return stem[:m.start()] if m and m.start() > 0 else None
+
+
+def same_run_groups(labels: Dict[str, str]) -> Dict[str, Set[str]]:
+    """assembly -> the other assemblies from its hifiasm run (``hifiasm_run``
+    of *labels*: assembly -> FASTA path or name).  The primary and haplotype
+    contigs of one run come from one assembly graph, so they are not
+    independent of each other."""
+    runs: Dict[str, Set[str]] = defaultdict(set)
+    for name, label in labels.items():
+        run = hifiasm_run(label)
+        if run is not None:
+            runs[run].add(name)
+    out: Dict[str, Set[str]] = {}
+    for names in runs.values():
+        for n in names:
+            if len(names) > 1:
+                out[n] = names - {n}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -231,14 +283,28 @@ class Region:
     subgenomes: Tuple[str, ...] = ()
 
 
+def nested(j: Junction) -> bool:
+    """One side's run lies within the other's extent on the contig: a macro
+    block of the outer chromosome reaches across the inner run."""
+    return j.right.qend <= j.left.qend or j.left.qstart >= j.right.qstart
+
+
 def junction_flanks(j: Junction, flank: int) -> Tuple[Tuple[int, int], Tuple[int, int]]:
     """Left and right flanks: up to *flank* bp of each side's run, outside the other run.
 
-    A flank is empty (start >= end) when one run lies within the other's extent.
+    When one run lies within the other's extent (``nested``), the inner run
+    itself is its side's flank, and the outer side's flank is the outer run
+    next to it: the switch is at the inner run's edge.
     """
-    left = (max(j.left.qstart, j.start - flank), min(j.left.qend, j.right.qstart))
-    right = (max(j.right.qstart, j.left.qend), min(j.right.qend, j.end + flank))
-    return left, right
+    left, right = j.left, j.right
+    if right.qend <= left.qend:
+        x = right.qstart
+        return (max(left.qstart, x - flank), x), (x, min(right.qend, x + flank))
+    if left.qstart >= right.qstart:
+        x = left.qend
+        return (max(left.qstart, x - flank), x), (x, min(right.qend, x + flank))
+    return ((max(left.qstart, j.start - flank), min(left.qend, right.qstart)),
+            (max(right.qstart, left.qend), min(right.qend, j.end + flank)))
 
 
 def build_regions(junctions: Dict[str, List[Junction]], flank: int) -> List[Region]:

@@ -36,7 +36,8 @@ Calls (``call`` column) and the default ``action``:
     (built from the same reads, or one derived from another's contigs), but
     when all of them agree the join may be a structural variant of that
     genotype; when one of them contradicts it, it is called on the
-    contradicting units as usual.
+    contradicting units as usual.  The primary and haplotype contigs of one
+    hifiasm run are not sisters of each other (``derived``).
 ``unresolved`` (review)
     Sisters neither carry nor contradict the join often enough.
 ``reference_only`` (review)
@@ -51,11 +52,15 @@ raises a ``misjoin`` or ``repeat_misjoin`` call to high confidence and is
 flagged ``interstitial_telomere``; other calls keep their action (a
 sister-supported join of chromosome ends is a fusion shared with sisters).
 
-A short run of another chromosome (contig extent under ``max_insert_bp``)
+A short run of another chromosome (contig extent or aligned bp under
+``max_insert_bp``: a few aligned blocks can spread over Mb of satellite)
 between two runs of one chromosome gives two junctions; a break at either
 would cut that chromosome, so a ``misjoin`` call there becomes
 ``insertion`` (review, flag ``short_insert``), unless the break is at a
-scaffold gap.  ``high`` confidence needs
+scaffold gap.  A run within the other side's extent on the contig (flag
+``nested_runs``: a macro block of the outer chromosome reaches across it)
+is an insertion in that block; its junction is not broken without reads.
+``high`` confidence needs
 units that ``end`` at the junction to be at most a tenth of the units with
 evidence.  When both sides' runs are sparse (aligned over less than
 ``min_side_density`` of their extent on the contig: scattered repeat hits
@@ -305,8 +310,12 @@ def decide(
     jc = JunctionCall(asm, j, call, action, confidence, breaks, units, core, copies)
     if is_homeolog_switch(j):
         jc.flags.append("homeolog_switch")
-    if j.right.qend <= j.left.qend or j.left.qstart >= j.right.qstart:
+    if sis.nested(j):
+        # the outer chromosome's macro block reaches across the inner run:
+        # an insertion in it, broken only on read evidence
         jc.flags.append("nested_runs")
+        if action == "break":
+            jc.action, jc.confidence = "review", "low"
     if core and core[0] == "scaffold_gap":
         jc.flags.append("scaffold_gap")
     if _side_density(j.left) < p.min_side_density and _side_density(j.right) < p.min_side_density:
@@ -326,13 +335,16 @@ def _side_density(s) -> float:
 
 def mark_short_inserts(calls: Sequence[JunctionCall], max_bp: int) -> None:
     """Turn misjoin calls around a short run between two runs of one chromosome
-    into insertions (*calls*: the junctions in contig order).  Breaks at
+    into insertions (*calls*: the junctions in contig order).  A run is short
+    when its extent or its aligned bp is under *max_bp* (blocks scattered
+    through a satellite array spread a short run over Mb).  Breaks at
     scaffold gaps are kept: cutting both gaps lifts a scaffolded contig out."""
     for a, b in zip(calls, calls[1:]):
         ja, jb = a.junction, b.junction
         mid = ja.right
         if (ja.contig != jb.contig or jb.index != ja.index + 1
-                or ja.left.ref_id != jb.right.ref_id or mid.qend - mid.qstart >= max_bp):
+                or ja.left.ref_id != jb.right.ref_id
+                or min(mid.qend - mid.qstart, mid.aligned_bp) >= max_bp):
             continue
         for jc in (a, b):
             if jc.call in ("misjoin", "repeat_misjoin") and "scaffold_gap" not in jc.flags:
@@ -791,7 +803,7 @@ def identify(
     sister_asms: Dict[str, sis.SisterAssembly] = {}
     if use_sisters:
         for name in sorted(inputs.sisters):
-            s = sis.load_sister(inputs.sisters[name])
+            s = sis.load_sister(inputs.sisters[name], params.min_block_bp)
             if s is not None:
                 sister_asms[name] = s
     has_sisters = any(set(sister_asms) - {t} for t in junctions)

@@ -361,6 +361,20 @@ def test_short_run_between_one_chromosome_is_an_insertion():
     assert [x.action for x in (a, b)] == ["break", "break"]
 
 
+def test_short_insert_by_aligned_bp():
+    # 90 kb aligned in blocks spread over 2 Mb of satellite
+    a = _call("c", 1, "chr1A", "chr6A", (0, 1_300_000), (2_900_000, 4_900_000))
+    b = _call("c", 2, "chr6A", "chr1A", (2_900_000, 4_900_000), (5_100_000, 9_000_000))
+    a.junction.right.aligned_bp = 90_000
+    idf.mark_short_inserts([a, b], 300_000)
+    assert [(x.call, x.action) for x in (a, b)] == [("insertion", "review")] * 2
+    a = _call("c", 1, "chr1A", "chr6A", (0, 1_300_000), (2_900_000, 4_900_000))
+    b = _call("c", 2, "chr6A", "chr1A", (2_900_000, 4_900_000), (5_100_000, 9_000_000))
+    a.junction.right.aligned_bp = 1_500_000
+    idf.mark_short_inserts([a, b], 300_000)
+    assert [x.call for x in (a, b)] == ["misjoin"] * 2
+
+
 def _sister(tmp_path, name, contigs, lengths):
     s = sis.SisterAssembly(name, tmp_path / f"{name}.fa")
     for cname, ref, sg, group, length in contigs:
@@ -384,6 +398,64 @@ def test_sister_units_need_the_junction_chromosomes(tmp_path):
     # untestable sides (another reference's names) do not exclude a unit
     assert [u.unit for u in units] == ["full", "other"]
     assert full.covers("full", [("chr10A", "A"), ("chr15P", "P")], 0.5)   # P not held
+
+
+def test_sister_unit_holds_a_chromosome_fused_to_another(tmp_path):
+    lengths = {"chr1A": 20_000_000, "chr2A": 20_000_000}
+    s = _sister(tmp_path, "fused", [("a", "chr1A", "A", "", 4_000_000),
+                                    ("b", "chr2A", "A", "", 36_000_000)], lengths)
+    # contig b, assigned to chr2A, carries 16 Mb of chr1A as well
+    assert not s.covers("fused", [("chr1A", "A")], 0.5)
+    s.contigs["b"] = sis.SisterContig("b", "A", "", 36_000_000, "chr2A",
+                                      (("chr2A", 0, 20_000_000), ("chr1A", 4_000_000, 20_000_000)))
+    assert s.held_bp("fused", "chr1A") == 16_000_000
+    assert s.covers("fused", [("chr1A", "A"), ("chr2A", "A")], 0.5)
+    # assigned length counts where the macro blocks span less
+    assert s.held_bp("fused", "chr2A") == 36_000_000
+
+
+def test_load_sister_reads_macro_block_spans(tmp_path):
+    root = tmp_path / "out"
+    (root / "reference").mkdir(parents=True)
+    (root / "reference" / "reference.ref_lengths.tsv").write_text(
+        "ref_id\tchrom_id\tsubgenome\tref_len\tkind\n"
+        "chr1A\tchr1\tA\t20000000\tnuclear\n"
+        "chr2A\tchr2\tA\t20000000\tnuclear\n"
+        "scaf_1\tscaf_1\tNA\t500000\tother\n")
+    _write_assembly(root, "sis", {"chr2A": "ACGT"}, [
+        {"contig": "chr2A", "original_name": "ptg2", "classification": "chrom_assigned",
+         "assigned_subgenome": "A", "length": 30_000_000},
+        {"contig": "debris_1", "original_name": "ptg9", "classification": "debris",
+         "assigned_subgenome": "A", "length": 100_000}],
+        [blk("ptg2", "chr2A", "+", 0, 20_000_000, 0, 20_000_000, length=30_000_000),
+         blk("ptg2", "chr1A", "+", 20_000_000, 30_000_000, 10_000_000, 20_000_000, length=30_000_000),
+         blk("ptg2", "scaf_1", "+", 5_000, 400_000, 0, 395_000, length=30_000_000),
+         blk("ptg2", "chr1A", "+", 1_000, 6_000, 0, 5_000, length=30_000_000)])
+    s = sis.load_sister(sis.AssemblyOutputs("sis", root / "sis"))
+    assert list(s.contigs) == ["chr2A"]
+    # scaffold and sub-minimum blocks are left out
+    assert s.contigs["chr2A"].ref_spans == (("chr2A", 0, 20_000_000), ("chr1A", 10_000_000, 20_000_000))
+    assert s.held_bp("sis", "chr1A") == 10_000_000
+
+
+def test_hifiasm_runs():
+    d = "/data/asm/l1-ul"
+    assert sis.hifiasm_run(f"{d}/l1-ul.hic.hap1.p_ctg.fasta.gz") == f"{d}/l1-ul"
+    assert sis.hifiasm_run(f"{d}/l1-ul.hic.p_ctg.fa") == f"{d}/l1-ul"
+    assert sis.hifiasm_run(f"{d}/l1-ul.bp.hap2.p_ctg.fna.bgz") == f"{d}/l1-ul"
+    assert sis.hifiasm_run("l1-ul.hap2") == "l1-ul"
+    assert sis.hifiasm_run("l1-ul.p_ctg") == "l1-ul"
+    assert sis.hifiasm_run("asm1") is None
+    assert sis.hifiasm_run("/data/asm1_rescaf.fasta.gz") is None
+    groups = sis.same_run_groups({
+        "a.p_ctg": f"{d}/l1-ul.hic.p_ctg.fasta.gz",
+        "a.hap1": f"{d}/l1-ul.hic.hap1.p_ctg.fasta.gz",
+        "b.p_ctg": "/data/asm/l1/l1.hic.p_ctg.fasta.gz",      # another run of one line
+        "c.hap1": "c.hap1", "c.hap2": "c.hap2",               # names only
+        "d": "d",
+    })
+    assert groups == {"a.p_ctg": {"a.hap1"}, "a.hap1": {"a.p_ctg"},
+                      "c.hap1": {"c.hap2"}, "c.hap2": {"c.hap1"}}
 
 
 def test_query_files_are_keyed_by_region_set(tmp_path):
@@ -511,11 +583,57 @@ def test_sister_spanning_an_inserted_run():
     assert ev.status == "spans"
 
 
-def test_nested_runs_have_an_empty_flank():
-    j = _junction()
-    j.right.qstart, j.right.qend = 2_000_000, 2_500_000     # right run inside the left one
-    (l0, l1), (r0, r1) = sis.junction_flanks(j, 300_000)
-    assert r1 <= r0
+def _nested_junction():
+    """A chr9A run inside the extent of a chr7A macro block that reaches across it."""
+    blocks = [
+        blk("q", "chr7A", "+", 0, 2_000_000, 0, 2_000_000, union=1_700_000, length=2_000_000),
+        blk("q", "chr9A", "+", 1_200_000, 1_400_000, 5_000_000, 5_200_000, length=2_000_000),
+    ]
+    (j,) = find_junctions({"q": blocks})
+    return j
+
+
+def test_nested_run_is_its_own_flank():
+    j = _nested_junction()
+    assert sis.nested(j)
+    # the outer run before the inner one, and the inner run itself
+    assert sis.junction_flanks(j, 300_000) == ((900_000, 1_200_000), (1_200_000, 1_400_000))
+    assert sis.junction_flanks(j, 100_000) == ((1_100_000, 1_200_000), (1_200_000, 1_300_000))
+    # left run inside the right one's extent
+    j.left.qstart, j.left.qend = 300_000, 500_000
+    j.right.qstart, j.right.qend = 0, 2_000_000
+    assert sis.nested(j)
+    assert sis.junction_flanks(j, 300_000) == ((300_000, 500_000), (500_000, 800_000))
+    assert not sis.nested(_junction())
+
+
+def test_sister_through_a_nested_run():
+    j = _nested_junction()
+    # one sister contig collinear across the inner run: it holds the same sequence
+    hits = [hit(900_000, 2_000_000, "s7", 3_000_000, 4_100_000, 9_000_000)]
+    assert sis.evaluate_unit(j, hits, "u", {"s7"}, P).status == "carries"
+    hits = [hit(900_000, 2_000_000, "s7", 3_000_000, 4_100_000, 9_000_000, ident=1.0)]
+    assert sis.evaluate_unit(j, hits, "u", {"s7"}, P).status == "carries_same_genotype"
+    # the sister lacks the inner run: the outer chromosome resumes after it
+    hits = [hit(900_000, 1_200_000, "s7", 3_000_000, 3_300_000, 9_000_000),
+            hit(1_400_000, 2_000_000, "s7", 3_300_000, 3_900_000, 9_000_000)]
+    assert sis.evaluate_unit(j, hits, "u", {"s7"}, P).status == "spans"
+    # the inner run lies elsewhere in the sister and the outer one continues past it
+    hits = [hit(900_000, 1_190_000, "s7", 3_000_000, 3_290_000, 9_000_000),
+            hit(1_210_000, 1_400_000, "s9", 100_000, 290_000, 9_000_000)]
+    assert sis.evaluate_unit(j, hits, "u", {"s7", "s9"}, P).status == "contradicts"
+
+
+def test_decide_nested_junction_needs_reads_to_break():
+    j = _nested_junction()
+    units = [sis.UnitEvidence(f"u{i}", "contradicts", "a", "b", x_left=1_190_000, x_right=1_210_000,
+                              left_continues=True, right_continues=True) for i in range(4)]
+    jc = idf.decide("asm", j, units, idf.IdentifyParams(), [])
+    assert (jc.call, jc.action, jc.confidence) == ("misjoin", "review", "low")
+    assert "nested_runs" in jc.flags
+    idf.apply_reads(jc, [rd.ReadEvidence(split_reads=12, split_pos=1_200_000, spanning=0)],
+                    rd.ReadParams())
+    assert (jc.action, jc.confidence) == ("break", "high")
 
 
 # ---------------------------------------------------------------------------
