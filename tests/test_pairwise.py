@@ -544,7 +544,7 @@ def test_minimap2_synteny_writes_options_record(tmp_path, monkeypatch):
     )
 
 
-def test_pairwise_cache_requires_same_paf_options(tmp_path):
+def test_pairwise_cache_requires_same_options_record(tmp_path):
     import os
     import dnadis.alignment.external_tools as et
     import dnadis.alignment.pairwise as pw
@@ -560,27 +560,58 @@ def test_pairwise_cache_requires_same_paf_options(tmp_path):
     old = macro.stat().st_mtime - 100
     os.utime(left, (old, old))
     os.utime(right, (old, old))
-    paf = tmp_path / "a_vs_b.paf.gz"
-    opts = et.synteny_minimap2_options("asm20", None, None, permissive=True)
+    opts = pw.pairwise_minimap2_options("asm20", None, None)
+    record = et.synteny_options_record(macro)
 
-    # Neither PAF nor record (PAF removed by cleanup): nothing says it changed.
+    # No record (earlier version, or protein mode): recomputed, with or
+    # without a PAF beside it.
+    assert not pw.pairwise_cache_is_current(macro, left, right, opts)
+
+    record.write_text(" ".join(o for o in opts if o != "--no-long-join") + "\n")
+    assert not pw.pairwise_cache_is_current(macro, left, right, opts)
+
+    record.write_text(" ".join(opts) + "\n")
     assert pw.pairwise_cache_is_current(macro, left, right, opts)
 
-    # PAF without a record predates records.
+    # Protein mode does not check the record.
+    record.unlink()
+    assert pw.pairwise_cache_is_current(macro, left, right, None)
+
+
+def test_pairwise_nucleotide_writes_tsv_record_and_reuses_without_paf(
+    tmp_path, monkeypatch,
+):
+    """The TSV record survives cleanup removing the PAF."""
     import gzip
-    with gzip.open(paf, "wt") as fh:
-        fh.write("q\t4\t0\t4\t+\tchr1A\t4\t0\t4\t4\t4\t60\n")
-    os.utime(paf, (old, old))
-    assert not pw.pairwise_cache_is_current(macro, left, right, opts)
+    import dnadis.alignment.external_tools as et
+    import dnadis.alignment.pairwise as pw
 
-    et.synteny_options_record(paf).write_text(" ".join(opts[:-2]) + "\n")
-    assert not pw.pairwise_cache_is_current(macro, left, right, opts)
+    left = tmp_path / "left.fa"
+    right = tmp_path / "right.fa"
+    left.write_text(">chr1A\n" + "ACGT" * 50 + "\n")
+    right.write_text(">ctg1\n" + "ACGT" * 50 + "\n")
+    calls = []
 
-    et.synteny_options_record(paf).write_text(" ".join(opts) + "\n")
-    assert pw.pairwise_cache_is_current(macro, left, right, opts)
+    def fake_run_minimap2_synteny(ref, qry, paf_gz_out, **kw):
+        calls.append(paf_gz_out)
+        with gzip.open(paf_gz_out, "wt") as fh:
+            fh.write("ctg1\t200\t0\t200\t+\tchr1A\t200\t0\t200\t200\t200\t60\n")
 
-    # Record kept after cleanup removes the PAF still decides.
-    paf.unlink()
-    assert pw.pairwise_cache_is_current(macro, left, right, opts)
-    et.synteny_options_record(paf).write_text("-c -x asm5\n")
-    assert not pw.pairwise_cache_is_current(macro, left, right, opts)
+    monkeypatch.setattr(pw, "run_minimap2_synteny", fake_run_minimap2_synteny)
+    prefix = tmp_path / "a_vs_b"
+    kw = dict(preset="asm20", assign_minlen=1, assign_chain_min_bp=1)
+    tsv = pw.compute_pairwise_synteny(left, right, "a", "b", prefix, 1, **kw)
+    assert tsv is not None and len(calls) == 1
+    opts = pw.pairwise_minimap2_options("asm20", None, None)
+    assert et.synteny_options_match(tsv, opts)
+
+    (tmp_path / "a_vs_b.paf.gz").unlink()  # as dnadis cleanup does
+    assert pw.pairwise_cache_is_current(tsv, left, right, opts)
+    assert pw.compute_pairwise_synteny(left, right, "a", "b", prefix, 1, **kw) == tsv
+    assert len(calls) == 1
+
+    # A record from other options: recomputed, and the record replaced.
+    et.synteny_options_record(tsv).write_text("-c -x asm5\n")
+    assert pw.compute_pairwise_synteny(left, right, "a", "b", prefix, 1, **kw) == tsv
+    assert len(calls) == 2
+    assert et.synteny_options_match(tsv, opts)

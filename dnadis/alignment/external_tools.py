@@ -196,14 +196,17 @@ def synteny_minimap2_options(
     return opts
 
 
-def synteny_options_record(paf_gz: Path) -> Path:
-    """Sidecar file holding the minimap2 options a synteny PAF was made with."""
-    return Path(f"{paf_gz}.args")
+def synteny_options_record(output: Path) -> Path:
+    """Sidecar file holding the minimap2 options *output* was made with.
+
+    *output* is a synteny PAF, or a pairwise macro_blocks TSV derived from one.
+    """
+    return Path(f"{output}.args")
 
 
-def synteny_options_match(paf_gz: Path, options: List[str]) -> bool:
-    """True if *paf_gz*'s options record exists and equals *options*."""
-    record = synteny_options_record(paf_gz)
+def synteny_options_match(output: Path, options: List[str]) -> bool:
+    """True if *output*'s options record exists and equals *options*."""
+    record = synteny_options_record(output)
     try:
         return record.read_text().split() == options
     except OSError:

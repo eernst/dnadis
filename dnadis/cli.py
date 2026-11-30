@@ -2952,6 +2952,7 @@ def main():
             from dnadis.alignment.pairwise import (
                 compute_pairwise_synteny,
                 pairwise_cache_is_current,
+                pairwise_minimap2_options,
             )
             from dnadis.utils.resource_estimation import estimate_pairwise_resources
 
@@ -2990,9 +2991,7 @@ def main():
 
             use_cluster_pw = cluster_config.enabled
             pw_paf_options = (
-                synteny_minimap2_options(
-                    args.preset, args.kmer, args.window, permissive=True,
-                )
+                pairwise_minimap2_options(args.preset, args.kmer, args.window)
                 if args.synteny_mode == "nucleotide" else None
             )
             any_has_sg = any(r.per_subgenome_chrs for r in results)

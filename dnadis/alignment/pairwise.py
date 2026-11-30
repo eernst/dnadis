@@ -69,33 +69,31 @@ def _cached_ref_ids_match(macro_blocks_tsv: Path) -> bool:
     return True
 
 
-def _paf_options_changed(paf_gz: Path, options: List[str]) -> bool:
-    """True if *paf_gz* was made with minimap2 options other than *options*.
-
-    A PAF without an options record predates the record and counts as
-    changed.  With neither file present (PAF removed by ``dnadis cleanup``
-    before records were written), nothing says the options changed.
-    """
-    if synteny_options_record(paf_gz).exists():
-        return not synteny_options_match(paf_gz, options)
-    return file_exists_and_valid(paf_gz)
+def pairwise_minimap2_options(
+    preset: Optional[str], kmer: Optional[int], window: Optional[int],
+) -> List[str]:
+    """minimap2 options of the nucleotide pairwise alignment (permissive)."""
+    return synteny_minimap2_options(preset, kmer, window, permissive=True)
 
 
 def pairwise_cache_is_current(
     macro_blocks_tsv: Path,
     left_fasta: Path,
     right_fasta: Path,
-    paf_options: Optional[List[str]] = None,
+    minimap2_options: Optional[List[str]] = None,
 ) -> bool:
     """True if a cached pairwise macro_blocks TSV can be reused as is.
 
-    With *paf_options* (nucleotide mode), the PAF beside the TSV must also
-    have been made with those minimap2 options.
+    With *minimap2_options* (nucleotide mode), the TSV's options record
+    (``<tsv>.args``, written with the TSV) must equal them.  A TSV without
+    a record was made by an earlier version, or in protein mode, and is
+    recomputed.  The record sits beside the TSV rather than only beside
+    the PAF, since ``dnadis cleanup`` removes pairwise PAFs.
     """
-    if paf_options is not None:
-        paf_gz = Path(str(macro_blocks_tsv).removesuffix(".macro_blocks.tsv") + ".paf.gz")
-        if _paf_options_changed(paf_gz, paf_options):
-            return False
+    if minimap2_options is not None and not synteny_options_match(
+        macro_blocks_tsv, minimap2_options,
+    ):
+        return False
     return output_is_current(
         macro_blocks_tsv, left_fasta, right_fasta,
     ) and _cached_ref_ids_match(macro_blocks_tsv)
@@ -204,9 +202,8 @@ def compute_pairwise_synteny(
     if (
         synteny_mode != "protein"
         and file_exists_and_valid(macro_blocks_tsv)
-        and _paf_options_changed(
-            Path(str(outprefix) + ".paf.gz"),
-            synteny_minimap2_options(preset, kmer, window, permissive=True),
+        and not synteny_options_match(
+            macro_blocks_tsv, pairwise_minimap2_options(preset, kmer, window),
         )
     ):
         logger.info(
@@ -246,6 +243,9 @@ def compute_pairwise_synteny(
             logger.info(f"Pairwise macro_blocks exists, reusing: {macro_blocks_tsv}")
             return macro_blocks_tsv
 
+    # The TSV is rewritten below; only the nucleotide path writes a new
+    # record, so a protein-mode TSV never carries a nucleotide record.
+    synteny_options_record(macro_blocks_tsv).unlink(missing_ok=True)
     if synteny_mode == "protein":
         if proteins_faa is None or not file_exists_and_valid(proteins_faa):
             logger.warning(
@@ -372,6 +372,9 @@ def _compute_pairwise_synteny_nucleotide(
     )
 
     write_macro_blocks_tsv(macro_blocks_tsv, ev.macro_block_rows, ref_norm_to_orig=None)
+    synteny_options_record(macro_blocks_tsv).write_text(
+        " ".join(pairwise_minimap2_options(preset, kmer, window)) + "\n"
+    )
     logger.info(
         f"Pairwise macro_blocks: {macro_blocks_tsv} "
         f"({len(ev.macro_block_rows)} blocks)"

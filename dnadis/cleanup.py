@@ -157,7 +157,7 @@ def build_plan(
 
     pairwise = results_dir / "pairwise"
     if pairwise.is_dir():
-        plan.add("pairwise PAFs", pairwise.rglob("*.paf.gz"))
+        plan.add("pairwise PAFs", [*pairwise.rglob("*.paf.gz"), *pairwise.rglob("*.paf.gz.args")])
 
     misjoin = results_dir / "misjoin_work"
     if misjoin.is_dir():
