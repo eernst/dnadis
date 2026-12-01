@@ -2994,6 +2994,7 @@ def main():
                 pairwise_minimap2_options(args.preset, args.kmer, args.window)
                 if args.synteny_mode == "nucleotide" else None
             )
+            pw_protein = args.synteny_mode == "protein"
             any_has_sg = any(r.per_subgenome_chrs for r in results)
             pairwise_futures = []  # (pair_name, future)
 
@@ -3032,6 +3033,7 @@ def main():
                         macro_tsv = Path(str(pair_prefix) + ".macro_blocks.tsv")
                         if pairwise_cache_is_current(
                             macro_tsv, left_fasta, right_fasta, pw_paf_options,
+                            protein=pw_protein,
                         ):
                             logger.info(f"Reusing cached pairwise: {macro_tsv}")
                             pairwise_pairs.append((pair_name, macro_tsv))
@@ -3068,6 +3070,7 @@ def main():
                     macro_tsv = Path(str(pair_prefix) + ".macro_blocks.tsv")
                     if pairwise_cache_is_current(
                         macro_tsv, left_fasta, right_fasta, pw_paf_options,
+                        protein=pw_protein,
                     ):
                         logger.info(f"Reusing cached pairwise: {macro_tsv}")
                         pairwise_pairs.append((pair_name, macro_tsv))
@@ -3135,6 +3138,7 @@ def main():
                     macro_tsv = Path(str(pair_prefix) + ".macro_blocks.tsv")
                     if pairwise_cache_is_current(
                         macro_tsv, left_fasta, right_fasta, pw_paf_options,
+                        protein=pw_protein,
                     ):
                         logger.info(f"Reusing cached pairwise: {macro_tsv}")
                         pairwise_pairs.append((pair_name, macro_tsv))

@@ -573,9 +573,45 @@ def test_pairwise_cache_requires_same_options_record(tmp_path):
     record.write_text(" ".join(opts) + "\n")
     assert pw.pairwise_cache_is_current(macro, left, right, opts)
 
-    # Protein mode does not check the record.
+    # Protein mode: a TSV with a record was made in nucleotide mode.
+    assert not pw.pairwise_cache_is_current(macro, left, right, None, protein=True)
     record.unlink()
-    assert pw.pairwise_cache_is_current(macro, left, right, None)
+    assert pw.pairwise_cache_is_current(macro, left, right, None, protein=True)
+
+
+def test_protein_mode_recomputes_nucleotide_tsv_after_cleanup(tmp_path, monkeypatch):
+    """With every pairwise PAF removed (as dnadis cleanup does), the options
+    record still marks a TSV as nucleotide-made, so protein mode recomputes."""
+    import os
+    import dnadis.alignment.external_tools as et
+    import dnadis.alignment.pairwise as pw
+
+    left = tmp_path / "left.fa"
+    right = tmp_path / "right.fa"
+    faa = tmp_path / "prot.faa"
+    left.write_text(">chr1A\nACGT\n")
+    right.write_text(">ctg1\nACGT\n")
+    faa.write_text(">p1\nMK\n")
+    tsv = tmp_path / "a_vs_b.macro_blocks.tsv"
+    tsv.write_text("contig\tcontig_len\tref_id\nctg1\t4\tchr1A\n")
+    et.synteny_options_record(tsv).write_text("-c --no-long-join\n")
+    old = tsv.stat().st_mtime - 100
+    for p in (left, right):
+        os.utime(p, (old, old))
+
+    calls = []
+
+    def fake_protein(**kw):
+        calls.append(kw)
+        return kw["outprefix"].with_suffix(".macro_blocks.tsv")
+
+    monkeypatch.setattr(pw, "_compute_pairwise_synteny_protein", fake_protein)
+    pw.compute_pairwise_synteny(
+        left, right, "a", "b", tmp_path / "a_vs_b", 1,
+        synteny_mode="protein", proteins_faa=faa,
+    )
+    assert len(calls) == 1
+    assert not et.synteny_options_record(tsv).exists()
 
 
 def test_pairwise_nucleotide_writes_tsv_record_and_reuses_without_paf(
