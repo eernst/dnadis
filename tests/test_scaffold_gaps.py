@@ -2,15 +2,20 @@
 from __future__ import annotations
 
 import random
+import sys
+from pathlib import Path
 
 from dnadis.models import ContigClassification
 from dnadis.output import scaffolding
 from dnadis.output.scaffolding import (
     BRACKET_SLACK,
+    INVERTED_STUB_BP,
     OFF_TARGET_MAX_BP,
-    _off_target_bp,
+    _footprints,
     _gap_bracket,
     _index_ref_blocks,
+    _off_target_bp,
+    _out_of_order_fragments,
     _place_fragments_in_gaps,
     _RefBlock,
     _scaffold_from_ragtag_agp,
@@ -18,6 +23,10 @@ from dnadis.output.scaffolding import (
     scaffold_chromosomes,
 )
 from dnadis.utils.sequence_utils import reverse_complement
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tests.scaffold_helpers import fake_ragtag  # noqa: E402
 
 REF = "chr1A"
 
@@ -85,6 +94,77 @@ def test_short_blocks_are_not_flanks():
     ]
     br = _gap_bracket("a", (1_000, 1_010), blocks)
     assert br.left_ref == 1_800_000
+
+
+def test_short_inverted_block_at_gap_edge_is_passed_over():
+    """A short block at the gap edge on the strand opposite the other flank
+    and the next block out on its side does not make the bracket an
+    opposite-strand one; a fragment from between the flanks then fits."""
+    left = _blk("-", 0, 900, 7_576_000, 7_900_000)
+    stub = _blk("+", 1_010, 1_030, 7_154_000, 7_172_000, bp=21_000)
+    beyond = _blk("-", 1_100, 1_500, 6_890_000, 7_136_000)
+    br = _gap_bracket("a", (1_000, 1_010), [left, stub, beyond])
+    assert (br.left_strand, br.right_strand) == ("-", "-")
+    assert (br.left_ref, br.right_ref) == (7_576_000, 7_136_000)
+    assert br.fit(7_220_000, 7_343_000, "-") is not None
+    # A block of INVERTED_STUB_BP or more is a flank in its own right.
+    long_stub = _blk("+", 1_010, 1_070, 7_154_000, 7_214_000, bp=INVERTED_STUB_BP)
+    br = _gap_bracket("a", (1_000, 1_010), [left, long_stub, beyond])
+    assert (br.left_strand, br.right_strand) == ("-", "+")
+    # With no block beyond it on the other flank's strand, it stays.
+    br = _gap_bracket("a", (1_000, 1_010), [left, stub])
+    assert (br.left_strand, br.right_strand) == ("-", "+")
+    # A fragment overlapping the passed-over block on the reference by half
+    # its span or more repeats sequence the anchor holds.
+    br = _gap_bracket("a", (1_000, 1_010), [left, stub, beyond])
+    assert br.fit(7_160_000, 7_300_000, "-") is None
+    assert br.fit(7_168_000, 7_300_000, "-") is not None
+
+
+def test_short_inverted_block_left_of_gap_is_passed_over():
+    stub = _blk("-", 940, 990, 2_010_000, 2_040_000, bp=30_000)
+    left = _blk("+", 0, 900, 1_000_000, 1_900_000)
+    right = _blk("+", 1_100, 1_500, 2_300_000, 2_700_000)
+    br = _gap_bracket("a", (1_000, 1_010), [left, stub, right])
+    assert (br.left_strand, br.right_strand) == ("+", "+")
+    assert (br.left_ref, br.right_ref) == (1_900_000, 2_300_000)
+    assert br.fit(2_100_000, 2_250_000, "+") is not None
+
+
+def test_fragment_overlapping_blocks_passed_over_does_not_fit():
+    """Short blocks between the passed-over stub and the new flank are anchor
+    sequence too: a fragment overlapping one on the reference does not fit,
+    however far the new flank lies from the gap."""
+    left = _blk("-", 0, 900, 7_576_000, 7_900_000)
+    stub = _blk("+", 1_010, 1_030, 7_154_000, 7_172_000, bp=21_000)
+    short = _blk("-", 40_000, 45_000, 7_300_000, 7_310_000, bp=8_000)
+    far = _blk("-", 1_030 + 2 * BRACKET_SLACK, 1_030 + 2 * BRACKET_SLACK + 400_000,
+               6_890_000, 7_136_000)
+    br = _gap_bracket("a", (1_000, 1_010), [left, stub, short, far])
+    assert (br.left_strand, br.right_strand) == ("-", "-")
+    assert br.passed_over == ((7_154_000, 7_172_000), (7_300_000, 7_310_000))
+    assert br.fit(7_220_000, 7_343_000, "-") is None
+    assert br.fit(7_400_000, 7_500_000, "-") is not None
+
+
+def test_passed_over_stub_overlapping_the_new_flank_is_kept():
+    """A stub that overlaps the new flank on the contig by a few bp lies
+    outside the window between them, but its reference span is still
+    anchor sequence."""
+    left = _blk("-", 0, 900, 7_576_000, 7_900_000)
+    stub = _blk("+", 1_010, 1_105, 7_154_000, 7_172_000, bp=21_000)
+    beyond = _blk("-", 1_100, 1_500, 6_890_000, 7_136_000)
+    br = _gap_bracket("a", (1_000, 1_010), [left, stub, beyond])
+    assert (br.left_strand, br.right_strand) == ("-", "-")
+    assert br.passed_over == ((7_154_000, 7_172_000),)
+    assert br.fit(7_160_000, 7_300_000, "-") is None
+    # Left of the gap, overlapping the new flank's end.
+    stub = _blk("-", 895, 990, 2_010_000, 2_040_000, bp=30_000)
+    left = _blk("+", 0, 900, 1_000_000, 1_900_000)
+    right = _blk("+", 1_100, 1_500, 2_300_000, 2_700_000)
+    br = _gap_bracket("a", (1_000, 1_010), [left, stub, right])
+    assert br.passed_over == ((2_010_000, 2_040_000),)
+    assert br.fit(2_000_000, 2_250_000, "+") is None
 
 
 def test_fit_between_same_strand_flanks():
@@ -397,6 +477,93 @@ def test_builtin_scaffold_expands_filled_anchor(tmp_path, monkeypatch):
     assert all(c.scaffold_exclusion is None for c in clfs)
 
 
+def test_footprint_spans_the_contig_ends():
+    """A block inside the contig that aligns past its ends on the reference
+    (a transposed segment) does not widen its footprint."""
+    blocks = _index_ref_blocks([
+        _row("a", "+", 0, 900, 1_000_000, 1_900_000),
+        _row("a", "+", 900, 1_000, 7_500_000, 7_600_000),
+        _row("a", "+", 1_000, 2_000, 2_000_000, 3_000_000),
+        _row("f", "-", 0, 300, 4_000_000, 4_300_000),
+    ])
+    fps = _footprints(["a", "f", "none"], REF, blocks)
+    assert fps == {"a": (1_000_000, 3_000_000), "f": (4_000_000, 4_300_000)}
+
+
+def test_footprint_ends_skip_short_stray_blocks():
+    """A short block at a contig end that aligns far away (a repeat copy) is
+    not taken as an end; of blocks sharing an end position, the longest is."""
+    blocks = _index_ref_blocks([
+        _row("a", "-", 0, 10, 1_260_000, 1_270_000, bp=9_900),
+        _row("a", "+", 1_000, 1_500, 13_250_000, 13_900_000, bp=150_000),
+        _row("a", "+", 1_600, 2_100, 14_100_000, 14_500_000, bp=200_000),
+        _row("a", "-", 2_090, 2_100, 17_000_000, 17_010_000, bp=10_000),
+        # Two blocks starting at one position: the longer is the end.
+        _row("b", "+", 0, 50, 9_000_000, 9_010_000, bp=10_000),
+        _row("b", "+", 0, 500, 5_000_000, 5_500_000, bp=400_000),
+        _row("b", "+", 500, 900, 5_500_000, 5_900_000, bp=300_000),
+        # Only short blocks: all of them are used.
+        _row("c", "+", 0, 10, 100_000, 110_000, bp=9_000),
+        _row("c", "+", 20, 30, 200_000, 210_000, bp=9_000),
+    ])
+    fps = _footprints(["a", "b", "c"], REF, blocks)
+    assert fps == {
+        "a": (13_250_000, 14_500_000), "b": (5_000_000, 5_900_000), "c": (100_000, 210_000),
+    }
+
+
+def test_out_of_order_midpoint_rule():
+    fps = {
+        "a": (1_000_000, 3_000_000),
+        "in": (2_000_000, 2_100_000),     # midpoint inside a
+        "edge": (2_900_000, 3_300_000),   # extends past a's end, midpoint outside
+        "x": (5_000_000, 5_400_000),
+        "y": (5_100_000, 5_300_000),      # nested in x
+    }
+    frags = {"in", "edge", "x", "y"}
+    assert _out_of_order_fragments(["in", "a", "edge"], frags, fps) == {"in": "a"}
+    # After y is left out, x and the anchor become adjacent and are compared.
+    assert _out_of_order_fragments(["a", "y", "x"], frags, fps) == {"y": "x"}
+    assert _out_of_order_fragments(["a", "x", "in"], frags, fps) == {}
+    # Of two equally wide copies only the later is left out; copies lying
+    # within an anchor are both left out, and anchors never are.
+    same = {"p": (0, 100), "q": (0, 100), "a": (0, 100)}
+    assert _out_of_order_fragments(["p", "q"], {"p", "q"}, same) == {"q": "p"}
+    assert _out_of_order_fragments(["p", "q", "a"], {"p", "q"}, same) == {"q": "a", "p": "a"}
+
+
+def test_out_of_order_waits_for_a_neighbour_left_out():
+    """A fragment lying within a neighbour that is itself left out is compared
+    with its next neighbour instead."""
+    fps = {
+        "a": (0, 10_000_000),
+        "f1": (9_000_000, 10_600_000),    # midpoint inside a
+        "f2": (10_200_000, 10_400_000),   # inside f1, past a's end
+    }
+    assert _out_of_order_fragments(["a", "f1", "f2"], {"f1", "f2"}, fps) == {"f1": "a"}
+
+
+def test_gap_placed_fragment_is_not_checked_against_ragtag_order(tmp_path, monkeypatch):
+    """A fragment placed into an anchor's gap lies within the anchor's
+    reference footprint, but it is part of the composite RagTag scaffolds, so
+    the reference-order check of RagTag's joins leaves it in place."""
+
+    seqs, clfs, kwargs = _gapped_inputs(tmp_path, t2t=False)
+    monkeypatch.setattr(scaffolding, "have_exe", lambda exe: True)
+    monkeypatch.setattr(scaffolding, "_run_ragtag_scaffold", fake_ragtag(
+        ["a", "g"], {"a": 0.5, "g": 0.01},
+    ))
+    scaffolded, agp, _ = scaffold_chromosomes(
+        contig_orientations={"a": False, "f": False, "g": False},
+        work_dir=tmp_path / "s", **kwargs,
+    )
+    filled = (seqs["a"][:900] + "N" * 5 + reverse_complement(seqs["f"]) + "N" * 5
+              + seqs["a"][910:])
+    assert scaffolded == {"chr1A": filled + "N" * 5 + seqs["g"]}
+    assert [line.split("\t")[5] for line in agp if line.split("\t")[4] == "W"] == ["a", "f", "a", "g"]
+    assert all(c.scaffold_exclusion is None for c in clfs)
+
+
 def test_ragtag_agp_expands_reversed_composite(tmp_path):
     seqs = {"a": _seq(100, 5), "f": _seq(30, 6), "g": _seq(40, 7)}
     composites = {"a": [
@@ -409,7 +576,7 @@ def test_ragtag_agp_expands_reversed_composite(tmp_path):
         "chr1A_RagTag\t41\t140\t2\tU\t100\tscaffold\tyes\talign_genus\n"
         "chr1A_RagTag\t141\t230\t3\tW\ta\t1\t90\t-\n"
     )
-    seq, lines, unplaced = _scaffold_from_ragtag_agp(
+    seq, lines, unplaced, _ = _scaffold_from_ragtag_agp(
         agp, seqs, "chr1A", 5, "chr1A", composites=composites,
     )
     assert unplaced == []

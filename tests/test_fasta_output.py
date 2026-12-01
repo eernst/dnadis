@@ -4,6 +4,8 @@ from __future__ import annotations
 import gzip
 import shutil
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -20,6 +22,10 @@ from dnadis.utils.sequence_utils import (
     reverse_complement,
     write_fasta_if_changed,
 )
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tests.scaffold_helpers import fake_ragtag, macro_row  # noqa: E402
 
 
 def _clf(name, new_name, cls, ref=None, **kw):
@@ -383,6 +389,176 @@ def test_own_assembly_copies_in_t2t_and_fragment_only_groups(tmp_path, monkeypat
         "chr2A_f3": seqs["hapF"],
     }
     assert [c.original_name for c in clfs if c.scaffold_exclusion] == ["hapT", "hapF"]
+
+
+def test_fragments_ragtag_joins_out_of_reference_order_are_left_out(
+    tmp_path, monkeypatch, caplog,
+):
+    """A fragment that RagTag joins beside a contig whose reference footprint
+    contains its own (by midpoint) is emitted on its own, whatever RagTag's
+    location confidence; a fragment that only extends past its neighbour's
+    end, or that lies elsewhere at a low location confidence, is joined.  Of
+    two overlapping fragment copies joined to each other, the narrower is
+    left out."""
+    import logging
+
+    from dnadis.output import scaffolding
+
+    seqs = {
+        "inside": "TTGCA" * 100, "anchor": "ACGT" * 500, "tail": "GGATC" * 80,
+        "copyB": "CATG" * 90, "copyA": "AACCG" * 70,
+    }
+    qfa = tmp_path / "q.fa"
+    qfa.write_text("".join(f">{k}\n{v}\n" for k, v in seqs.items()))
+    rfa = tmp_path / "r.fa"
+    rfa.write_text(">chr1A\n" + "A" * 3000 + "\n")
+    clfs = [_clf("anchor", "chr1A", "chrom_assigned", "chr1A", query_subgenome_grp=1)] + [
+        _clf(name, f"chr1A_f{i}", "chrom_fragment", "chr1A", query_subgenome_grp=1)
+        for i, name in enumerate(["inside", "tail", "copyB", "copyA"], start=1)
+    ]
+    footprints = {
+        "anchor": (100_000, 2_000_000),
+        "inside": (1_000_000, 1_100_000),   # in the anchor's hole: joined at its start
+        "tail": (1_980_000, 2_300_000),     # overlaps the anchor's end
+        "copyB": (2_500_000, 2_700_000),    # nested in copyA
+        "copyA": (2_400_000, 2_800_000),
+    }
+    best_ref = {c.original_name: "chr1A" for c in clfs}
+    monkeypatch.setattr(scaffolding, "have_exe", lambda exe: True)
+    monkeypatch.setattr(scaffolding, "_run_ragtag_scaffold", fake_ragtag(
+        ["inside", "anchor", "tail", "copyB", "copyA"],
+        {"inside": 0.016, "anchor": 0.75, "tail": 0.02, "copyB": 0.9, "copyA": 0.9},
+    ))
+    with caplog.at_level(logging.INFO):
+        scaffolded, agp, confidences = scaffolding.scaffold_chromosomes(
+            query_fasta=qfa, classifications=clfs,
+            contig_orientations={k: False for k in seqs},
+            qr_ref_ranges={(k, "chr1A"): v for k, v in footprints.items()},
+            ref_fasta=rfa, ref_lengths={"chr1A": 3_000_000},
+            best_ref=best_ref, contig_refs={k: {v} for k, v in best_ref.items()},
+            work_dir=tmp_path / "scaf",
+            qr_best_chain_ident={(k, v): 0.95 for k, v in best_ref.items()},
+            gap_size=10,
+            macro_block_rows=[macro_row(k, *v) for k, v in footprints.items()],
+        )
+    assert scaffolded == {
+        "chr1A": seqs["anchor"] + "N" * 10 + seqs["tail"] + "N" * 10 + seqs["copyA"],
+        "chr1A_f1": seqs["inside"],
+        "chr1A_f3": seqs["copyB"],
+    }
+    assert {c.original_name: c.scaffold_exclusion for c in clfs} == {
+        "anchor": None, "inside": "out_of_reference_order", "tail": None,
+        "copyB": "out_of_reference_order", "copyA": None,
+    }
+    # Fragments left out have no scaffold position; the log gives RagTag's
+    # location confidence.
+    assert "inside" not in confidences and "copyB" not in confidences
+    assert confidences["tail"] == (1.0, 0.02, 1.0)
+    assert "not joining inside (reference 1,000,001-1,100,000) beside anchor" in caplog.text
+    assert "RagTag location confidence 0.016" in caplog.text
+    assert "chr1A_f1: within chr1A on the reference, not joined: inside" in caplog.text
+
+
+def test_fragment_only_group_out_of_order_fragments_are_not_rejoined(
+    tmp_path, monkeypatch,
+):
+    """In a group of fragments only (no chrom_assigned contig), fragments that
+    RagTag joins inside a wider fragment's footprint are written on their own
+    and the built-in scaffolder does not join them; the wider fragment
+    stays."""
+    from dnadis.output import scaffolding
+
+    seqs = {"x": "TTGCA" * 100, "wide": "ACGT" * 500, "y": "GGATC" * 80}
+    qfa = tmp_path / "q.fa"
+    qfa.write_text("".join(f">{k}\n{v}\n" for k, v in seqs.items()))
+    rfa = tmp_path / "r.fa"
+    rfa.write_text(">chr1A\n" + "A" * 3000 + "\n")
+    clfs = [
+        _clf(name, f"chr1A_f{i}", "chrom_fragment", "chr1A", query_subgenome_grp=1)
+        for i, name in enumerate(["x", "wide", "y"], start=1)
+    ]
+    footprints = {
+        "x": (1_000_000, 1_100_000),
+        "wide": (500_000, 2_500_000),
+        "y": (2_000_000, 2_200_000),
+    }
+    best_ref = {c.original_name: "chr1A" for c in clfs}
+
+    def no_builtin(*args, **kwargs):
+        raise AssertionError("built-in scaffolder called")
+
+    monkeypatch.setattr(scaffolding, "have_exe", lambda exe: True)
+    monkeypatch.setattr(scaffolding, "_builtin_scaffold", no_builtin)
+    monkeypatch.setattr(scaffolding, "_run_ragtag_scaffold", fake_ragtag(
+        ["x", "wide", "y"], {"x": 0.3, "wide": 0.8, "y": 0.4},
+    ))
+    scaffolded, agp, confidences = scaffolding.scaffold_chromosomes(
+        query_fasta=qfa, classifications=clfs,
+        contig_orientations={k: False for k in seqs},
+        qr_ref_ranges={(k, "chr1A"): v for k, v in footprints.items()},
+        ref_fasta=rfa, ref_lengths={"chr1A": 3_000_000},
+        best_ref=best_ref, contig_refs={k: {v} for k, v in best_ref.items()},
+        work_dir=tmp_path / "scaf",
+        qr_best_chain_ident={(k, v): 0.95 for k, v in best_ref.items()},
+        gap_size=10,
+        macro_block_rows=[macro_row(k, *v) for k, v in footprints.items()],
+    )
+    assert sorted(scaffolded.values()) == sorted(seqs.values())
+    assert {c.original_name: c.scaffold_exclusion for c in clfs} == {
+        "x": "out_of_reference_order", "wide": None, "y": "out_of_reference_order",
+    }
+    assert set(confidences) == {"wide"}
+
+
+def test_builtin_scaffolder_leaves_out_of_order_fragments_out(
+    tmp_path, monkeypatch, caplog,
+):
+    """Without RagTag, the built-in ordering applies the same guard: a
+    fragment whose footprint midpoint lies within a wider neighbour's is
+    written on its own, and a fragment that only extends past the
+    neighbour's end is joined.  No RagTag confidences are reported."""
+    import logging
+
+    from dnadis.output import scaffolding
+
+    seqs = {"anchor": "ACGT" * 500, "inside": "TTGCA" * 100, "tail": "GGATC" * 80}
+    qfa = tmp_path / "q.fa"
+    qfa.write_text("".join(f">{k}\n{v}\n" for k, v in seqs.items()))
+    rfa = tmp_path / "r.fa"
+    rfa.write_text(">chr1A\n" + "A" * 3000 + "\n")
+    clfs = [_clf("anchor", "chr1A", "chrom_assigned", "chr1A", query_subgenome_grp=1)] + [
+        _clf(name, f"chr1A_f{i}", "chrom_fragment", "chr1A", query_subgenome_grp=1)
+        for i, name in enumerate(["inside", "tail"], start=1)
+    ]
+    footprints = {
+        "anchor": (100_000, 2_000_000),
+        "inside": (1_200_000, 1_300_000),   # sorts after the anchor, inside it
+        "tail": (1_980_000, 2_300_000),     # overlaps the anchor's end
+    }
+    best_ref = {c.original_name: "chr1A" for c in clfs}
+    monkeypatch.setattr(scaffolding, "have_exe", lambda exe: False)
+    with caplog.at_level(logging.INFO):
+        scaffolded, agp, confidences = scaffolding.scaffold_chromosomes(
+            query_fasta=qfa, classifications=clfs,
+            contig_orientations={k: False for k in seqs},
+            qr_ref_ranges={(k, "chr1A"): v for k, v in footprints.items()},
+            ref_fasta=rfa, ref_lengths={"chr1A": 3_000_000},
+            best_ref=best_ref, contig_refs={k: {v} for k, v in best_ref.items()},
+            work_dir=tmp_path / "scaf",
+            qr_best_chain_ident={(k, v): 0.95 for k, v in best_ref.items()},
+            gap_size=10,
+            macro_block_rows=[macro_row(k, *v) for k, v in footprints.items()],
+        )
+    assert scaffolded == {
+        "chr1A": seqs["anchor"] + "N" * 10 + seqs["tail"],
+        "chr1A_f1": seqs["inside"],
+    }
+    assert {c.original_name: c.scaffold_exclusion for c in clfs} == {
+        "anchor": None, "inside": "out_of_reference_order", "tail": None,
+    }
+    assert confidences == {}
+    assert "not joining inside (reference 1,200,001-1,300,000) beside anchor" in caplog.text
+    assert "RagTag location confidence" not in caplog.text
 
 
 def test_concatemer_unit_goes_to_organelles_and_whole_contig_to_debris(tmp_path):

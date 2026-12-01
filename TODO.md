@@ -60,3 +60,30 @@ plots. Most other report sections still describe contigs:
   scaffold N50, chromosomes in one scaffold).
 - Joins between copy sets or against sister-assembly evidence are not flagged
   in either report.
+
+## Reference-order guard for split-copy pieces
+
+The scaffolder's reference-order guard (`scaffolding.py:_out_of_order_fragments()`,
+`scaffold_exclusion = out_of_reference_order`) checks only `chrom_fragment`
+contigs. It leaves a fragment out when the midpoint of its reference
+footprint falls inside the footprint of the contig RagTag placed next to it,
+and that neighbour is at least as wide. Pieces of a split copy
+(`chrom_assigned`, not chromosome-scale after `demote_split_copies()`) and
+scaffolded rDNA contigs are never checked.
+
+Applied to them in a multi-assembly test run, the same rule would flag 7 of
+293 joined split-copy pieces and 1 joined rDNA contig. Of the 28 fragments the
+guard left out, 17 sat inside a split-copy piece rather than a whole
+chromosome.
+
+Before widening:
+
+- Check the flagged pieces against reads (split reads at the RagTag junction,
+  depth over the footprint overlap) to tell overlapping tiles of one copy
+  from misplaced or redundant pieces. RagTag does not merge overlaps, so a
+  true tile overlap still duplicates sequence in the scaffold.
+- A piece carries more sequence than a fragment; dropping a true tile splits
+  an otherwise correct scaffold.
+- A fragment is dropped only beside a neighbour that stays. If host pieces
+  can be dropped too, fragments inside them may then be kept, so recount the
+  dropped fragments after widening.
