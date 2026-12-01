@@ -8,7 +8,7 @@
 
 - **Dual synteny modes**:
   - **Nucleotide mode** (default): Whole-genome nucleotide alignment (minimap2) for structural composition analysis
-  - **Protein mode**: Protein-anchored synteny blocks (miniprot) for gene-level classification
+  - **Protein mode**: Protein-anchored synteny blocks (miniprot) for gene-level classification. Rearrangement calls need several genes in a row on another chromosome and do not separate homeologs
 - **Chromosome assignment** with gate-based filtering to prevent spurious assignments
 - **Subgenome resolution** for polyploid genomes with multiple chromosome sets
 - **Organelle detection** (chloroplast/chrC, mitochondrion/chrM) via BLAST
@@ -302,7 +302,7 @@ Read type to minimap2 preset mapping:
 
 **Nucleotide mode** (default): Uses minimap2 whole-genome nucleotide alignment with permissive chaining for chromosome-scale structural composition analysis. Creates megabase-scale synteny blocks by chaining through repetitive regions. Suitable for both within-species and cross-species comparisons. Ideal for identifying structural features like chromosomal fusions, homeologous recombination, or introgression events.
 
-**Protein mode**: Uses miniprot protein-anchored synteny. Requires `--ref-gff3`. Ideal for detecting conserved gene content across distantly related species.
+**Protein mode**: Uses miniprot protein-anchored synteny. Requires `--ref-gff3`. Ideal for detecting conserved gene content across distantly related species. Rearrangement calls need several genes in a row on another chromosome (a few hundred kb where genes lie ~20 kb apart). A protein aligns about equally well to both homeologs, so calls with a homeolog partner are `low`. Small translocations and homeologous exchanges need nucleotide mode.
 
 ### Pipeline toggles
 
@@ -511,7 +511,7 @@ Reference preparation runs first: read reference genome, compute GC statistics, 
 | 9 | **Orientation determination** — determine strand for chromosome contigs based on synteny votes |
 | 10 | **Telomere detection** — scan contig ends for telomeric repeats (skip with `--skip-telomeres`) |
 | 11 | **Classification** — assign all contigs to categories with confidence levels; rename contigs to reference-based names (e.g., `chr1A`, `chr1A_f1`, `contig_1`) |
-| 12 | **Rearrangement detection** — identify contigs with evidence from multiple reference chromosomes |
+| 12 | **Rearrangement detection** — identify contigs with evidence from multiple reference chromosomes (protein mode: events of several genes; homeolog partners `low`) |
 | 13 | **Read depth analysis** — align reads and compute per-contig depth metrics (optional, requires `--reads`) |
 | 14 | **rDNA consensus building** — build species-specific 45S rDNA consensus and annotate rRNA sub-features (skip with `--skip-rdna-consensus`) |
 | 15 | **Reference-guided scaffolding** — order and orient contigs into chromosome-scale pseudomolecules with AGP output (optional, `--scaffold`) |
@@ -621,7 +621,7 @@ Each contig is assigned a confidence level (`high`, `medium`, or `low`) indicati
 | `--assign-min-frac` | 0.10 | Min synteny coverage of contig |
 | `--assign-min-ratio` | 1.25 | Min best/second score ratio |
 | `--min-span-frac` | 0.20 | Min span fraction of contig |
-| `--min-synteny-span` | 50000 | Min absolute synteny-block span in bp (also sets the minimum detectable rearrangement size) |
+| `--min-synteny-span` | 50000 | Min absolute synteny-block span in bp (also the minimum span of a rearrangement call; protein-mode calls also need ≥ 3 genes) |
 
 **Protein mode specific:**
 

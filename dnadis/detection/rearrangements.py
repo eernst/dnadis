@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from dnadis.models import RearrangementCall
 from dnadis.utils.io_utils import merge_intervals
+from dnadis.utils.reference_utils import is_nuclear_chromosome, split_chrom_subgenome
 from dnadis.utils.logging_config import get_logger
 
 logger = get_logger("rearrangements")
@@ -270,6 +271,18 @@ def _unpack_row(row: Tuple) -> dict:
 # Confidence scoring
 # ---------------------------------------------------------------------------
 
+def _is_homeolog(ref_a: str, ref_b: str) -> bool:
+    """True for two nuclear chromosomes with one chromosome number and
+    different subgenomes (chr5A / chr5B).  Never true with a reference
+    that has no subgenome suffixes."""
+    return (
+        ref_a != ref_b
+        and is_nuclear_chromosome(ref_a)
+        and is_nuclear_chromosome(ref_b)
+        and split_chrom_subgenome(ref_a)[0] == split_chrom_subgenome(ref_b)[0]
+    )
+
+
 def _score_confidence(span_bp: int, *, reciprocal: bool = False,
                       collinear: bool = False) -> str:
     """Assign confidence level for a rearrangement call.
@@ -335,6 +348,9 @@ def _detect_translocations(
       terminus
     - reciprocal if the partner contig shows reciprocal off-target evidence
     - generic translocation otherwise
+
+    In protein mode, a run to a homeolog of the assigned chromosome (same
+    chromosome number, other subgenome) is at most ``low``.
     """
     calls: List[RearrangementCall] = []
 
@@ -362,6 +378,16 @@ def _detect_translocations(
                 or total_segments < _MIN_OFF_TARGET_SEGMENTS
             ):
                 continue
+
+        # A protein aligns about equally well to both homeologs, so in
+        # protein mode a run to a homeolog of the assigned chromosome is
+        # mostly best hits switching between them, not an exchange: runs
+        # of 45-90 genes still align in nucleotide mode to the contig's own
+        # chromosome.  Such runs stay low; nucleotide mode separates
+        # homeologs by sequence identity.
+        homeolog_cap = (
+            apply_gene_segment_gates and _is_homeolog(assigned_ref, ref_id)
+        )
 
         # Whole-arm test: a run must reach within terminal_threshold bp of
         # one contig terminus, and no run to the same reference may reach
@@ -400,6 +426,10 @@ def _detect_translocations(
 
             confidence = _score_confidence(total_span, reciprocal=is_reciprocal,
                                            collinear=is_terminal)
+            if homeolog_cap:
+                confidence = "low"
+                evidence += ("; homeolog partner; protein mode does not "
+                             "separate homeologs")
 
             calls.append(RearrangementCall(
                 contig=contig,

@@ -669,3 +669,73 @@ def test_small_hit_at_far_end_does_not_cancel_whole_arm():
     assert calls[0].rearrangement_type == "whole_arm_translocation"
     assert calls[0].confidence == "high"
     assert "separate runs" not in calls[0].evidence
+
+
+# ---------------------------------------------------------------------------
+# Protein mode: homeolog partners
+# ---------------------------------------------------------------------------
+
+def _homeolog_rows(partner: str, genes: int) -> list:
+    """ctg1 assigned to chr5A with a 2 Mb run of ``genes`` genes to
+    ``partner``, and ctg2 assigned to ``partner`` with a run back to chr5A
+    (reciprocity)."""
+    return [
+        _macro_row("ctg1", 30_000_000, "chr5A", qstart=0, qend=10_000_000,
+                   union_bp=3_000_000, n_segments=500, gene_count=500),
+        _macro_row("ctg1", 30_000_000, partner, qstart=10_000_000,
+                   qend=12_000_000, chain_id=2, union_bp=400_000,
+                   n_segments=genes, gene_count=genes),
+        _macro_row("ctg1", 30_000_000, "chr5A", qstart=12_000_000,
+                   qend=30_000_000, chain_id=3, union_bp=5_000_000,
+                   n_segments=900, gene_count=900),
+        _macro_row("ctg2", 30_000_000, partner, qstart=0, qend=30_000_000,
+                   union_bp=8_000_000, n_segments=1400, gene_count=1400),
+        _macro_row("ctg2", 30_000_000, "chr5A", qstart=14_000_000,
+                   qend=14_300_000, chain_id=2, union_bp=60_000,
+                   n_segments=10, gene_count=10),
+    ]
+
+
+def _ctg1_calls(rows: list, partner: str, mode: str) -> list:
+    calls = detect_rearrangements(
+        macro_block_rows=rows,
+        best_ref={"ctg1": "chr5A", "ctg2": partner},
+        ref_lengths={"chr5A": 30_000_000, partner: 30_000_000},
+        query_lengths={"ctg1": 30_000_000, "ctg2": 30_000_000},
+        synteny_mode=mode,
+    )
+    return [c for c in calls
+            if c.contig == "ctg1" and c.partner_ref_id == partner]
+
+
+def test_protein_homeolog_run_is_low():
+    """A 2 Mb run of 50 genes to the homeolog stays low in protein mode."""
+    calls = _ctg1_calls(_homeolog_rows("chr5B", 50), "chr5B", "protein")
+    assert len(calls) == 1
+    assert calls[0].rearrangement_type == "reciprocal_translocation"
+    assert calls[0].confidence == "low"
+    assert "protein mode does not separate homeologs" in calls[0].evidence
+
+
+def test_protein_non_homeolog_reciprocal_run_keeps_confidence():
+    """A reciprocal run of 6 genes to another chromosome stays medium."""
+    rows = _homeolog_rows("chr7A", 6)
+    rows[1] = _macro_row("ctg1", 30_000_000, "chr7A", qstart=10_000_000,
+                         qend=10_300_000, chain_id=2, union_bp=60_000,
+                         n_segments=6, gene_count=6)
+    rows[2] = _macro_row("ctg1", 30_000_000, "chr5A", qstart=10_300_000,
+                         qend=30_000_000, chain_id=3, union_bp=5_000_000,
+                         n_segments=900, gene_count=900)
+    calls = _ctg1_calls(rows, "chr7A", "protein")
+    assert len(calls) == 1
+    assert calls[0].rearrangement_type == "reciprocal_translocation"
+    assert calls[0].confidence == "medium"
+    assert "homeolog" not in calls[0].evidence
+
+
+def test_nucleotide_homeolog_run_not_capped():
+    """Nucleotide mode separates homeologs, so the run keeps its tier."""
+    calls = _ctg1_calls(_homeolog_rows("chr5B", 0), "chr5B", "nucleotide")
+    assert len(calls) == 1
+    assert calls[0].confidence == "high"
+    assert "homeolog" not in calls[0].evidence

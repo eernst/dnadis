@@ -72,7 +72,7 @@ These columns describe how much of a chromosome a contig represents, from refere
 | `redundancy_cov` | float | Fraction of this contig aligned within `redundancy_region`. Near 1 when the contig's sequence is already in an assembled chromosome (allelic copy, duplicated copy, assembly duplicate); low for unique sequence. |
 | `redundancy_identity` | float | Gap-compressed identity (1 − minimap2 `de`) over those alignments, weighted by alignment length. |
 | `target_depth_ratio` | float | Median read depth over `redundancy_region` ÷ the chromosomal baseline (as for `depth_ratio`). Requires `--reads`. With `depth_ratio`: both ≈0.5 for an allelic copy of a heterozygous region (reads split by allele) or for near-identical copies reads cannot tell apart; this contig ≈1 or more for a copy present in the genome in addition to the chromosome's. With `--scaffold`, these columns keep `chrom_fragment` copies out of joins (`scaffold_exclusion`); with `--sister-anchoring`, they block sister promotion (`no_call_redundant`). |
-| `rearrangement_candidates` | string | Comma-separated list of off-target reference chromosomes with significant synteny span (fraction ≥ `--rearrangement-threshold`), indicating potential rearrangements such as homeologous exchanges |
+| `rearrangement_candidates` | string | Comma-separated list of off-target reference chromosomes with significant synteny span (fraction ≥ `--rearrangement-threshold`), indicating potential rearrangements such as homeologous exchanges; in protein mode, homeolog entries mostly reflect protein best hits switching between homeologs |
 
 ### Sister-Assembly Anchoring Columns
 
@@ -385,6 +385,8 @@ Candidate structural rearrangements found in phase 12 from `macro_blocks.tsv`, f
 - No join crosses a gap of ≥ 50 kb in which sequence aligned to another reference (including the contig's own) covers ≥ 25% of the gap. Such a gap means the contig returns to other sequence between two separate segments.
 
 A translocation run must cover ≥ 50 kb of the contig with ≥ 10 kb aligned (`union_bp`). In protein mode, the runs to a reference that pass these gates must together hold ≥ 3 genes and ≥ 3 segments. An inversion run must cover ≥ 50 kb.
+
+**Protein mode.** Protein hits tile a chromosome at gene spacing (a gene every ~15–20 kb in a compact plant genome), so a call needs several genes in a row on another chromosome, and events under a few hundred kb are rarely called. A protein aligns about equally well to both homeologs, so runs to a homeolog of the assigned chromosome (same chromosome number, other subgenome) are mostly best hits switching between them; such calls are at most `low`, with `homeolog partner; protein mode does not separate homeologs` in `evidence`. Long runs of consecutive genes switch too, so gene count does not set them apart. Small translocations and homeologous exchanges need nucleotide mode.
 
 **Types.**
 - A translocation run is `reciprocal_translocation` when a contig assigned to the partner reference has a run of ≥ 50 kb to this contig's reference.
