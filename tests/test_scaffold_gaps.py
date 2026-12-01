@@ -146,6 +146,27 @@ def test_fragment_overlapping_blocks_passed_over_does_not_fit():
     assert br.fit(7_220_000, 7_343_000, "-") is None
     assert br.fit(7_400_000, 7_500_000, "-") is not None
 
+
+def test_passed_over_stub_overlapping_the_new_flank_is_kept():
+    """A stub that overlaps the new flank on the contig by a few bp lies
+    outside the window between them, but its reference span is still
+    anchor sequence."""
+    left = _blk("-", 0, 900, 7_576_000, 7_900_000)
+    stub = _blk("+", 1_010, 1_105, 7_154_000, 7_172_000, bp=21_000)
+    beyond = _blk("-", 1_100, 1_500, 6_890_000, 7_136_000)
+    br = _gap_bracket("a", (1_000, 1_010), [left, stub, beyond])
+    assert (br.left_strand, br.right_strand) == ("-", "-")
+    assert br.passed_over == ((7_154_000, 7_172_000),)
+    assert br.fit(7_160_000, 7_300_000, "-") is None
+    # Left of the gap, overlapping the new flank's end.
+    stub = _blk("-", 895, 990, 2_010_000, 2_040_000, bp=30_000)
+    left = _blk("+", 0, 900, 1_000_000, 1_900_000)
+    right = _blk("+", 1_100, 1_500, 2_300_000, 2_700_000)
+    br = _gap_bracket("a", (1_000, 1_010), [left, stub, right])
+    assert br.passed_over == ((2_010_000, 2_040_000),)
+    assert br.fit(2_000_000, 2_250_000, "+") is None
+
+
 def test_fit_between_same_strand_flanks():
     br = _gap_bracket("a", (1_000, 1_010), [
         _blk("+", 0, 900, 1_000_000, 1_900_000), _blk("+", 1_100, 1_500, 2_300_000, 2_700_000),

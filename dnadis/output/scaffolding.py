@@ -353,18 +353,20 @@ def _gap_bracket(
     passed_over: Tuple[Tuple[int, int], ...] = ()
     if left.strand != right.strand:
         between: Optional[Tuple[int, int]] = None
+        stub: Optional[_RefBlock] = None
         if (left.bp < INVERTED_STUB_BP and len(lefts) > 1
                 and lefts[1].strand == right.strand and right.bp >= INVERTED_STUB_BP):
-            between, left = (lefts[1].qend, gs), lefts[1]
+            stub, between, left = left, (lefts[1].qend, gs), lefts[1]
         elif (right.bp < INVERTED_STUB_BP and len(rights) > 1
                 and rights[1].strand == left.strand and left.bp >= INVERTED_STUB_BP):
-            between, right = (ge, rights[1].qstart), rights[1]
-        if between is not None:
-            # The stub and any shorter blocks between it and the new flank.
-            passed_over = tuple(sorted(
+            stub, between, right = right, (ge, rights[1].qstart), rights[1]
+        if stub is not None and between is not None:
+            # The stub (which can overlap the new flank on the contig) and
+            # any shorter blocks between it and the new flank.
+            passed_over = tuple(sorted({(stub.ref_start, stub.ref_end)} | {
                 (b.ref_start, b.ref_end) for b in blocks
                 if b.qstart >= between[0] and b.qend <= between[1]
-            ))
+            }))
     left_ref = left.ref_end if left.strand == "+" else left.ref_start
     right_ref = right.ref_start if right.strand == "+" else right.ref_end
     if left.strand == right.strand:
@@ -1236,24 +1238,26 @@ def _scaffold_group(
                 )
                 conf_path = ragtag_dir / "ragtag.scaffold.confidence.txt"
                 confidences = _parse_ragtag_confidence(conf_path)
-                for frag, neighbour in out_of_order.items():
-                    fs, fe = footprints[frag]
-                    ns, ne = footprints[neighbour]
-                    loc = confidences.get(frag, (None, None, None))[1]
-                    logger.info(
-                        f"{scaffold_name}: not joining {frag} (reference "
-                        f"{fs + 1:,}-{fe:,}) beside {neighbour} (reference "
-                        f"{ns + 1:,}-{ne:,}): out of reference order"
-                        + (f", RagTag location confidence {loc:.3f}" if loc is not None else "")
-                    )
-                result.out_of_order = out_of_order
-                # A fragment left out has no position in the scaffold; its
-                # location confidence is in the log above.  At least one
-                # component always stays, since a fragment is left out only
-                # beside a neighbour that stays.
-                for frag in out_of_order:
-                    confidences.pop(frag, None)
+                # At least one component always stays, since a fragment is
+                # left out only beside a neighbour that stays.  The fallback
+                # below scaffolds every contig, so fragments are marked left
+                # out only on this branch.
                 if scaffold_seq and agp_lines:
+                    for frag, neighbour in out_of_order.items():
+                        fs, fe = footprints[frag]
+                        ns, ne = footprints[neighbour]
+                        loc = confidences.get(frag, (None, None, None))[1]
+                        logger.info(
+                            f"{scaffold_name}: not joining {frag} (reference "
+                            f"{fs + 1:,}-{fe:,}) beside {neighbour} (reference "
+                            f"{ns + 1:,}-{ne:,}): out of reference order"
+                            + (f", RagTag location confidence {loc:.3f}" if loc is not None else "")
+                        )
+                    result.out_of_order = out_of_order
+                    # A fragment left out has no position in the scaffold;
+                    # its location confidence is in the log above.
+                    for frag in out_of_order:
+                        confidences.pop(frag, None)
                     if unplaced:
                         logger.warning(
                             f"{scaffold_name}: RagTag could not place "
