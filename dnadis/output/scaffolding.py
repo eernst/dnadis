@@ -220,7 +220,9 @@ OFF_TARGET_MAX_BP = BRACKET_SLACK
 # flank and the next block out on its own side, is passed over for that next
 # block: a short inverted stretch at the edge of a gap would otherwise turn
 # the bracket into an opposite-strand one, which a fragment from inside the
-# bracket cannot fit.
+# bracket cannot fit.  A fragment overlapping the passed-over block, or a
+# block between it and the next one, on the reference by at least half that
+# block's span is not placed, since the anchor already holds that sequence.
 INVERTED_STUB_BP = 50_000
 
 
@@ -270,6 +272,7 @@ class _GapBracket:
     right_ref: int
     left_strand: str
     right_strand: str
+    passed_over: Tuple[Tuple[int, int], ...] = ()
 
     @property
     def lo(self) -> int:
@@ -292,8 +295,13 @@ class _GapBracket:
         continue the reference from exactly one flank: lie on the side of its
         reference position that the flank runs toward, starting within
         ``BRACKET_SLACK`` of it.  It is oriented with that flank and laid out
-        next to it.
+        next to it.  A fragment overlapping the reference span of a block
+        passed over at the gap edge (``passed_over``) by at least half that
+        span does not fit.
         """
+        for ss, se in self.passed_over:
+            if 2 * (min(fe, se) - max(fs, ss)) >= se - ss:
+                return None
         if self.left_strand == self.right_strand:
             if not (self.lo - BRACKET_SLACK <= fs and fe <= self.hi + BRACKET_SLACK):
                 return None
@@ -342,20 +350,31 @@ def _gap_bracket(
     lefts.sort(key=lambda b: -b.qend)
     rights.sort(key=lambda b: b.qstart)
     left, right = lefts[0], rights[0]
+    passed_over: Tuple[Tuple[int, int], ...] = ()
     if left.strand != right.strand:
+        between: Optional[Tuple[int, int]] = None
         if (left.bp < INVERTED_STUB_BP and len(lefts) > 1
                 and lefts[1].strand == right.strand and right.bp >= INVERTED_STUB_BP):
-            left = lefts[1]
+            between, left = (lefts[1].qend, gs), lefts[1]
         elif (right.bp < INVERTED_STUB_BP and len(rights) > 1
                 and rights[1].strand == left.strand and left.bp >= INVERTED_STUB_BP):
-            right = rights[1]
+            between, right = (ge, rights[1].qstart), rights[1]
+        if between is not None:
+            # The stub and any shorter blocks between it and the new flank.
+            passed_over = tuple(sorted(
+                (b.ref_start, b.ref_end) for b in blocks
+                if b.qstart >= between[0] and b.qend <= between[1]
+            ))
     left_ref = left.ref_end if left.strand == "+" else left.ref_start
     right_ref = right.ref_start if right.strand == "+" else right.ref_end
     if left.strand == right.strand:
         step = right_ref - left_ref if left.strand == "+" else left_ref - right_ref
         if step < -BRACKET_SLACK:
             return None
-    return _GapBracket(anchor, gap, left_ref, right_ref, left.strand, right.strand)
+    return _GapBracket(
+        anchor, gap, left_ref, right_ref, left.strand, right.strand,
+        passed_over,
+    )
 
 
 def _dominant_strand(blocks: List[_RefBlock]) -> str:
@@ -800,7 +819,11 @@ def _footprints(
     reference span of its first and last macro blocks along the contig.
 
     Blocks inside a contig that align elsewhere on the chromosome (a
-    transposed segment, a stray repeat hit) do not widen it.  Fragments
+    transposed segment, a stray repeat hit) do not widen it.  The end blocks
+    are taken among blocks of at least ``MIN_FLANK_BP`` (all blocks when none
+    is that long), since a short repeat-copy hit at a contig end can align
+    megabases away; of blocks starting or ending at the same contig position,
+    the longest is taken.  Fragments
     placed into a composite's gaps lie inside the anchor, so the anchor's own
     blocks give the composite's ends.  Contigs without blocks on ``ref_id``
     are left out.
@@ -810,8 +833,9 @@ def _footprints(
         blocks = ref_blocks.get((contig, ref_id))
         if not blocks:
             continue
-        first = min(blocks, key=lambda b: b.qstart)
-        last = max(blocks, key=lambda b: b.qend)
+        ends = [b for b in blocks if b.bp >= MIN_FLANK_BP] or blocks
+        first = min(ends, key=lambda b: (b.qstart, -b.bp, b.ref_start))
+        last = max(ends, key=lambda b: (b.qend, b.bp, -b.ref_start))
         out[contig] = (
             min(first.ref_start, last.ref_start), max(first.ref_end, last.ref_end),
         )
@@ -830,32 +854,55 @@ def _out_of_order_fragments(
     footprint (``_footprints``) lies within the neighbour's footprint and the
     neighbour's footprint is at least as wide: the fragment's sequence lies
     inside the stretch of reference the neighbour covers, so it cannot follow
-    or precede it.  Of two overlapping fragment copies, the narrower is left
-    out (both, when equally wide).  A fragment that only extends past a
-    neighbour's end keeps its join.  Only components RagTag laid out next to
-    each other are compared; after fragments are left out, their neighbours
-    become adjacent and are compared again.
+    or precede it.  A fragment that only extends past a neighbour's end keeps
+    its join.  Only components RagTag laid out next to each other are
+    compared; after fragments are left out, their neighbours become adjacent
+    and are compared again.
+
+    A fragment is left out only beside a neighbour that stays: one lying
+    within a neighbour that is itself out of order waits until that neighbour
+    is gone and is then compared with its new neighbour.  Of two equally wide
+    fragment copies lying within each other, the later one is left out.
     """
     kept = list(order)
     out: Dict[str, str] = {}
-    while True:
-        flagged: Dict[str, str] = {}
-        for i, contig in enumerate(kept):
-            if contig not in fragments or contig not in footprints:
+
+    def hosts(i: int) -> List[str]:
+        fs, fe = footprints[kept[i]]
+        mid = (fs + fe) / 2
+        found = []
+        for j in (i - 1, i + 1):
+            if not 0 <= j < len(kept) or kept[j] not in footprints:
                 continue
-            fs, fe = footprints[contig]
-            mid = (fs + fe) / 2
-            for j in (i - 1, i + 1):
-                if not 0 <= j < len(kept) or kept[j] not in footprints:
-                    continue
-                ns, ne = footprints[kept[j]]
-                if ns <= mid <= ne and ne - ns >= fe - fs:
-                    flagged[contig] = kept[j]
-                    break
-        if not flagged:
+            ns, ne = footprints[kept[j]]
+            if ns <= mid <= ne and ne - ns >= fe - fs:
+                found.append(kept[j])
+        return found
+
+    while True:
+        within: Dict[str, List[str]] = {}
+        for i, contig in enumerate(kept):
+            if contig in fragments and contig in footprints:
+                found = hosts(i)
+                if found:
+                    within[contig] = found
+        if not within:
             return out
-        out.update(flagged)
-        kept = [c for c in kept if c not in flagged]
+        drop = {
+            c: next(h for h in hs if h not in within)
+            for c, hs in within.items() if any(h not in within for h in hs)
+        }
+        if not drop:
+            # Every remaining fragment lies within one that is out of order
+            # too, which ends in a pair of equally wide copies lying within
+            # each other; leave out the later one.
+            for c in kept:
+                partner = next((h for h in within.get(c, ()) if c in within.get(h, ())), None)
+                if partner is not None:
+                    drop = {partner: c}
+                    break
+        out.update(drop)
+        kept = [c for c in kept if c not in drop]
 
 
 def _run_ragtag_scaffold(

@@ -108,7 +108,37 @@ def test_short_inverted_block_at_gap_edge_is_passed_over():
     # With no block beyond it on the other flank's strand, it stays.
     br = _gap_bracket("a", (1_000, 1_010), [left, stub])
     assert (br.left_strand, br.right_strand) == ("-", "+")
+    # A fragment overlapping the passed-over block on the reference by half
+    # its span or more repeats sequence the anchor holds.
+    br = _gap_bracket("a", (1_000, 1_010), [left, stub, beyond])
+    assert br.fit(7_160_000, 7_300_000, "-") is None
+    assert br.fit(7_168_000, 7_300_000, "-") is not None
 
+
+def test_short_inverted_block_left_of_gap_is_passed_over():
+    stub = _blk("-", 940, 990, 2_010_000, 2_040_000, bp=30_000)
+    left = _blk("+", 0, 900, 1_000_000, 1_900_000)
+    right = _blk("+", 1_100, 1_500, 2_300_000, 2_700_000)
+    br = _gap_bracket("a", (1_000, 1_010), [left, stub, right])
+    assert (br.left_strand, br.right_strand) == ("+", "+")
+    assert (br.left_ref, br.right_ref) == (1_900_000, 2_300_000)
+    assert br.fit(2_100_000, 2_250_000, "+") is not None
+
+
+def test_fragment_overlapping_blocks_passed_over_does_not_fit():
+    """Short blocks between the passed-over stub and the new flank are anchor
+    sequence too: a fragment overlapping one on the reference does not fit,
+    however far the new flank lies from the gap."""
+    left = _blk("-", 0, 900, 7_576_000, 7_900_000)
+    stub = _blk("+", 1_010, 1_030, 7_154_000, 7_172_000, bp=21_000)
+    short = _blk("-", 40_000, 45_000, 7_300_000, 7_310_000, bp=8_000)
+    far = _blk("-", 1_030 + 2 * BRACKET_SLACK, 1_030 + 2 * BRACKET_SLACK + 400_000,
+               6_890_000, 7_136_000)
+    br = _gap_bracket("a", (1_000, 1_010), [left, stub, short, far])
+    assert (br.left_strand, br.right_strand) == ("-", "-")
+    assert br.passed_over == ((7_154_000, 7_172_000), (7_300_000, 7_310_000))
+    assert br.fit(7_220_000, 7_343_000, "-") is None
+    assert br.fit(7_400_000, 7_500_000, "-") is not None
 
 def test_fit_between_same_strand_flanks():
     br = _gap_bracket("a", (1_000, 1_010), [
@@ -433,6 +463,28 @@ def test_footprint_spans_the_contig_ends():
     assert fps == {"a": (1_000_000, 3_000_000), "f": (4_000_000, 4_300_000)}
 
 
+def test_footprint_ends_skip_short_stray_blocks():
+    """A short block at a contig end that aligns far away (a repeat copy) is
+    not taken as an end; of blocks sharing an end position, the longest is."""
+    blocks = _index_ref_blocks([
+        _row("a", "-", 0, 10, 1_260_000, 1_270_000, bp=9_900),
+        _row("a", "+", 1_000, 1_500, 13_250_000, 13_900_000, bp=150_000),
+        _row("a", "+", 1_600, 2_100, 14_100_000, 14_500_000, bp=200_000),
+        _row("a", "-", 2_090, 2_100, 17_000_000, 17_010_000, bp=10_000),
+        # Two blocks starting at one position: the longer is the end.
+        _row("b", "+", 0, 50, 9_000_000, 9_010_000, bp=10_000),
+        _row("b", "+", 0, 500, 5_000_000, 5_500_000, bp=400_000),
+        _row("b", "+", 500, 900, 5_500_000, 5_900_000, bp=300_000),
+        # Only short blocks: all of them are used.
+        _row("c", "+", 0, 10, 100_000, 110_000, bp=9_000),
+        _row("c", "+", 20, 30, 200_000, 210_000, bp=9_000),
+    ])
+    fps = _footprints(["a", "b", "c"], REF, blocks)
+    assert fps == {
+        "a": (13_250_000, 14_500_000), "b": (5_000_000, 5_900_000), "c": (100_000, 210_000),
+    }
+
+
 def test_out_of_order_midpoint_rule():
     fps = {
         "a": (1_000_000, 3_000_000),
@@ -446,9 +498,22 @@ def test_out_of_order_midpoint_rule():
     # After y is left out, x and the anchor become adjacent and are compared.
     assert _out_of_order_fragments(["a", "y", "x"], frags, fps) == {"y": "x"}
     assert _out_of_order_fragments(["a", "x", "in"], frags, fps) == {}
-    # Equally wide copies are both left out; anchors never are.
+    # Of two equally wide copies only the later is left out; copies lying
+    # within an anchor are both left out, and anchors never are.
     same = {"p": (0, 100), "q": (0, 100), "a": (0, 100)}
-    assert _out_of_order_fragments(["p", "q", "a"], {"p", "q"}, same) == {"p": "q", "q": "p"}
+    assert _out_of_order_fragments(["p", "q"], {"p", "q"}, same) == {"q": "p"}
+    assert _out_of_order_fragments(["p", "q", "a"], {"p", "q"}, same) == {"q": "a", "p": "a"}
+
+
+def test_out_of_order_waits_for_a_neighbour_left_out():
+    """A fragment lying within a neighbour that is itself left out is compared
+    with its next neighbour instead."""
+    fps = {
+        "a": (0, 10_000_000),
+        "f1": (9_000_000, 10_600_000),    # midpoint inside a
+        "f2": (10_200_000, 10_400_000),   # inside f1, past a's end
+    }
+    assert _out_of_order_fragments(["a", "f1", "f2"], {"f1", "f2"}, fps) == {"f1": "a"}
 
 
 def test_gap_placed_fragment_is_not_checked_against_ragtag_order(tmp_path, monkeypatch):
