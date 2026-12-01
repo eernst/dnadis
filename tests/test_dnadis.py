@@ -1169,7 +1169,7 @@ def test_builtin_scaffold_ordering():
     }
     orientations = {"ctgA": False, "ctgB": False}
 
-    seq, agp = _builtin_scaffold(
+    seq, agp, _ = _builtin_scaffold(
         contig_names=["ctgA", "ctgB"],
         sequences=sequences,
         orientations=orientations,
@@ -1201,7 +1201,7 @@ def test_builtin_scaffold_reverse_complement():
     ref_ranges = {("ctgA", "chr1"): (100, 200)}
     orientations = {"ctgA": True}  # Reversed
 
-    seq, agp = _builtin_scaffold(
+    seq, agp, _ = _builtin_scaffold(
         contig_names=["ctgA"],
         sequences=sequences,
         orientations=orientations,
