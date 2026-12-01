@@ -787,13 +787,15 @@ def _chr12A_calls(mode: str) -> list:
 
 def test_protein_partner_homeolog_hits_do_not_split_run():
     """In protein mode, best hits alternating with the partner's homeolog
-    inside a moved segment keep it one run."""
+    inside a moved segment make one run, reported against the homeolog
+    with the most aligned bp."""
     calls = _chr12A_calls("protein")
     assert len(calls) == 1
     assert (calls[0].query_start, calls[0].query_end) == (10_000_000,
                                                           12_300_000)
-    assert calls[0].span_bp == 1_500_000
+    assert calls[0].span_bp == 2_300_000
     assert calls[0].confidence == "high"
+    assert "partner homeologs not separated: chr12A, chr12P" in calls[0].evidence
 
 
 def test_nucleotide_partner_homeolog_sequence_splits_run():
@@ -802,3 +804,109 @@ def test_nucleotide_partner_homeolog_sequence_splits_run():
     calls = _chr12A_calls("nucleotide")
     assert len(calls) == 5
     assert all(c.span_bp == 300_000 for c in calls)
+
+
+def test_protein_alternating_homeologs_give_one_call():
+    """A 3 Mb segment of alternating 250 kb chr12A / chr12P blocks on a
+    chr17A contig is one call in protein mode, not one per homeolog."""
+    contig_len = 30_000_000
+    rows = [
+        _macro_row("ctg1", contig_len, "chr17A", qstart=0, qend=10_000_000,
+                   union_bp=3_000_000, n_segments=500, gene_count=500),
+        _macro_row("ctg1", contig_len, "chr17A", qstart=13_000_000,
+                   qend=contig_len, chain_id=2, union_bp=5_000_000,
+                   n_segments=900, gene_count=900),
+    ]
+    for i in range(12):
+        q = 10_000_000 + i * 250_000
+        rows.append(_macro_row("ctg1", contig_len,
+                               "chr12A" if i % 2 == 0 else "chr12P",
+                               qstart=q, qend=q + 250_000, chain_id=10 + i,
+                               union_bp=50_000 if i % 2 == 0 else 40_000,
+                               n_segments=12, gene_count=12))
+    for name, ref in (("ctgA", "chr12A"), ("ctgP", "chr12P")):
+        rows += [
+            _macro_row(name, contig_len, ref, qstart=0, qend=contig_len,
+                       union_bp=8_000_000, n_segments=1400, gene_count=1400),
+            _macro_row(name, contig_len, "chr17A", qstart=5_000_000,
+                       qend=5_300_000, chain_id=2, union_bp=60_000,
+                       n_segments=10, gene_count=10),
+        ]
+    calls = detect_rearrangements(
+        macro_block_rows=rows,
+        best_ref={"ctg1": "chr17A", "ctgA": "chr12A", "ctgP": "chr12P"},
+        ref_lengths={"chr17A": contig_len, "chr12A": contig_len,
+                     "chr12P": contig_len},
+        query_lengths={"ctg1": contig_len, "ctgA": contig_len,
+                       "ctgP": contig_len},
+        synteny_mode="protein",
+    )
+    tr = [c for c in calls if c.contig == "ctg1"
+          and c.rearrangement_type.endswith("translocation")]
+    assert len(tr) == 1
+    assert tr[0].partner_ref_id == "chr12A"
+    assert tr[0].rearrangement_type == "reciprocal_translocation"
+    assert (tr[0].query_start, tr[0].query_end) == (10_000_000, 13_000_000)
+    assert tr[0].confidence == "high"
+
+
+def test_dense_core_does_not_absorb_sparse_hits():
+    """A 5 Mb segment followed by 40 kb hits every 440 kb stays a 5 Mb run:
+    each join must keep the density floor across its own gap."""
+    rows = [
+        _macro_row("ctgA", _LONG, "chrA", qstart=0, qend=10_000_000,
+                   union_bp=10_000_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrB", qstart=10_000_000,
+                   qend=15_000_000, chain_id=2, union_bp=5_000_000,
+                   n_segments=1, gene_count=0),
+    ]
+    for i in range(83):
+        q = 15_400_000 + i * 440_000
+        rows.append(_macro_row("ctgA", _LONG, "chrB", qstart=q,
+                               qend=q + 40_000, chain_id=10 + i,
+                               union_bp=40_000, n_segments=1, gene_count=0))
+    calls = _ctgA_chrB(_run(rows))
+    assert [(c.query_start, c.query_end, c.span_bp) for c in calls] == [
+        (10_000_000, 15_000_000, 5_000_000),
+    ]
+
+
+def test_sparse_hit_before_dense_core_is_split_off():
+    """A single 40 kb hit 400 kb before a 5 Mb segment is split off the
+    segment's run, so the segment does not reach the contig start."""
+    rows = [
+        _macro_row("ctgA", _LONG, "chrA", qstart=20_000_000, qend=_LONG,
+                   union_bp=_LONG - 20_000_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrB", qstart=10_000_000,
+                   qend=10_040_000, chain_id=2, union_bp=40_000,
+                   n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrB", qstart=10_440_000,
+                   qend=15_440_000, chain_id=3, union_bp=5_000_000,
+                   n_segments=1, gene_count=0),
+    ]
+    calls = _ctgA_chrB(_run(rows))
+    assert [(c.query_start, c.query_end) for c in calls] == [
+        (10_440_000, 15_440_000),
+    ]
+
+
+def test_small_two_piece_inversion_stays_whole():
+    """Two 30 kb inverted pieces 100 kb apart are one 60 kb inversion;
+    end trimming only splits small ends off a much larger run."""
+    rows = [
+        _macro_row("ctgA", _LONG, "chrA", qstart=0, qend=50_000_000,
+                   union_bp=50_000_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrA", qstart=50_000_000,
+                   qend=50_030_000, chain_id=2, strand="-",
+                   union_bp=30_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrA", qstart=50_130_000,
+                   qend=50_160_000, chain_id=3, strand="-",
+                   union_bp=30_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrA", qstart=50_160_000, qend=_LONG,
+                   chain_id=4, union_bp=_LONG - 50_160_000,
+                   n_segments=1, gene_count=0),
+    ]
+    inv = [c for c in _run(rows) if c.rearrangement_type == "inversion"]
+    assert [(c.query_start, c.query_end, c.span_bp) for c in inv] == [
+        (50_000_000, 50_160_000, 60_000),
+    ]

@@ -1595,7 +1595,7 @@ chrom_agg <- chrom_agg %>%
 # --- rearrangement counts per chromosome ----------------------------------
 if (has_rearrangements) {
   rearr_chrom <- all_rearr_df %>%
-    filter(confidence %in% c("high", "medium")) %>%
+    filter(confidence == "high") %>%
     distinct(assembly, assigned_ref_id) %>%
     count(assigned_ref_id, name = "n_asm_rearr")
 
@@ -1685,7 +1685,7 @@ chrom_summary_legend <- paste0(
   '<b>rDNA</b>: ● = all assemblies have an rDNA array on a chromosomal contig ',
   '(chromosome or chromosome fragment) of this chromosome, ',
   '◐ = some, blank = none.&emsp;',
-  '<b>Rearr</b>: number of assemblies with ≥1 medium- or high-confidence ',
+  '<b>Rearr</b>: number of assemblies with ≥1 high-confidence ',
   'rearrangement on this chromosome (blank = none)',
   if (params$synteny_mode == "protein") paste0(
     '; protein mode calls only events spanning several genes in a row, and ',
