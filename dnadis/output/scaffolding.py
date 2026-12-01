@@ -216,6 +216,13 @@ MIN_FLANK_BP = 20_000
 # reference imprecision placement accepts at each side of a gap.
 OFF_TARGET_MAX_BP = BRACKET_SLACK
 
+# A flank block shorter than this, on the strand opposite both the other
+# flank and the next block out on its own side, is passed over for that next
+# block: a short inverted stretch at the edge of a gap would otherwise turn
+# the bracket into an opposite-strand one, which a fragment from inside the
+# bracket cannot fit.
+INVERTED_STUB_BP = 50_000
+
 
 @dataclass(frozen=True)
 class _RefBlock:
@@ -318,23 +325,30 @@ def _gap_bracket(
     one side, or flanks on the same strand run backwards on the reference
     by more than ``BRACKET_SLACK`` (the sequence on both sides already
     covers what lies between).  Blocks
-    shorter than ``MIN_FLANK_BP`` are ignored.
+    shorter than ``MIN_FLANK_BP`` are ignored, and a short inverted block at
+    the gap edge is passed over (``INVERTED_STUB_BP``).
     """
     gs, ge = gap
-    left: Optional[_RefBlock] = None
-    right: Optional[_RefBlock] = None
+    lefts: List[_RefBlock] = []
+    rights: List[_RefBlock] = []
     for b in blocks:
         if b.bp < MIN_FLANK_BP:
             continue
         if b.qstart < gs and b.qend > ge:
             return None
-        if b.qstart < gs:
-            if left is None or b.qend > left.qend:
-                left = b
-        elif right is None or b.qstart < right.qstart:
-            right = b
-    if left is None or right is None:
+        (lefts if b.qstart < gs else rights).append(b)
+    if not lefts or not rights:
         return None
+    lefts.sort(key=lambda b: -b.qend)
+    rights.sort(key=lambda b: b.qstart)
+    left, right = lefts[0], rights[0]
+    if left.strand != right.strand:
+        if (left.bp < INVERTED_STUB_BP and len(lefts) > 1
+                and lefts[1].strand == right.strand and right.bp >= INVERTED_STUB_BP):
+            left = lefts[1]
+        elif (right.bp < INVERTED_STUB_BP and len(rights) > 1
+                and rights[1].strand == left.strand and left.bp >= INVERTED_STUB_BP):
+            right = rights[1]
     left_ref = left.ref_end if left.strand == "+" else left.ref_start
     right_ref = right.ref_start if right.strand == "+" else right.ref_end
     if left.strand == right.strand:
@@ -777,6 +791,73 @@ def _builtin_scaffold(
 # RagTag integration
 # ---------------------------------------------------------------------------
 
+def _footprints(
+    contigs: List[str],
+    ref_id: str,
+    ref_blocks: Dict[Tuple[str, str], List[_RefBlock]],
+) -> Dict[str, Tuple[int, int]]:
+    """Contig -> the stretch of ``ref_id`` between its two ends: the
+    reference span of its first and last macro blocks along the contig.
+
+    Blocks inside a contig that align elsewhere on the chromosome (a
+    transposed segment, a stray repeat hit) do not widen it.  Fragments
+    placed into a composite's gaps lie inside the anchor, so the anchor's own
+    blocks give the composite's ends.  Contigs without blocks on ``ref_id``
+    are left out.
+    """
+    out: Dict[str, Tuple[int, int]] = {}
+    for contig in contigs:
+        blocks = ref_blocks.get((contig, ref_id))
+        if not blocks:
+            continue
+        first = min(blocks, key=lambda b: b.qstart)
+        last = max(blocks, key=lambda b: b.qend)
+        out[contig] = (
+            min(first.ref_start, last.ref_start), max(first.ref_end, last.ref_end),
+        )
+    return out
+
+
+def _out_of_order_fragments(
+    order: List[str],
+    fragments: Set[str],
+    footprints: Dict[str, Tuple[int, int]],
+) -> Dict[str, str]:
+    """Fragments that RagTag joined out of reference order, as fragment ->
+    the neighbour it lies within.
+
+    A fragment is out of order beside a neighbour when the midpoint of its
+    footprint (``_footprints``) lies within the neighbour's footprint and the
+    neighbour's footprint is at least as wide: the fragment's sequence lies
+    inside the stretch of reference the neighbour covers, so it cannot follow
+    or precede it.  Of two overlapping fragment copies, the narrower is left
+    out (both, when equally wide).  A fragment that only extends past a
+    neighbour's end keeps its join.  Only components RagTag laid out next to
+    each other are compared; after fragments are left out, their neighbours
+    become adjacent and are compared again.
+    """
+    kept = list(order)
+    out: Dict[str, str] = {}
+    while True:
+        flagged: Dict[str, str] = {}
+        for i, contig in enumerate(kept):
+            if contig not in fragments or contig not in footprints:
+                continue
+            fs, fe = footprints[contig]
+            mid = (fs + fe) / 2
+            for j in (i - 1, i + 1):
+                if not 0 <= j < len(kept) or kept[j] not in footprints:
+                    continue
+                ns, ne = footprints[kept[j]]
+                if ns <= mid <= ne and ne - ns >= fe - fs:
+                    flagged[contig] = kept[j]
+                    break
+        if not flagged:
+            return out
+        out.update(flagged)
+        kept = [c for c in kept if c not in flagged]
+
+
 def _run_ragtag_scaffold(
     ref_chr_fasta: Path,
     contigs_fasta: Path,
@@ -838,7 +919,9 @@ def _scaffold_from_ragtag_agp(
     gap_size: int,
     ref_seq_key: str,
     composites: Optional[Dict[str, List[_Part]]] = None,
-) -> Tuple[Optional[str], List[str], List[str]]:
+    fragments: Optional[Set[str]] = None,
+    footprints: Optional[Dict[str, Tuple[int, int]]] = None,
+) -> Tuple[Optional[str], List[str], List[str], Dict[str, str]]:
     """Build scaffold sequence + dnadis-style AGP lines from RagTag's AGP.
 
     Bypasses RagTag's own FASTA writer (``ragtag_agp2fa.py``), which is
@@ -863,13 +946,20 @@ def _scaffold_from_ragtag_agp(
         composites: Contigs with fragments placed into their input gaps.
             RagTag scaffolded their filled sequences; each of their rows is
             expanded into the composite's parts.
+        fragments: chrom_fragment contigs of the group.  Those RagTag joined
+            out of reference order (``_out_of_order_fragments``) are left out
+            of the scaffold.
+        footprints: Contig -> reference footprint on the group's reference
+            (``_footprints``).
 
     Returns:
-        Tuple of (scaffold_seq, agp_lines, unplaced).
+        Tuple of (scaffold_seq, agp_lines, unplaced, out_of_order).
         - ``scaffold_seq`` is None if no placed components were resolved.
         - ``agp_lines`` are dnadis-style AGP rows for the placed scaffold.
         - ``unplaced`` lists component names that RagTag emitted as their
           own scaffolds (i.e. could not place under ``-u``).
+        - ``out_of_order`` maps each fragment left out of the scaffold to
+          the neighbour it lies within on the reference.
     """
     placed_name = f"{ref_seq_key}_RagTag"
     placed: List[_Part] = []
@@ -891,15 +981,22 @@ def _scaffold_from_ragtag_agp(
             elif kind in {"N", "U"}:
                 placed.append(_GAP_PART)
 
+    out_of_order = _out_of_order_fragments(
+        [r[1] for r in placed if r[0] == "W"], fragments or set(), footprints or {},
+    )
+    if out_of_order:
+        # _render_parts drops the gaps left at the ends or doubled.
+        placed = [r for r in placed if not (r[0] == "W" and r[1] in out_of_order)]
+
     if not any(r[0] == "W" for r in placed):
-        return None, [], unplaced
+        return None, [], unplaced, out_of_order
 
     seq, agp_lines = _render_parts(
         scaffold_name, _expand_composites(placed, composites or {}), query_seqs, gap_size,
     )
     if not seq:
-        return None, [], unplaced
-    return seq, agp_lines, unplaced
+        return None, [], unplaced, out_of_order
+    return seq, agp_lines, unplaced, out_of_order
 
 
 def _parse_ragtag_confidence(
@@ -975,6 +1072,9 @@ class _ScaffoldGroupResult:
     agp_lines: List[str] = field(default_factory=list)
     confidences: Dict[str, Tuple[float, float, float]] = field(default_factory=dict)
     unplaced: List[str] = field(default_factory=list)
+    # Fragments RagTag joined out of reference order -> the neighbour they
+    # lie within; emitted on their own.
+    out_of_order: Dict[str, str] = field(default_factory=dict)
 
 
 def _scaffold_group(
@@ -992,6 +1092,8 @@ def _scaffold_group(
     gap_size: int,
     assembly_context: str = "",
     composites: Optional[Dict[str, List[_Part]]] = None,
+    fragments: Optional[Set[str]] = None,
+    footprints: Optional[Dict[str, Tuple[int, int]]] = None,
 ) -> _ScaffoldGroupResult:
     """Scaffold a single multi-contig group (RagTag or built-in fallback).
 
@@ -1015,6 +1117,9 @@ def _scaffold_group(
         gap_size: Number of Ns between scaffolded contigs.
         composites: Contigs with fragments placed into their input gaps;
             RagTag scaffolds their filled sequences.
+        fragments: chrom_fragment contigs of the group, which are not joined
+            where RagTag places them out of reference order.
+        footprints: Contig -> reference footprint on ``ref_id``.
 
     Returns:
         _ScaffoldGroupResult with scaffold sequence, AGP lines, and confidences.
@@ -1078,10 +1183,28 @@ def _scaffold_group(
             )
 
             if agp_path:
-                scaffold_seq, agp_lines, unplaced = _scaffold_from_ragtag_agp(
+                scaffold_seq, agp_lines, unplaced, out_of_order = _scaffold_from_ragtag_agp(
                     agp_path, query_seqs, scaffold_name, gap_size, ref_seq_key,
-                    composites=composites,
+                    composites=composites, fragments=fragments, footprints=footprints,
                 )
+                conf_path = ragtag_dir / "ragtag.scaffold.confidence.txt"
+                confidences = _parse_ragtag_confidence(conf_path)
+                for frag, neighbour in out_of_order.items():
+                    fs, fe = footprints[frag]
+                    ns, ne = footprints[neighbour]
+                    loc = confidences.get(frag, (None, None, None))[1]
+                    logger.info(
+                        f"{scaffold_name}: not joining {frag} (reference "
+                        f"{fs + 1:,}-{fe:,}) beside {neighbour} (reference "
+                        f"{ns + 1:,}-{ne:,}): out of reference order"
+                        + (f", RagTag location confidence {loc:.3f}" if loc is not None else "")
+                    )
+                result.out_of_order = out_of_order
+                if not scaffold_seq and out_of_order:
+                    # Every placed component was left out: nothing to join.
+                    result.unplaced = unplaced
+                    result.confidences = confidences
+                    return result
                 if scaffold_seq and agp_lines:
                     if unplaced:
                         logger.warning(
@@ -1092,8 +1215,7 @@ def _scaffold_group(
                     result.unplaced = unplaced
                     result.scaffold_seq = scaffold_seq
                     result.agp_lines = agp_lines
-                    conf_path = ragtag_dir / "ragtag.scaffold.confidence.txt"
-                    result.confidences = _parse_ragtag_confidence(conf_path)
+                    result.confidences = confidences
                     return result
                 else:
                     logger.warning(f"{scaffold_name}: RagTag AGP had no placed components, falling back")
@@ -1150,7 +1272,11 @@ def scaffold_chromosomes(
     (``_place_fragments_in_gaps``).  Then the group:
     - Emits each T2T contig as its own scaffold, with any fragments placed
       into its gaps; the group's other fragments are not joined to it
-    - Runs RagTag scaffold (if installed) on the rest
+    - Runs RagTag scaffold (if installed) on the rest, leaving out of the
+      scaffold each fragment RagTag joined out of reference order: within
+      the reference footprint of the contig it was placed beside
+      (``_out_of_order_fragments``; ``scaffold_exclusion`` =
+      ``out_of_reference_order``)
     - Falls back to built-in ordering by reference position
 
     Chromosome contigs not placed in any scaffold are emitted on their own,
@@ -1252,8 +1378,8 @@ def scaffold_chromosomes(
     # group with gapped contigs that were not placed keep why in ``gap_unplaced``.
     composites: Dict[str, List[_Part]] = {}
     gap_unplaced: Dict[str, str] = {}
+    ref_blocks = _index_ref_blocks(macro_block_rows)
     if query_gaps:
-        ref_blocks = _index_ref_blocks(macro_block_rows)
         query_lengths = {name: len(seq) for name, seq in query_seqs.items()}
         for (ref_id, grp), members in sorted(groups.items()):
             anchors = [
@@ -1392,12 +1518,18 @@ def scaffold_chromosomes(
         # Multi-contig group: needs scaffolding — add to work list
         work_list.append((scaffold_name, ref_id, contig_names))
 
+    out_of_order: Dict[str, str] = {}
+
     def _collect_group_result(result: _ScaffoldGroupResult) -> None:
+        for contig, neighbour in result.out_of_order.items():
+            clf_lookup[contig].scaffold_exclusion = "out_of_reference_order"
+            nb = clf_lookup.get(neighbour)
+            out_of_order[contig] = nb.new_name if nb and nb.new_name else neighbour
+        all_confidences.update(result.confidences)
         if not result.scaffold_seq:
             return
         all_scaffolded[result.scaffold_name] = result.scaffold_seq
         all_agp.extend(result.agp_lines)
-        all_confidences.update(result.confidences)
         # Contigs RagTag could not place keep their contig names, like
         # single-contig groups.
         for contig in result.unplaced:
@@ -1410,6 +1542,17 @@ def scaffold_chromosomes(
                 all_scaffolded, all_agp, log_label="unplaced by RagTag",
                 composites=composites, gap_size=gap_size,
             )
+
+    def _guard_args(ref_id: str, contig_names: List[str]) -> dict:
+        """Fragments of a group and footprints on its own reference, for
+        leaving out fragments RagTag joins out of reference order."""
+        return dict(
+            fragments={
+                c for c in contig_names
+                if clf_lookup.get(c) and clf_lookup[c].classification == "chrom_fragment"
+            },
+            footprints=_footprints(contig_names, ref_id, ref_blocks),
+        )
 
     # ---- Second pass: scaffold multi-contig groups (possibly in parallel) ----
     if work_list:
@@ -1436,6 +1579,7 @@ def scaffold_chromosomes(
                 gap_size=gap_size,
                 assembly_context=_asm_ctx,
                 composites=composites,
+                **_guard_args(ref_id, contig_names),
             )
             _collect_group_result(result)
         else:
@@ -1466,6 +1610,7 @@ def scaffold_chromosomes(
                     gap_size=gap_size,
                     assembly_context=_asm_ctx,
                     composites=composites,
+                    **_guard_args(r_id, c_names),
                 )
 
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -1476,8 +1621,9 @@ def scaffold_chromosomes(
 
     # Every chromosome contig belongs in the scaffold set.  Contigs not placed
     # above (fragments beside a T2T copy that fit no single input gap, extra
-    # copies, fragments that copy own-chromosome sequence, fragments without
-    # a reference, no_join contigs, groups that produced no scaffold) are
+    # copies, fragments that copy own-chromosome sequence, fragments RagTag
+    # joined out of reference order, fragments without a reference, no_join
+    # contigs, groups that produced no scaffold) are
     # emitted on their own under their contig names, like contigs RagTag
     # could not place.
     placed = {
@@ -1499,6 +1645,8 @@ def scaffold_chromosomes(
                 "sister-placed, not joined" if clf.original_name in no_join
                 else f"copy of {own_copies[clf.original_name]}, not joined:"
                 if clf.original_name in own_copies
+                else f"within {out_of_order[clf.original_name]} on the reference, not joined:"
+                if clf.original_name in out_of_order
                 else "unplaced"
             ),
             composites=composites, gap_size=gap_size,

@@ -7,10 +7,13 @@ from dnadis.models import ContigClassification
 from dnadis.output import scaffolding
 from dnadis.output.scaffolding import (
     BRACKET_SLACK,
+    INVERTED_STUB_BP,
     OFF_TARGET_MAX_BP,
-    _off_target_bp,
+    _footprints,
     _gap_bracket,
     _index_ref_blocks,
+    _off_target_bp,
+    _out_of_order_fragments,
     _place_fragments_in_gaps,
     _RefBlock,
     _scaffold_from_ragtag_agp,
@@ -85,6 +88,26 @@ def test_short_blocks_are_not_flanks():
     ]
     br = _gap_bracket("a", (1_000, 1_010), blocks)
     assert br.left_ref == 1_800_000
+
+
+def test_short_inverted_block_at_gap_edge_is_passed_over():
+    """A short block at the gap edge on the strand opposite the other flank
+    and the next block out on its side does not make the bracket an
+    opposite-strand one; a fragment from between the flanks then fits."""
+    left = _blk("-", 0, 900, 7_576_000, 7_900_000)
+    stub = _blk("+", 1_010, 1_030, 7_154_000, 7_172_000, bp=21_000)
+    beyond = _blk("-", 1_100, 1_500, 6_890_000, 7_136_000)
+    br = _gap_bracket("a", (1_000, 1_010), [left, stub, beyond])
+    assert (br.left_strand, br.right_strand) == ("-", "-")
+    assert (br.left_ref, br.right_ref) == (7_576_000, 7_136_000)
+    assert br.fit(7_220_000, 7_343_000, "-") is not None
+    # A block of INVERTED_STUB_BP or more is a flank in its own right.
+    long_stub = _blk("+", 1_010, 1_070, 7_154_000, 7_214_000, bp=INVERTED_STUB_BP)
+    br = _gap_bracket("a", (1_000, 1_010), [left, long_stub, beyond])
+    assert (br.left_strand, br.right_strand) == ("-", "+")
+    # With no block beyond it on the other flank's strand, it stays.
+    br = _gap_bracket("a", (1_000, 1_010), [left, stub])
+    assert (br.left_strand, br.right_strand) == ("-", "+")
 
 
 def test_fit_between_same_strand_flanks():
@@ -397,6 +420,59 @@ def test_builtin_scaffold_expands_filled_anchor(tmp_path, monkeypatch):
     assert all(c.scaffold_exclusion is None for c in clfs)
 
 
+def test_footprint_spans_the_contig_ends():
+    """A block inside the contig that aligns past its ends on the reference
+    (a transposed segment) does not widen its footprint."""
+    blocks = _index_ref_blocks([
+        _row("a", "+", 0, 900, 1_000_000, 1_900_000),
+        _row("a", "+", 900, 1_000, 7_500_000, 7_600_000),
+        _row("a", "+", 1_000, 2_000, 2_000_000, 3_000_000),
+        _row("f", "-", 0, 300, 4_000_000, 4_300_000),
+    ])
+    fps = _footprints(["a", "f", "none"], REF, blocks)
+    assert fps == {"a": (1_000_000, 3_000_000), "f": (4_000_000, 4_300_000)}
+
+
+def test_out_of_order_midpoint_rule():
+    fps = {
+        "a": (1_000_000, 3_000_000),
+        "in": (2_000_000, 2_100_000),     # midpoint inside a
+        "edge": (2_900_000, 3_300_000),   # extends past a's end, midpoint outside
+        "x": (5_000_000, 5_400_000),
+        "y": (5_100_000, 5_300_000),      # nested in x
+    }
+    frags = {"in", "edge", "x", "y"}
+    assert _out_of_order_fragments(["in", "a", "edge"], frags, fps) == {"in": "a"}
+    # After y is left out, x and the anchor become adjacent and are compared.
+    assert _out_of_order_fragments(["a", "y", "x"], frags, fps) == {"y": "x"}
+    assert _out_of_order_fragments(["a", "x", "in"], frags, fps) == {}
+    # Equally wide copies are both left out; anchors never are.
+    same = {"p": (0, 100), "q": (0, 100), "a": (0, 100)}
+    assert _out_of_order_fragments(["p", "q", "a"], {"p", "q"}, same) == {"p": "q", "q": "p"}
+
+
+def test_gap_placed_fragment_is_not_checked_against_ragtag_order(tmp_path, monkeypatch):
+    """A fragment placed into an anchor's gap lies within the anchor's
+    reference footprint, but it is part of the composite RagTag scaffolds, so
+    the reference-order check of RagTag's joins leaves it in place."""
+    from tests.test_fasta_output import fake_ragtag
+
+    seqs, clfs, kwargs = _gapped_inputs(tmp_path, t2t=False)
+    monkeypatch.setattr(scaffolding, "have_exe", lambda exe: True)
+    monkeypatch.setattr(scaffolding, "_run_ragtag_scaffold", fake_ragtag(
+        ["a", "g"], {"a": 0.5, "g": 0.01},
+    ))
+    scaffolded, agp, _ = scaffold_chromosomes(
+        contig_orientations={"a": False, "f": False, "g": False},
+        work_dir=tmp_path / "s", **kwargs,
+    )
+    filled = (seqs["a"][:900] + "N" * 5 + reverse_complement(seqs["f"]) + "N" * 5
+              + seqs["a"][910:])
+    assert scaffolded == {"chr1A": filled + "N" * 5 + seqs["g"]}
+    assert [line.split("\t")[5] for line in agp if line.split("\t")[4] == "W"] == ["a", "f", "a", "g"]
+    assert all(c.scaffold_exclusion is None for c in clfs)
+
+
 def test_ragtag_agp_expands_reversed_composite(tmp_path):
     seqs = {"a": _seq(100, 5), "f": _seq(30, 6), "g": _seq(40, 7)}
     composites = {"a": [
@@ -409,7 +485,7 @@ def test_ragtag_agp_expands_reversed_composite(tmp_path):
         "chr1A_RagTag\t41\t140\t2\tU\t100\tscaffold\tyes\talign_genus\n"
         "chr1A_RagTag\t141\t230\t3\tW\ta\t1\t90\t-\n"
     )
-    seq, lines, unplaced = _scaffold_from_ragtag_agp(
+    seq, lines, unplaced, _ = _scaffold_from_ragtag_agp(
         agp, seqs, "chr1A", 5, "chr1A", composites=composites,
     )
     assert unplaced == []

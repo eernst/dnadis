@@ -385,6 +385,102 @@ def test_own_assembly_copies_in_t2t_and_fragment_only_groups(tmp_path, monkeypat
     assert [c.original_name for c in clfs if c.scaffold_exclusion] == ["hapT", "hapF"]
 
 
+def _macro_row(contig, ref_start, ref_end, ref="chr1A", strand="+"):
+    """A 19-field macro block tuple with reference coordinates."""
+    span = ref_end - ref_start
+    return (contig, span, ref, ref[:-1], ref[-1], strand, 1, 0, span, span,
+            span, 0, 0, 0.9, 0.0, 1, 0, ref_start, ref_end)
+
+
+def fake_ragtag(order, confidences):
+    """A stand-in for _run_ragtag_scaffold that writes RagTag's AGP (the
+    contigs in ``order`` on chr1A, oriented +) and its confidence file."""
+    def run(ref_chr_fasta, contigs_fasta, work_dir, threads):
+        lengths = {k: len(v) for k, v in read_fasta_sequences(contigs_fasta).items()}
+        work_dir.mkdir(parents=True, exist_ok=True)
+        rows, pos = [], 1
+        for i, contig in enumerate(order):
+            if i:
+                rows.append(f"chr1A_RagTag\t{pos}\t{pos + 99}\t{2 * i}\tU\t100\tscaffold\tyes\talign_genus")
+                pos += 100
+            n = lengths[contig]
+            rows.append(f"chr1A_RagTag\t{pos}\t{pos + n - 1}\t{2 * i + 1}\tW\t{contig}\t1\t{n}\t+")
+            pos += n
+        agp = work_dir / "ragtag.scaffold.agp"
+        agp.write_text("## agp-version 2.1\n" + "\n".join(rows) + "\n")
+        (work_dir / "ragtag.scaffold.confidence.txt").write_text(
+            "query\tgrouping_confidence\tlocation_confidence\torientation_confidence\n"
+            + "".join(f"{c}\t1.0\t{loc}\t1.0\n" for c, loc in confidences.items())
+        )
+        return agp
+    return run
+
+
+def test_fragments_ragtag_joins_out_of_reference_order_are_left_out(
+    tmp_path, monkeypatch, caplog,
+):
+    """A fragment that RagTag joins beside a contig whose reference footprint
+    contains its own (by midpoint) is emitted on its own, whatever RagTag's
+    location confidence; a fragment that only extends past its neighbour's
+    end, or that lies elsewhere at a low location confidence, is joined.  Of
+    two overlapping fragment copies joined to each other, the narrower is
+    left out."""
+    import logging
+
+    from dnadis.output import scaffolding
+
+    seqs = {
+        "inside": "TTGCA" * 100, "anchor": "ACGT" * 500, "tail": "GGATC" * 80,
+        "copyB": "CATG" * 90, "copyA": "AACCG" * 70,
+    }
+    qfa = tmp_path / "q.fa"
+    qfa.write_text("".join(f">{k}\n{v}\n" for k, v in seqs.items()))
+    rfa = tmp_path / "r.fa"
+    rfa.write_text(">chr1A\n" + "A" * 3000 + "\n")
+    clfs = [_clf("anchor", "chr1A", "chrom_assigned", "chr1A", query_subgenome_grp=1)] + [
+        _clf(name, f"chr1A_f{i}", "chrom_fragment", "chr1A", query_subgenome_grp=1)
+        for i, name in enumerate(["inside", "tail", "copyB", "copyA"], start=1)
+    ]
+    footprints = {
+        "anchor": (100_000, 2_000_000),
+        "inside": (1_000_000, 1_100_000),   # in the anchor's hole: joined at its start
+        "tail": (1_980_000, 2_300_000),     # overlaps the anchor's end
+        "copyB": (2_500_000, 2_700_000),    # nested in copyA
+        "copyA": (2_400_000, 2_800_000),
+    }
+    best_ref = {c.original_name: "chr1A" for c in clfs}
+    monkeypatch.setattr(scaffolding, "have_exe", lambda exe: True)
+    monkeypatch.setattr(scaffolding, "_run_ragtag_scaffold", fake_ragtag(
+        ["inside", "anchor", "tail", "copyB", "copyA"],
+        {"inside": 0.016, "anchor": 0.75, "tail": 0.02, "copyB": 0.9, "copyA": 0.9},
+    ))
+    with caplog.at_level(logging.INFO):
+        scaffolded, agp, confidences = scaffolding.scaffold_chromosomes(
+            query_fasta=qfa, classifications=clfs,
+            contig_orientations={k: False for k in seqs},
+            qr_ref_ranges={(k, "chr1A"): v for k, v in footprints.items()},
+            ref_fasta=rfa, ref_lengths={"chr1A": 3_000_000},
+            best_ref=best_ref, contig_refs={k: {v} for k, v in best_ref.items()},
+            work_dir=tmp_path / "scaf",
+            qr_best_chain_ident={(k, v): 0.95 for k, v in best_ref.items()},
+            gap_size=10,
+            macro_block_rows=[_macro_row(k, *v) for k, v in footprints.items()],
+        )
+    assert scaffolded == {
+        "chr1A": seqs["anchor"] + "N" * 10 + seqs["tail"] + "N" * 10 + seqs["copyA"],
+        "chr1A_f1": seqs["inside"],
+        "chr1A_f3": seqs["copyB"],
+    }
+    assert {c.original_name: c.scaffold_exclusion for c in clfs} == {
+        "anchor": None, "inside": "out_of_reference_order", "tail": None,
+        "copyB": "out_of_reference_order", "copyA": None,
+    }
+    assert confidences["inside"] == (1.0, 0.016, 1.0)
+    assert "not joining inside (reference 1,000,001-1,100,000) beside anchor" in caplog.text
+    assert "RagTag location confidence 0.016" in caplog.text
+    assert "chr1A_f1: within chr1A on the reference, not joined: inside" in caplog.text
+
+
 def test_concatemer_unit_goes_to_organelles_and_whole_contig_to_debris(tmp_path):
     unit = "ACGTTGCAAGGC" * 10
     seq = "TT" + unit + unit + unit + "GG"

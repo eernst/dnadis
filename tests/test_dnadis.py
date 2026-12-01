@@ -3422,7 +3422,7 @@ def test_ragtag_agp_keeps_unplaced_contigs_out_of_the_scaffold(tmp_path):
     )
     seqs = {"ctgA": "AAAA", "up_RagTag": "CCG", "ctgB": "TT", "prev_RagTag": "GG"}
 
-    seq, agp_lines, unplaced = _scaffold_from_ragtag_agp(
+    seq, agp_lines, unplaced, _ = _scaffold_from_ragtag_agp(
         agp, seqs, "chr1A", 10, "chr1A",
     )
 
