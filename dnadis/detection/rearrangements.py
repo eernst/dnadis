@@ -70,7 +70,7 @@ _FUSION_MAX_OVERLAP = 0.10
 _FUSION_MAX_OTHER_FRAC = 0.25
 # The two sides together must span at least this fraction of the contig,
 # so each reaches toward one end and they meet at one junction.  Called
-# fusions span 0.84-0.98 of the contig; a third chromosome between the two
+# fusions span 0.71-1.0 of the contig; a third chromosome between the two
 # sides, or a long stretch beyond one of them, leaves less.
 _FUSION_MIN_FILL = 0.67
 # A side's reference footprint (merged reference intervals) must be at
@@ -86,10 +86,15 @@ _FUSION_MIN_REF_RATIO = 0.25
 # it than the side's outer end.  A side that is neither joins the other
 # inside its chromosome: an exchange of chromosome segments, which the
 # translocation calls report.  Chromosome-scale sides of the called
-# fusions span 0.56-0.78 of their chromosome; the sides of rejected
+# fusions span 0.56-0.85 of their chromosome; the sides of rejected
 # segment exchanges, at most 0.46.
 _FUSION_CHROM_SCALE_FRAC = 0.50
 _FUSION_REF_END_FRAC = 0.05
+# A side is one collinear segment only when the reference distance between
+# its two end positions is at most this multiple of its extent on the
+# contig.  Sides of the called fusions have 0.74-1.41; a 60 kb side of
+# scattered blocks whose ends lay 17 Mb apart on the reference had ~99.
+_FUSION_MAX_REF_STRETCH = 2.0
 # Fraction of a side's aligned bp, nearest one of its ends, whose weighted
 # median reference position is taken as the reference position at that end.
 # Repeat-copy blocks inside a side align anywhere on the chromosome, so the
@@ -881,6 +886,9 @@ def _detect_fusions(
         at_junction, outer = ends[side.ref_id]
         ref_len = ref_lengths.get(side.ref_id, 0)
         if ref_len <= 0:
+            return None
+        if (abs(at_junction - outer)
+                > _FUSION_MAX_REF_STRETCH * (side.q_end - side.q_start)):
             return None
         chrom_scale = abs(at_junction - outer) >= _FUSION_CHROM_SCALE_FRAC * ref_len
         # The side must run inward from that chromosome end, so the junction

@@ -1152,3 +1152,17 @@ def test_low_fusion_keeps_more_confident_translocation_call():
     assert chr2["whole_arm_translocation"].confidence == "medium"
     assert "partner side of a low-confidence fusion" in \
         chr2["whole_arm_translocation"].evidence
+
+
+def test_scattered_short_side_is_not_chromosome_scale():
+    """A 60 kb partner side whose blocks lie at both ends of its
+    chromosome is not a collinear segment."""
+    rows = _side("ctg", 20_060_000, "chr1", 0, 20_000_000, 0, 20_000_000)
+    for i, (r0, r1) in enumerate([(100_000, 120_000), (20_000_000, 20_020_000),
+                                  (39_900_000, 39_920_000)]):
+        q = 20_000_000 + i * 20_000
+        rows.append(_macro_row("ctg", 20_060_000, "chr2", qstart=q,
+                               qend=q + 20_000, chain_id=100 + i,
+                               union_bp=20_000, n_segments=1, gene_count=0,
+                               ref_start=r0, ref_end=r1))
+    assert _fusions(rows, "chr1", 20_060_000) == []
