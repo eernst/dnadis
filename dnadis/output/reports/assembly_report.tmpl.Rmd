@@ -1569,7 +1569,7 @@ cat('<div class="note-box">No structural rearrangements or potential misassembli
 cat(paste0(
   '<div class="note-box"><b>Protein mode</b>: a call needs several genes in a ',
   'row on another chromosome (a few hundred kb at a gene every ~20 kb), and ',
-  'translocation calls with a homeolog partner are low, since a protein aligns about ',
+  'translocation and fusion calls with a homeolog partner are low, since a protein aligns about ',
   'equally well to both homeologs. Nucleotide mode resolves smaller events ',
   'and homeologous exchanges.</div>'))
 ```

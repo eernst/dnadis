@@ -910,3 +910,245 @@ def test_small_two_piece_inversion_stays_whole():
     assert [(c.query_start, c.query_end, c.span_bp) for c in inv] == [
         (50_000_000, 50_160_000, 60_000),
     ]
+# ---------------------------------------------------------------------------
+# Fusions
+# ---------------------------------------------------------------------------
+
+_CHR_LEN = 40_000_000
+
+
+def _side(contig: str, contig_len: int, ref_id: str, q0: int, q1: int,
+          r0: int, r1: int, *, n_blocks: int = 5, chain_id: int = 1,
+          genes_per_block: int = 0) -> list:
+    """Blocks tiling contig [q0, q1) collinearly onto reference positions
+    r0 -> r1 (r0 > r1 aligns on the minus strand)."""
+    rows = []
+    step_q = (q1 - q0) // n_blocks
+    for i in range(n_blocks):
+        qs, qe = q0 + i * step_q, q0 + (i + 1) * step_q
+        a = r0 + (r1 - r0) * i // n_blocks
+        b = r0 + (r1 - r0) * (i + 1) // n_blocks
+        rows.append(_macro_row(
+            contig, contig_len, ref_id, qstart=qs, qend=qe,
+            union_bp=qe - qs, chain_id=chain_id + i,
+            n_segments=max(1, genes_per_block), gene_count=genes_per_block,
+            strand="+" if r1 >= r0 else "-",
+            ref_start=min(a, b), ref_end=max(a, b),
+        ))
+    return rows
+
+
+def _fusions(rows: list, assigned: str, contig_len: int, *,
+             mode: str = "nucleotide", ref_lengths: dict | None = None) -> list:
+    refs = {r[2] for r in rows}
+    calls = detect_rearrangements(
+        macro_block_rows=rows,
+        best_ref={"ctg": assigned},
+        ref_lengths=ref_lengths or {r: _CHR_LEN for r in refs},
+        query_lengths={"ctg": contig_len},
+        synteny_mode=mode,
+    )
+    return [c for c in calls if c.rearrangement_type == "fusion"]
+
+
+def test_fusion_of_two_whole_chromosomes_is_high():
+    """chr1 end to end with chr2, each covering its whole chromosome."""
+    rows = (_side("ctg", 80_000_000, "chr1", 0, 40_000_000, 0, 40_000_000)
+            + _side("ctg", 80_000_000, "chr2", 40_000_000, 80_000_000,
+                    40_000_000, 0, chain_id=20))
+    calls = _fusions(rows, "chr1", 80_000_000)
+    assert len(calls) == 1
+    c = calls[0]
+    assert c.partner_ref_id == "chr2"
+    assert c.confidence == "high"
+    assert (c.query_start, c.query_end) == (0, 80_000_000)
+    assert (c.ref_start, c.ref_end) == (0, 40_000_000)
+    assert "chromosome-scale" in c.evidence
+
+
+def test_fusion_joined_at_chromosome_ends_is_high():
+    """Two partial chromosomes joined at their ends: chr1 runs up to its
+    end, chr2 starts at its own."""
+    rows = (_side("ctg", 6_000_000, "chr1", 0, 3_000_000,
+                  36_950_000, 39_950_000)
+            + _side("ctg", 6_000_000, "chr2", 3_000_000, 6_000_000,
+                    50_000, 3_050_000, chain_id=20))
+    calls = _fusions(rows, "chr1", 6_000_000)
+    assert len(calls) == 1
+    assert calls[0].confidence == "high"
+    assert "joins at a chromosome end" in calls[0].evidence
+
+
+def test_terminal_piece_joined_by_its_inner_end_is_not_a_fusion():
+    """A chromosome-end piece whose inner end faces the junction: its
+    telomere end is at the contig end, as in a terminal translocation."""
+    rows = (_side("ctg", 6_000_000, "chr1", 0, 3_000_000,
+                  36_950_000, 39_950_000)
+            + _side("ctg", 6_000_000, "chr2", 3_000_000, 6_000_000,
+                    1_550_000, 50_000, chain_id=20))
+    assert _fusions(rows, "chr1", 6_000_000) == []
+
+
+def test_segment_exchange_is_not_a_fusion():
+    """Two partial chromosomes joined inside both of them (an exchange of
+    segments) is left to the translocation calls."""
+    rows = (_side("ctg", 30_000_000, "chr1", 0, 15_000_000, 0, 15_000_000)
+            + _side("ctg", 30_000_000, "chr2", 15_000_000, 30_000_000,
+                    20_000_000, 35_000_000, chain_id=20))
+    calls = detect_rearrangements(
+        macro_block_rows=rows, best_ref={"ctg": "chr1"},
+        ref_lengths={"chr1": _CHR_LEN, "chr2": _CHR_LEN},
+        query_lengths={"ctg": 30_000_000}, synteny_mode="nucleotide",
+    )
+    assert not [c for c in calls if c.rearrangement_type == "fusion"]
+    assert [c for c in calls if c.partner_ref_id == "chr2"]
+
+
+def test_scattered_partner_hits_are_not_a_fusion():
+    """Hits to chr2 all along a chr1 contig cover > 30% of it, which the
+    union rule called a fusion; the two references are not end to end."""
+    rows = _side("ctg", 20_000_000, "chr1", 0, 20_000_000, 0, 20_000_000)
+    for i in range(30):
+        q = i * 650_000
+        rows.append(_macro_row("ctg", 20_000_000, "chr2", qstart=q,
+                               qend=q + 300_000, chain_id=100 + i,
+                               union_bp=300_000, n_segments=1, gene_count=0,
+                               ref_start=q, ref_end=q + 300_000))
+    assert _fusions(rows, "chr1", 20_000_000) == []
+
+
+def test_organelle_partner_is_not_a_fusion():
+    """A NUMT-bearing contig: chloroplast sequence next to a nuclear one."""
+    rows = (_side("ctg", 200_000, "chr8", 0, 80_000, 1_000_000, 1_080_000,
+                  n_blocks=1)
+            + _side("ctg", 200_000, "chrC", 80_000, 200_000, 0, 120_000,
+                    n_blocks=1, chain_id=20))
+    assert _fusions(rows, "chr8", 200_000,
+                    ref_lengths={"chr8": _CHR_LEN, "chrC": 155_000}) == []
+
+
+def test_tandem_array_side_is_not_a_fusion():
+    """A chromosome end followed by an array aligning 4 Mb of contig to
+    10 kb at the start of another chromosome (an rDNA array)."""
+    rows = _side("ctg", 10_000_000, "chr1", 0, 6_000_000,
+                 34_000_000, 39_990_000)
+    for i in range(40):
+        q = 6_000_000 + i * 100_000
+        rows.append(_macro_row("ctg", 10_000_000, "chr2", qstart=q,
+                               qend=q + 100_000, chain_id=100 + i,
+                               union_bp=100_000, n_segments=1, gene_count=0,
+                               ref_start=10_000, ref_end=20_000))
+    assert _fusions(rows, "chr1", 10_000_000) == []
+
+
+def test_one_fusion_call_per_contig():
+    """Three chromosomes in a row: one call, for the junction next to the
+    assigned chromosome (pairs of references were all called before)."""
+    L = 100_000_000
+    rows = (_side("ctg", L, "chr1", 0, 36_000_000, 4_000_000, 40_000_000)
+            + _side("ctg", L, "chr2", 36_000_000, 69_000_000,
+                    0, 33_000_000, chain_id=20)
+            + _side("ctg", L, "chr3", 69_000_000, L,
+                    0, 31_000_000, chain_id=40))
+    calls = _fusions(rows, "chr1", L)
+    assert len(calls) == 1
+    assert calls[0].partner_ref_id == "chr2"
+
+
+def test_segment_inserted_near_contig_end_is_not_a_fusion():
+    """chr1, then a chr2 segment, then chr1 again: the short chr1 piece
+    beyond the chr2 segment is on the far side of the junction."""
+    rows = (_side("ctg", 30_000_000, "chr1", 0, 2_000_000, 0, 2_000_000,
+                  n_blocks=2)
+            + _side("ctg", 30_000_000, "chr2", 2_000_000, 6_000_000,
+                    36_000_000, 39_990_000, chain_id=10)
+            + _side("ctg", 30_000_000, "chr1", 6_000_000, 30_000_000,
+                    2_000_000, 26_000_000, chain_id=20))
+    assert _fusions(rows, "chr1", 30_000_000) == []
+
+
+def test_side_reaching_over_a_third_chromosome_is_not_a_fusion():
+    """chr2 hits on both sides of a chr3 segment do not make one chr2 side."""
+    rows = (_side("ctg", 20_000_000, "chr1", 0, 12_000_000, 0, 24_000_000)
+            + _side("ctg", 20_000_000, "chr2", 12_000_000, 14_000_000,
+                    100_000, 2_100_000, n_blocks=2, chain_id=20)
+            + _side("ctg", 20_000_000, "chr3", 14_000_000, 17_000_000,
+                    10_000_000, 13_000_000, n_blocks=3, chain_id=30)
+            + _side("ctg", 20_000_000, "chr2", 17_000_000, 20_000_000,
+                    2_100_000, 5_100_000, n_blocks=3, chain_id=40))
+    assert _fusions(rows, "chr1", 20_000_000) == []
+
+
+def test_small_partner_at_chromosome_end_is_low():
+    """A sub-Mb piece of another chromosome's end: low."""
+    rows = (_side("ctg", 20_300_000, "chr1", 0, 20_000_000, 0, 20_000_000)
+            + _side("ctg", 20_300_000, "chr2", 20_000_000, 20_300_000,
+                    20_000, 320_000, n_blocks=2, chain_id=20))
+    calls = _fusions(rows, "chr1", 20_300_000)
+    assert len(calls) == 1
+    assert calls[0].confidence == "low"
+
+
+def _homeolog_fusion_rows(genes: int) -> list:
+    return (_side("ctg", 40_000_000, "chr5A", 0, 20_000_000,
+                  0, 20_000_000, genes_per_block=genes)
+            + _side("ctg", 40_000_000, "chr5B", 20_000_000, 40_000_000,
+                    40_000_000, 20_000_000, chain_id=20,
+                    genes_per_block=genes))
+
+
+def test_protein_homeolog_fusion_is_low():
+    calls = _fusions(_homeolog_fusion_rows(100), "chr5A", 40_000_000,
+                     mode="protein")
+    assert len(calls) == 1
+    assert calls[0].confidence == "low"
+    assert "protein mode does not separate homeologs" in calls[0].evidence
+
+
+def test_nucleotide_homeolog_fusion_keeps_confidence():
+    calls = _fusions(_homeolog_fusion_rows(0), "chr5A", 40_000_000)
+    assert len(calls) == 1
+    assert calls[0].confidence == "high"
+    assert "homeolog" not in calls[0].evidence
+
+
+def test_protein_fusion_side_needs_genes():
+    """In protein mode each side needs >= 3 genes."""
+    rows = (_side("ctg", 40_000_000, "chr1", 0, 20_000_000, 0, 20_000_000,
+                  genes_per_block=100)
+            + _side("ctg", 40_000_000, "chr2", 20_000_000, 40_000_000,
+                    40_000_000, 20_000_000, n_blocks=2, chain_id=20))
+    assert _fusions(rows, "chr1", 40_000_000, mode="protein") == []
+
+
+def test_fusion_replaces_partner_translocation_call():
+    """Whole chr1 then whole chr2: one fusion call, no whole-arm call for
+    the chr2 side on top of it."""
+    rows = (_side("ctg", 35_000_000, "chr1", 0, 20_000_000, 0, 20_000_000)
+            + _side("ctg", 35_000_000, "chr2", 20_000_000, 35_000_000,
+                    0, 15_000_000, chain_id=20))
+    calls = detect_rearrangements(
+        macro_block_rows=rows, best_ref={"ctg": "chr1"},
+        ref_lengths={"chr1": 20_000_000, "chr2": 15_000_000},
+        query_lengths={"ctg": 35_000_000}, synteny_mode="nucleotide",
+    )
+    assert [(c.rearrangement_type, c.confidence) for c in calls
+            if c.partner_ref_id == "chr2"] == [("fusion", "high")]
+
+
+def test_low_fusion_keeps_more_confident_translocation_call():
+    """A sub-Mb partner piece: the low fusion does not hide the medium
+    whole-arm call for the same piece."""
+    rows = (_side("ctg", 20_300_000, "chr1", 0, 20_000_000, 0, 20_000_000)
+            + _side("ctg", 20_300_000, "chr2", 20_000_000, 20_300_000,
+                    20_000, 320_000, n_blocks=2, chain_id=20))
+    calls = detect_rearrangements(
+        macro_block_rows=rows, best_ref={"ctg": "chr1"},
+        ref_lengths={"chr1": _CHR_LEN, "chr2": _CHR_LEN},
+        query_lengths={"ctg": 20_300_000}, synteny_mode="nucleotide",
+    )
+    chr2 = {c.rearrangement_type: c for c in calls if c.partner_ref_id == "chr2"}
+    assert chr2["fusion"].confidence == "low"
+    assert chr2["whole_arm_translocation"].confidence == "medium"
+    assert "partner side of a low-confidence fusion" in \
+        chr2["whole_arm_translocation"].evidence

@@ -49,8 +49,52 @@ _TERMINAL_MAX_DISTANCE_BP = 100_000
 _TERMINAL_MAX_FRACTION = 0.02
 # Minimum span (bp) for high-confidence calls.
 _HIGH_CONFIDENCE_SPAN_BP = 1_000_000
-# Minimum fraction of contig covered by a second ref to call a fusion.
-_MIN_FUSION_FRAC = 0.30
+# Fusions (``_detect_fusions``).  Each nuclear chromosome on the contig
+# has a *side*: its runs (``_cluster_along_query``) of at least this
+# fraction of its largest run.  On a repeat-rich genome one chromosome
+# aligns as a few runs of 10-95 Mb, split where repeat-dense stretches
+# break the density floor.
+_FUSION_SIDE_RUN_FRAC = 0.10
+# The assigned chromosome's side and the partner's may overlap along the
+# contig by at most this fraction of the shorter side's extent.  Protein
+# mode homeolog sides interleave along the whole contig (overlap ~1.0), as
+# do a chromosome and a segment inserted into it.  The same fraction of
+# the other side's span bounds a chromosome's runs on the far side of the
+# junction.
+_FUSION_MAX_OVERLAP = 0.10
+# Runs of other nuclear chromosomes inside a side's extent may cover at most
+# this fraction of the side's own span.  Inside the sides of the called
+# fusions they cover <= 10%; a side that reaches over a third chromosome's
+# segment is not one chromosome.  In protein mode runs to a homeolog of the
+# side's chromosome do not count (best hits switch between homeologs).
+_FUSION_MAX_OTHER_FRAC = 0.25
+# The two sides together must span at least this fraction of the contig,
+# so each reaches toward one end and they meet at one junction.  Called
+# fusions span 0.84-0.98 of the contig; a third chromosome between the two
+# sides, or a long stretch beyond one of them, leaves less.
+_FUSION_MIN_FILL = 0.67
+# A side's reference footprint (merged reference intervals) must be at
+# least this fraction of its contig span.  Sides of >= 300 kb on
+# chromosome contigs have a median ratio of 0.97-1.0 (5th percentile
+# 0.56-0.81); on rDNA contigs, whose arrays align to a few tens of kb of
+# reference, the median is 0.08-0.25.
+_FUSION_MIN_REF_RATIO = 0.25
+# A side is chromosome-scale when the reference positions at its two ends
+# lie at least this fraction of the reference chromosome apart.  It joins
+# at a chromosome end when the reference position at the junction lies
+# within ``_FUSION_REF_END_FRAC`` of one end of the chromosome, nearer to
+# it than the side's outer end.  A side that is neither joins the other
+# inside its chromosome: an exchange of chromosome segments, which the
+# translocation calls report.  Chromosome-scale sides of the called
+# fusions span 0.56-0.78 of their chromosome; the sides of rejected
+# segment exchanges, at most 0.46.
+_FUSION_CHROM_SCALE_FRAC = 0.50
+_FUSION_REF_END_FRAC = 0.05
+# Fraction of a side's aligned bp, nearest one of its ends, whose weighted
+# median reference position is taken as the reference position at that end.
+# Repeat-copy blocks inside a side align anywhere on the chromosome, so the
+# first and last block alone can sit far from where the side starts or ends.
+_FUSION_END_WINDOW_FRAC = 0.10
 # Off-target (and inverted) blocks are grouped into runs along the query
 # (``_cluster_along_query``), and each run is sized, gated and scored on its
 # own.  Summing all blocks to one reference anywhere on a contig adds up
@@ -283,6 +327,16 @@ def _trim_sparse_ends(run: List[dict]) -> List[List[dict]]:
     return head + [core] + tail[::-1]
 
 
+def _passing_runs(runs: List[List[dict]]) -> List[List[dict]]:
+    """Runs that clear the span (``_MIN_OFF_TARGET_SPAN_BP``) and aligned
+    content (``_MIN_OFF_TARGET_UNION_BP``) gates."""
+    return [
+        r for r in runs
+        if _union_query_span(r) >= _MIN_OFF_TARGET_SPAN_BP
+        and sum(b["union_bp"] for b in r) >= _MIN_OFF_TARGET_UNION_BP
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Helper: unpack a macro_block row tuple
 # ---------------------------------------------------------------------------
@@ -368,7 +422,8 @@ def _best_hit_alternate(ref_id: str, run_ref: str, assigned_ref: str,
     ``run_ref`` are best hits alternating between homeologs rather than
     other sequence: ``ref_id`` is a homeolog of ``run_ref``.  The assigned
     chromosome always counts as other sequence (the contig returning to its
-    own chromosome).  Used for inversion runs on the assigned chromosome."""
+    own chromosome).  Used for inversion runs on the assigned chromosome
+    and for fusion sides (``_fusion_runs``)."""
     return (
         synteny_mode == "protein"
         and ref_id != assigned_ref
@@ -456,11 +511,7 @@ def _detect_translocations(
     apply_gene_segment_gates = synteny_mode == "protein"
 
     for key, runs in runs_by_ref.items():
-        passing = [
-            r for r in runs
-            if _union_query_span(r) >= _MIN_OFF_TARGET_SPAN_BP
-            and sum(b["union_bp"] for b in r) >= _MIN_OFF_TARGET_UNION_BP
-        ]
+        passing = _passing_runs(runs)
         if not passing:
             continue
         if apply_gene_segment_gates:
@@ -639,72 +690,323 @@ def _detect_inversions(
 # Fusion detection
 # ---------------------------------------------------------------------------
 
+def _ref_pos_at_end(blocks: List[dict], at_start: bool) -> int:
+    """Reference position at the start (or end) of a side along the query.
+
+    Weighted median, over the blocks holding the first (or last)
+    ``_FUSION_END_WINDOW_FRAC`` of the side's aligned bp, of each block's
+    reference coordinate at that query end (strand-aware).
+    """
+    ordered = sorted(blocks, key=(lambda b: b["qstart"]) if at_start
+                     else (lambda b: -b["qend"]))
+    total = sum(b["qend"] - b["qstart"] for b in ordered)
+    window: List[Tuple[int, int]] = []
+    acc = 0
+    for b in ordered:
+        forward = b["strand"] != "-"
+        pos = (b["ref_start"] if forward else b["ref_end"]) if at_start \
+            else (b["ref_end"] if forward else b["ref_start"])
+        w = b["qend"] - b["qstart"]
+        window.append((pos, w))
+        acc += w
+        if acc >= _FUSION_END_WINDOW_FRAC * total:
+            break
+    window.sort()
+    half = sum(w for _, w in window) / 2
+    acc = 0
+    for pos, w in window:
+        acc += w
+        if acc >= half:
+            return pos
+    return window[-1][0]
+
+
+class _FusionSide:
+    """One reference's share of a contig: its major runs along the query.
+
+    ``gated`` covers all of the reference's runs that pass the gates, major
+    or not.
+    """
+
+    def __init__(self, ref_id: str, blocks: List[dict],
+                 gated: _QueryCoverage) -> None:
+        self.ref_id = ref_id
+        self.gated = gated
+        self.q_start = min(b["qstart"] for b in blocks)
+        self.q_end = max(b["qend"] for b in blocks)
+        self.span_bp = _union_query_span(blocks)
+        _, self.ref_bp = merge_intervals(
+            [(b["ref_start"], b["ref_end"]) for b in blocks]
+        )
+        self.genes = sum(b["gene_count_chain"] for b in blocks)
+        self.segments = sum(b["n_segments"] for b in blocks)
+        self.ref_at_start = _ref_pos_at_end(blocks, at_start=True)
+        self.ref_at_end = _ref_pos_at_end(blocks, at_start=False)
+
+
+def _fusion_side(
+    ref_id: str,
+    passing: List[List[dict]],
+    gated: _QueryCoverage,
+    protein_gates: bool,
+) -> Optional[_FusionSide]:
+    """Build a reference's side from its runs that pass the gates
+    (``_passing_runs``; ``gated`` covers them), or None.
+
+    The side keeps the runs of at least ``_FUSION_SIDE_RUN_FRAC`` of the
+    largest.  In protein mode it must hold ``_MIN_OFF_TARGET_GENES`` genes
+    and ``_MIN_OFF_TARGET_SEGMENTS`` segments.  Its reference footprint must
+    be at least ``_FUSION_MIN_REF_RATIO`` of its contig span (no tandem
+    arrays).
+    """
+    if not passing:
+        return None
+    spans = [_union_query_span(r) for r in passing]
+    largest = max(spans)
+    side = _FusionSide(ref_id, [
+        b for r, s in zip(passing, spans)
+        if s >= _FUSION_SIDE_RUN_FRAC * largest
+        for b in r
+    ], gated)
+    if protein_gates and (side.genes < _MIN_OFF_TARGET_GENES
+                          or side.segments < _MIN_OFF_TARGET_SEGMENTS):
+        return None
+    if side.ref_bp < _FUSION_MIN_REF_RATIO * side.span_bp:
+        return None
+    return side
+
+
 def _detect_fusions(
     contig: str,
     contig_len: int,
     assigned_ref: str,
-    blocks_by_ref: Dict[str, List[dict]],
+    runs_by_ref: Dict[str, List[List[dict]]],
     ref_lengths: Dict[str, int],
+    synteny_mode: str = "protein",
+) -> Optional[Tuple[RearrangementCall, Tuple[int, int]]]:
+    """Detect a fusion: the contig holds two chromosomes joined end to end.
+
+    ``runs_by_ref`` holds, per reference, the contig's blocks grouped into
+    runs along the query.  Only nuclear chromosomes count (no organelles or
+    unplaced scaffolds).  Each reference's *side* is its major runs
+    (``_fusion_side``).  The partner is the largest other side that
+    overlaps the assigned reference's side by at most
+    ``_FUSION_MAX_OVERLAP``; the two sides together must span
+    ``_FUSION_MIN_FILL`` of the contig, so one lies toward each end with a
+    single junction between them.  A third chromosome between the two
+    sides breaks this layout.  Only the junction beside the assigned
+    chromosome is tested, so a contig gets at most one call.  Neither
+    chromosome may have runs on the far side of the junction, and other
+    chromosomes' runs inside a side must stay small
+    (``_FUSION_MAX_OTHER_FRAC``).
+
+    Each side must be chromosome-scale or join the other at an end of its
+    reference chromosome (``_FUSION_CHROM_SCALE_FRAC``,
+    ``_FUSION_REF_END_FRAC``).  Otherwise the two meet inside both
+    chromosomes, which is an exchange of segments: the translocation calls
+    report it.
+
+    Confidence is ``high`` when both sides span > 1 Mb of the contig and
+    ``low`` otherwise.  In protein mode a homeolog partner is ``low``, as
+    for translocations.
+
+    Returns the call and the partner side's query extent, or None.
+    """
+    if contig_len <= 0 or not is_nuclear_chromosome(assigned_ref):
+        return None
+    protein = synteny_mode == "protein"
+    gated: Dict[str, List[Tuple[int, int]]] = {}
+    sides: Dict[str, _FusionSide] = {}
+    for ref_id, runs in runs_by_ref.items():
+        if not is_nuclear_chromosome(ref_id):
+            continue
+        passing = _passing_runs(runs)
+        gated[ref_id] = [(b["qstart"], b["qend"]) for r in passing for b in r]
+        side = _fusion_side(ref_id, passing, _QueryCoverage(gated[ref_id]),
+                            protein)
+        if side is not None:
+            sides[ref_id] = side
+    own = sides.get(assigned_ref)
+    if own is None:
+        return None
+
+    partner: Optional[_FusionSide] = None
+    for side in sorted(sides.values(), key=lambda s: -s.span_bp):
+        if side.ref_id == assigned_ref:
+            continue
+        overlap = max(0, min(own.q_end, side.q_end)
+                      - max(own.q_start, side.q_start))
+        shorter = min(own.q_end - own.q_start, side.q_end - side.q_start)
+        if overlap <= _FUSION_MAX_OVERLAP * shorter:
+            partner = side
+            break
+    if partner is None:
+        return None
+
+    left, right = sorted(
+        (own, partner), key=lambda s: s.q_start + s.q_end
+    )
+    overlap = max(0, left.q_end - right.q_start)
+    fill = (left.q_end - left.q_start) + (right.q_end - right.q_start) - overlap
+    if fill < _FUSION_MIN_FILL * contig_len:
+        return None
+    # Neither reference may have runs that pass the gates on the other's
+    # side of the junction, beyond _FUSION_MAX_OVERLAP of the other side
+    # (for example, the assigned chromosome on both sides of a segment
+    # inserted near a contig end).
+    junction = (left.q_end + right.q_start) // 2
+    if (left.gated.bp(junction, contig_len) > _FUSION_MAX_OVERLAP * right.span_bp
+            or right.gated.bp(0, junction) > _FUSION_MAX_OVERLAP * left.span_bp):
+        return None
+    # Each side is one chromosome: other chromosomes' runs inside it stay
+    # small.
+    for side in (left, right):
+        other = _QueryCoverage([
+            iv for ref_id, ivs in gated.items()
+            if ref_id != side.ref_id
+            and not (protein and _is_homeolog(ref_id, side.ref_id))
+            for iv in ivs
+        ])
+        if other.bp(side.q_start, side.q_end) > _FUSION_MAX_OTHER_FRAC * side.span_bp:
+            return None
+
+    # Reference positions where each side meets the junction and at its
+    # outer end.
+    ends = {
+        left.ref_id: (left.ref_at_end, left.ref_at_start),
+        right.ref_id: (right.ref_at_start, right.ref_at_end),
+    }
+    notes: List[str] = []
+    for side in (left, right):
+        at_junction, outer = ends[side.ref_id]
+        ref_len = ref_lengths.get(side.ref_id, 0)
+        if ref_len <= 0:
+            return None
+        chrom_scale = abs(at_junction - outer) >= _FUSION_CHROM_SCALE_FRAC * ref_len
+        # The side must run inward from that chromosome end, so the junction
+        # lies nearer the end than the side's outer end does.
+        to_end = min(at_junction, ref_len - at_junction)
+        outer_to_end = outer if at_junction <= ref_len - at_junction \
+            else ref_len - outer
+        at_ref_end = (to_end <= _FUSION_REF_END_FRAC * ref_len
+                      and to_end < outer_to_end)
+        if not (chrom_scale or at_ref_end):
+            return None
+        basis = " and ".join(
+            b for b, ok in (("chromosome-scale", chrom_scale),
+                            ("joins at a chromosome end", at_ref_end)) if ok
+        )
+        notes.append(
+            f"{side.ref_id} {side.span_bp:,} bp, ref "
+            f"{outer:,}-{at_junction:,} toward the junction ({basis})"
+        )
+
+    total_span = left.span_bp + right.span_bp
+    # A sub-Mb piece of another chromosome at a contig end is as much the
+    # signature of a small terminal translocation or of subtelomeric
+    # sequence shared between chromosome ends as of a fusion.
+    confidence = ("high" if min(left.span_bp, right.span_bp)
+                  > _HIGH_CONFIDENCE_SPAN_BP else "low")
+    evidence = (f"{left.ref_id} then {right.ref_id} end to end, junction "
+                f"near {junction:,}: " + "; ".join(notes))
+    if protein and _is_homeolog(assigned_ref, partner.ref_id):
+        confidence = "low"
+        evidence += "; homeolog partner; protein mode does not separate homeologs"
+
+    p_junction, p_outer = ends[partner.ref_id]
+    return RearrangementCall(
+        contig=contig,
+        original_name=contig,
+        assigned_ref_id=assigned_ref,
+        rearrangement_type="fusion",
+        partner_ref_id=partner.ref_id,
+        query_start=left.q_start,
+        query_end=right.q_end,
+        ref_start=min(p_junction, p_outer),
+        ref_end=max(p_junction, p_outer),
+        span_bp=total_span,
+        strand="+",
+        confidence=confidence,
+        evidence=evidence,
+        misassembly_mimic=_MISASSEMBLY_MIMICS["fusion"],
+    ), (partner.q_start, partner.q_end)
+
+
+_CONFIDENCE_RANK = {"low": 0, "medium": 1, "high": 2}
+
+
+def _fusion_runs(
+    ref_blocks: Dict[str, List[dict]],
+    assigned: str,
+    runs_by_key: Dict[str, List[List[dict]]],
+    synteny_mode: str,
+) -> Dict[str, List[List[dict]]]:
+    """Runs along the query for each nuclear chromosome on a contig,
+    the assigned one included, for ``_detect_fusions``.
+
+    Fusion sides are per reference, so a homeolog partner can be told from
+    the assigned chromosome.  In nucleotide mode each reference is its own
+    partner key and the translocation runs are reused.  In protein mode
+    each reference is clustered on its own; hits to its homeologs (other
+    than the assigned chromosome) do not end a run, since best hits
+    alternate between homeologs inside one segment.
+    """
+    out: Dict[str, List[List[dict]]] = {}
+    for ref_id, blocks in ref_blocks.items():
+        if not is_nuclear_chromosome(ref_id):
+            continue
+        if (synteny_mode != "protein" and ref_id != assigned
+                and ref_id in runs_by_key):
+            out[ref_id] = runs_by_key[ref_id]
+            continue
+        if len(blocks) == 1:
+            out[ref_id] = [blocks]
+            continue
+        other = _QueryCoverage([
+            (b["qstart"], b["qend"])
+            for rid, bl in ref_blocks.items()
+            if rid != ref_id
+            and not _best_hit_alternate(rid, ref_id, assigned, synteny_mode)
+            for b in bl
+        ])
+        out[ref_id] = _cluster_along_query(
+            blocks, other, trim_sparse_ends=synteny_mode != "protein")
+    return out
+
+
+def _fold_into_fusion(
+    calls: List[RearrangementCall],
+    fusion: RearrangementCall,
+    partner_extent: Tuple[int, int],
+    synteny_mode: str = "nucleotide",
 ) -> List[RearrangementCall]:
-    """Detect chromosome fusions: single contig covering two refs substantially."""
-    calls: List[RearrangementCall] = []
+    """Drop a contig's translocation calls that the fusion call describes.
 
-    # Collect refs with significant coverage
-    significant_refs: List[Tuple[str, int, int, int]] = []  # (ref_id, span, q_min, q_max)
-    for ref_id, blocks in blocks_by_ref.items():
-        total_span = _union_query_span(blocks)
-        frac_of_contig = total_span / contig_len if contig_len > 0 else 0
-        if frac_of_contig >= _MIN_FUSION_FRAC:
-            q_min, q_max, _, _ = _block_bounds(blocks)
-            significant_refs.append((ref_id, total_span, q_min, q_max))
-
-    if len(significant_refs) < 2:
-        return calls
-
-    # Sort by query position to check for end-to-end arrangement
-    significant_refs.sort(key=lambda x: x[2])
-
-    # Check pairs of refs for fusion pattern
-    for i in range(len(significant_refs)):
-        for j in range(i + 1, len(significant_refs)):
-            ref_a, span_a, qa_min, qa_max = significant_refs[i]
-            ref_b, span_b, qb_min, qb_max = significant_refs[j]
-
-            # The two refs should occupy complementary regions of the contig
-            # (one on the "left", one on the "right")
-            total_span = span_a + span_b
-
-            # Use the non-assigned ref as partner
-            if ref_a == assigned_ref:
-                partner = ref_b
-            elif ref_b == assigned_ref:
-                partner = ref_a
-            else:
-                # Neither is the assigned ref — pick the one covering more
-                partner = ref_b if span_a >= span_b else ref_a
-
-            confidence = _score_confidence(total_span, collinear=True)
-            evidence = (f"Contig covers {ref_a} ({span_a:,} bp) and "
-                        f"{ref_b} ({span_b:,} bp) — fusion candidate")
-
-            calls.append(RearrangementCall(
-                contig=contig,
-                original_name=contig,
-                assigned_ref_id=assigned_ref,
-                rearrangement_type="fusion",
-                partner_ref_id=partner,
-                query_start=min(qa_min, qb_min),
-                query_end=max(qa_max, qb_max),
-                ref_start=0,
-                ref_end=0,
-                span_bp=total_span,
-                strand="+",
-                confidence=confidence,
-                evidence=evidence,
-                misassembly_mimic=_MISASSEMBLY_MIMICS["fusion"],
-            ))
-
-    return calls
+    A translocation run to the fusion partner (in protein mode, to any
+    homeolog of it: ``_partner_key``) with at least half of its
+    query extent inside the partner's side is that side, seen as an
+    off-target segment of the assigned chromosome.  It is dropped when the
+    fusion is at least as confident; otherwise it is kept (with a note in
+    ``evidence``), so the contig still reports the event at the confidence
+    the run reached.
+    """
+    side_start, side_end = partner_extent
+    kept: List[RearrangementCall] = []
+    for c in calls:
+        if (c.rearrangement_type.endswith("translocation")
+                and c.partner_ref_id is not None
+                and _partner_key(c.partner_ref_id, synteny_mode)
+                == _partner_key(fusion.partner_ref_id, synteny_mode)):
+            extent = c.query_end - c.query_start
+            inside = min(c.query_end, side_end) - max(c.query_start, side_start)
+            if extent > 0 and inside >= 0.5 * extent:
+                if (_CONFIDENCE_RANK[c.confidence]
+                        <= _CONFIDENCE_RANK[fusion.confidence]):
+                    continue
+                c.evidence += (f"; partner side of a {fusion.confidence}-"
+                               f"confidence fusion with {fusion.partner_ref_id}")
+        kept.append(c)
+    return kept
 
 
 # ---------------------------------------------------------------------------
@@ -908,11 +1210,11 @@ def detect_rearrangements(
             contigs_for_ref[assigned].append((contig, contig_len, r_min, r_max))
 
         # Translocation detection
-        all_calls.extend(_detect_translocations(
+        translocations = _detect_translocations(
             contig, contig_len, assigned, contig_runs[contig],
             reciprocal_partners.get(contig, set()),
             synteny_mode=synteny_mode,
-        ))
+        )
 
         # Inversion detection (on-target blocks only)
         on_target = ref_blocks.get(assigned, [])
@@ -926,10 +1228,19 @@ def detect_rearrangements(
         all_calls.extend(_detect_inversions(contig, assigned, on_target,
                                             off_target, synteny_mode))
 
-        # Fusion detection
-        all_calls.extend(_detect_fusions(
-            contig, contig_len, assigned, ref_blocks, ref_lengths,
-        ))
+        # Fusion detection.  The fusion call replaces the translocation
+        # calls for its partner side.
+        fusion = _detect_fusions(
+            contig, contig_len, assigned,
+            _fusion_runs(ref_blocks, assigned, contig_runs[contig],
+                         synteny_mode),
+            ref_lengths, synteny_mode=synteny_mode,
+        )
+        if fusion is not None:
+            translocations = _fold_into_fusion(translocations, *fusion,
+                                               synteny_mode=synteny_mode)
+            all_calls.append(fusion[0])
+        all_calls.extend(translocations)
 
     # Fission detection (cross-contig)
     all_calls.extend(_detect_fissions(contigs_for_ref, ref_lengths))

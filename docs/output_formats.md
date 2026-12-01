@@ -369,15 +369,15 @@ Candidate structural rearrangements found in phase 12 from `macro_blocks.tsv`, f
 | `assigned_ref_id` | string | Reference chromosome the contig is assigned to |
 | `rearrangement_type` | string | `reciprocal_translocation`, `whole_arm_translocation`, `translocation`, `inversion`, `fusion` or `fission` |
 | `partner_ref_id` | string | Other reference chromosome (translocations, fusions); empty for inversions and fissions |
-| `query_start`, `query_end` | integer | Contig coordinates of the call: first to last block of the run (translocations, inversions); both references' blocks (fusions); the whole contig (fissions) |
-| `ref_start`, `ref_end` | integer | Reference coordinates of the run's blocks (on `partner_ref_id` for translocations, `assigned_ref_id` for inversions and fissions; 0 for fusions) |
-| `span_bp` | integer | Contig bp covered by the run's blocks (merged); for fusions, the sum over both references; for fissions, the reference span of that contig |
+| `query_start`, `query_end` | integer | Contig coordinates of the call: first to last block of the run (translocations, inversions); from the start of the first side to the end of the second (fusions); the whole contig (fissions) |
+| `ref_start`, `ref_end` | integer | Reference coordinates of the run's blocks (on `partner_ref_id` for translocations, `assigned_ref_id` for inversions and fissions); for fusions, the partner side's reference positions at its outer end and at the junction |
+| `span_bp` | integer | Contig bp covered by the run's blocks (merged); for fusions, the sum over both sides; for fissions, the reference span of that contig |
 | `strand` | +/- | Strand of the run's first block; the inverted strand for inversions; `+` for fusions and fissions |
 | `confidence` | string | `high`, `medium` or `low` (below) |
-| `evidence` | string | Short description; says when the partner reference has several runs on the contig |
+| `evidence` | string | Short description; says when the partner reference has several runs on the contig; for fusions, the junction and each side's span, reference positions and why it counts (chromosome-scale, joins at a chromosome end) |
 | `misassembly_mimic` | string | Assembly errors that produce the same pattern |
 
-**Runs.** Blocks to one off-target reference (translocations), and consecutive inverted blocks on the assigned reference (inversions), are grouped into runs along the contig, and each run is gated and scored on its own:
+**Runs.** Blocks to one off-target reference (translocations), and consecutive inverted blocks on the assigned reference (inversions), are grouped into runs along the contig, and each run is gated and scored on its own. Fusions are built from the same runs (below).
 
 - A block joins the run before it across a gap of up to 500 kb.
 - Two runs also join, together with any runs between them, when the gap is no longer than the merged span of either run. A long segment interrupted by a centromere or another unaligned stretch then stays one run.
@@ -387,17 +387,34 @@ Candidate structural rearrangements found in phase 12 from `macro_blocks.tsv`, f
 
 A translocation run must cover ≥ 50 kb of the contig with ≥ 10 kb aligned (`union_bp`). In protein mode, the runs to a reference that pass these gates must together hold ≥ 3 genes and ≥ 3 segments. An inversion run must cover ≥ 50 kb.
 
-**Protein mode.** Protein hits tile a chromosome at gene spacing (a gene every ~15–20 kb in a compact plant genome), so a call needs several genes in a row on another chromosome, and events under a few hundred kb are rarely called. A protein aligns about equally well to both homeologs, so translocation runs to a homeolog of the assigned chromosome (same chromosome number, other subgenome) are mostly best hits switching between them; such translocation calls are at most `low`, with `homeolog partner; protein mode does not separate homeologs` in `evidence` (fusion calls are not capped). For the same reason, blocks to all homeologs of one chromosome number (other than the assigned chromosome) are grouped into runs together. A run is reported once, against the homeolog with the most aligned bp, and `evidence` names the others (`partner homeologs not separated: …`). Runs are not end-trimmed in protein mode: blocks are gene chains with gene-poor stretches between them even at a segment's ends, and the contig's own genes between scattered hits end a run instead. Long runs of consecutive genes switch too, so gene count does not set them apart. Small translocations and homeologous exchanges need nucleotide mode.
+**Protein mode.** Protein hits tile a chromosome at gene spacing (a gene every ~15–20 kb in a compact plant genome), so a call needs several genes in a row on another chromosome, and events under a few hundred kb are rarely called. A protein aligns about equally well to both homeologs, so translocation runs to a homeolog of the assigned chromosome (same chromosome number, other subgenome) are mostly best hits switching between them; such translocation calls, and fusion calls with a homeolog partner, are at most `low`, with `homeolog partner; protein mode does not separate homeologs` in `evidence`. For the same reason, blocks to all homeologs of one chromosome number (other than the assigned chromosome) are grouped into runs together. A run is reported once, against the homeolog with the most aligned bp, and `evidence` names the others (`partner homeologs not separated: …`). Runs are not end-trimmed in protein mode: blocks are gene chains with gene-poor stretches between them even at a segment's ends, and the contig's own genes between scattered hits end a run instead. Long runs of consecutive genes switch too, so gene count does not set them apart. Small translocations and homeologous exchanges need nucleotide mode.
 
 **Types.**
 - A translocation run is `reciprocal_translocation` when a contig assigned to the partner reference has a run of ≥ 50 kb whose partner is this contig's reference.
 - Otherwise it is `whole_arm_translocation` when it starts or ends within min(100 kb, 2% of the contig length) of one contig end, and no run to the same reference that passes the gates reaches the other end.
 - Any other translocation run is `translocation`.
 
+**Fusions.** A `fusion` is a contig that holds two nuclear chromosomes end to end. Organelles and unplaced scaffolds never count; nor do chromosome names that do not match a nuclear pattern (`--ref-id-pattern`). At most one fusion is called per contig.
+
+- Each chromosome's *side* is its runs that pass the translocation gates and are at least 10% of its largest run. On a repeat-rich genome one chromosome aligns as a few runs of tens of Mb.
+- A side's reference footprint must be at least a quarter of its contig span. An rDNA or other tandem array aligns Mb of contig to a few tens of kb of reference.
+- In protein mode each side needs ≥ 3 genes and ≥ 3 segments.
+- The partner is the largest other side that overlaps the assigned chromosome's side by ≤ 10% of the shorter one.
+- The two sides must span ≥ 2/3 of the contig together, so each reaches toward one contig end. The junction is midway between them.
+- Neither chromosome may have runs on the other's side of the junction amounting to > 10% of the other side. A segment inserted near a contig end, with the contig's own chromosome on both sides of it, is not a fusion.
+- Runs of other nuclear chromosomes inside a side may cover ≤ 25% of the side. In protein mode runs to the side's homeologs do not count.
+- Each side must be *chromosome-scale* or *join at a chromosome end*:
+  - chromosome-scale: the reference positions at its two ends lie ≥ half the chromosome apart;
+  - joins at a chromosome end: the reference position at the junction lies within 5% of the chromosome's length of one end, nearer to that end than the side's outer end is.
+  - Each position is the weighted median over the blocks holding the 10% of the side's aligned bp nearest that end, since repeat copies inside a side align anywhere on the chromosome.
+  - A side that meets neither test joins the other inside its chromosome, as an exchange of segments does. The translocation calls report those.
+- A fusion call replaces the contig's translocation calls to the partner whose run has at least half of its extent inside the partner's side, when the fusion is at least as confident. A more confident run (a `medium` call beside a `low` fusion) is kept, with `partner side of a low-confidence fusion` in `evidence`.
+
 **Confidence.** It comes from `span_bp`:
 - Reciprocal, whole-arm and inversion calls are `high` above 1 Mb and `medium` from 50 kb to 1 Mb; runs under 50 kb are not called.
-- Other translocations are `medium` above 1 Mb and `low` otherwise. In protein mode, translocations with a homeolog partner are `low` (see *Protein mode*).
-- Fusions (two references each covering ≥ 30% of the contig) are scored like reciprocal calls, and are `low` below 50 kb. Fissions (one reference split across contigs that together cover ≥ 50% of it, none covering > 90%) are scored like reciprocal calls when the contigs cover > 80% of the reference, and like other translocations otherwise.
+- Other translocations are `medium` above 1 Mb and `low` otherwise. In protein mode, translocations and fusions with a homeolog partner are `low` (see *Protein mode*).
+- Fusions are `high` when both sides span > 1 Mb of the contig, and `low` otherwise. A sub-Mb piece of another chromosome's end at a contig end can also be a small terminal translocation, or subtelomeric sequence that several chromosome ends share. In protein mode a homeolog partner is `low`, as for translocations.
+- Fissions (one reference split across contigs that together cover ≥ 50% of it, none covering > 90%) are scored like reciprocal calls when the contigs cover > 80% of the reference, and like other translocations otherwise.
 
 ---
 

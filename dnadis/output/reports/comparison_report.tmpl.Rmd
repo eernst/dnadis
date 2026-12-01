@@ -1689,8 +1689,9 @@ chrom_summary_legend <- paste0(
   'rearrangement on this chromosome (blank = none)',
   if (params$synteny_mode == "protein") paste0(
     '; protein mode calls only events spanning several genes in a row, and ',
-    'translocation calls with a homeolog partner are low (a protein aligns about equally ',
-    'well to both homeologs); nucleotide mode resolves smaller events and ',
+    'translocation and fusion calls with a homeolog partner are low, so not ',
+    'counted here (a protein aligns about equally well to both homeologs); ',
+    'nucleotide mode resolves smaller events and ',
     'homeologous exchanges') else '',
   '.&emsp;',
   'Boxplot and bar colors follow the subgenome palette.',
