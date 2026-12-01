@@ -2139,7 +2139,8 @@ def main():
         "nucleotide: Use minimap2 whole-genome nucleotide alignment with permissive chaining "
         "for chromosome-scale structural composition analysis. Creates megabase-scale blocks "
         "by chaining through repetitive regions. Suitable for both within-species and cross-species comparisons. "
-        "protein: Use miniprot protein-anchored synteny (requires --ref-gff3). "
+        "protein: Use miniprot protein-anchored synteny (requires --ref-gff3); "
+        "rearrangement calls are coarse and do not separate homeologs. "
         "[nucleotide]",
     )
 
@@ -2281,8 +2282,8 @@ def main():
     prot_thresh.add_argument(
         "--min-synteny-span", type=int, default=50_000,
         help="Min synteny-block span in bp for chromosome assignment gates "
-             "(both modes); also sets the minimum detectable rearrangement size "
-             "[50000]",
+             "(both modes); also the minimum span of a rearrangement call "
+             "(protein-mode calls also need >= 3 genes) [50000]",
     )
 
     # =========================================================================

@@ -1565,6 +1565,15 @@ ev_df %>%
 cat('<div class="note-box">No structural rearrangements or potential misassemblies were detected in this assembly.</div>')
 ```
 
+```{r rearr_protein_note, eval=has_rearrangements && params$synteny_mode == "protein", results='asis'}
+cat(paste0(
+  '<div class="note-box"><b>Protein mode</b>: a call needs several genes in a ',
+  'row on another chromosome (a few hundred kb at a gene every ~20 kb), and ',
+  'translocation calls with a homeolog partner are low, since a protein aligns about ',
+  'equally well to both homeologs. Nucleotide mode resolves smaller events ',
+  'and homeologous exchanges.</div>'))
+```
+
 ```{r rearr_filter, eval=has_rearrangements, results='asis'}
 n_high <- sum(rearr_df$confidence == "high")
 n_med  <- sum(rearr_df$confidence == "medium")

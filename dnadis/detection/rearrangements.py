@@ -14,11 +14,13 @@ quality.
 """
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from typing import Dict, List, Optional, Set, Tuple
 
 from dnadis.models import RearrangementCall
 from dnadis.utils.io_utils import merge_intervals
+from dnadis.utils.reference_utils import is_nuclear_chromosome, split_chrom_subgenome
 from dnadis.utils.logging_config import get_logger
 
 logger = get_logger("rearrangements")
@@ -49,6 +51,35 @@ _TERMINAL_MAX_FRACTION = 0.02
 _HIGH_CONFIDENCE_SPAN_BP = 1_000_000
 # Minimum fraction of contig covered by a second ref to call a fusion.
 _MIN_FUSION_FRAC = 0.30
+# Off-target (and inverted) blocks are grouped into runs along the query
+# (``_cluster_along_query``), and each run is sized, gated and scored on its
+# own.  Summing all blocks to one reference anywhere on a contig adds up
+# scattered repeat-copy hits: on repeat-rich genomes a few hundred short
+# hits spread over 100+ Mb pass 1 Mb with no segment behind them.
+#
+# Join gap: between neighbouring blocks of contiguous evidence (query
+# extent <= 5x the aligned span), 85-95% of gaps are <= 500 kb; between
+# scattered hits on repeat-rich genomes, three quarters are longer.
+# Segments of several Mb that align as pieces of a few hundred kb with
+# 300-500 kb between them stay whole at 500 kb and split at 200-300 kb.
+_CLUSTER_MAX_GAP_BP = 500_000
+# Density floor: no join may leave less than this fraction of a run's query
+# extent aligned (extent <= 5x the aligned span), so short hits a few
+# hundred kb apart do not chain into one run.  Off-target segments > 1 Mb
+# on a less repetitive genome have density >= 0.57 (5th percentile); a
+# floor of 0.33 already splits multi-Mb segments of density 0.5-0.6 that
+# recur across assemblies, because joins are tested piece by piece.  The
+# floor holds for the run so far, so in nucleotide mode sparse ends are
+# split off afterwards (_trim_sparse_ends).  Testing each join on its own
+# gap instead splits multi-Mb segments bridged by small hits.
+_MIN_RUN_DENSITY = 0.2
+# A gap ends a run when sequence aligned elsewhere on the contig (its own
+# reference or a third one) covers >= this fraction of it (and >= 50 kb):
+# the contig returns to other sequence between two separate segments.
+# Inside off-target segments > 1 Mb, such sequence fills <= 7% of gaps
+# (90th percentile); in protein mode, off-target hits to a homeolog lie
+# between the contig's own chains, which fill a median 40% of the gaps.
+_GAP_MAX_OTHER_FRACTION = 0.25
 
 # Assembly artifacts that can mimic each rearrangement type
 _MISASSEMBLY_MIMICS = {
@@ -93,6 +124,163 @@ def _union_query_span(blocks: List[dict]) -> int:
     """Return the merged (non-overlapping) query span of a list of blocks."""
     _, total = merge_intervals([(b["qstart"], b["qend"]) for b in blocks])
     return total
+
+
+class _QueryCoverage:
+    """Merged query intervals with fast aligned-bp lookups over a window."""
+
+    def __init__(self, intervals: List[Tuple[int, int]]) -> None:
+        merged, _ = merge_intervals(intervals)
+        self.starts = [s for s, _ in merged]
+        self.ends = [e for _, e in merged]
+        self.cum = [0]
+        for s, e in merged:
+            self.cum.append(self.cum[-1] + (e - s))
+
+    def bp(self, a: int, b: int) -> int:
+        """Aligned bp within [a, b)."""
+        if b <= a or not self.starts:
+            return 0
+        i = bisect_right(self.ends, a)        # first interval ending after a
+        j = bisect_left(self.starts, b)       # first interval starting at/after b
+        if i >= j:
+            return 0
+        total = self.cum[j] - self.cum[i]
+        total -= max(0, a - self.starts[i])
+        total -= max(0, self.ends[j - 1] - b)
+        return total
+
+
+def _gap_holds_other_sequence(other: Optional[_QueryCoverage],
+                              a: int, b: int) -> bool:
+    """True when [a, b) holds enough sequence aligned elsewhere to end a run."""
+    if other is None or b - a < _MIN_OFF_TARGET_SPAN_BP:
+        return False
+    bp = other.bp(a, b)
+    return (bp >= _MIN_OFF_TARGET_SPAN_BP
+            and bp >= _GAP_MAX_OTHER_FRACTION * (b - a))
+
+
+def _cluster_along_query(
+    blocks: List[dict],
+    other: Optional[_QueryCoverage] = None,
+    trim_sparse_ends: bool = True,
+) -> List[List[dict]]:
+    """Group blocks into runs along the query.
+
+    A block joins the run before it when the gap is at most
+    ``_CLUSTER_MAX_GAP_BP``.  Two runs then also join, with any runs between
+    them, when the gap is no longer than the merged query span of either
+    run, so a long segment broken by a centromere or another unaligned
+    stretch (with small hits inside it) stays one run.  No join may leave
+    less than ``_MIN_RUN_DENSITY`` of the run's query extent aligned, or
+    cross a gap holding sequence aligned elsewhere on the contig
+    (``other``; see ``_GAP_MAX_OTHER_FRACTION``).  The floor is tested on
+    the whole run, so with ``trim_sparse_ends`` sparse ends are then split
+    off (``_trim_sparse_ends``): a dense segment does not carry scattered
+    hits beyond it.  Protein mode leaves trimming out: its blocks are gene
+    chains a few genes long, with gene-poor stretches between them even at
+    a segment's ends, and there the contig's own genes between scattered
+    hits end a run instead (``other``).
+
+    Returns the runs in query order, each sorted by ``qstart``.
+    """
+    clusters: List[List[dict]] = []
+    run_start = run_end = run_bp = 0
+    for b in sorted(blocks, key=lambda x: (x["qstart"], x["qend"])):
+        if clusters:
+            gap = b["qstart"] - run_end
+            new_end = max(run_end, b["qend"])
+            new_bp = run_bp + max(0, b["qend"] - max(b["qstart"], run_end))
+            if gap <= 0:
+                clusters[-1].append(b)
+                run_end, run_bp = new_end, new_bp
+                continue
+            if (
+                gap <= _CLUSTER_MAX_GAP_BP
+                and new_bp >= _MIN_RUN_DENSITY * (new_end - run_start)
+                and not _gap_holds_other_sequence(other, run_end, b["qstart"])
+            ):
+                clusters[-1].append(b)
+                run_end, run_bp = new_end, new_bp
+                continue
+        clusters.append([b])
+        run_start, run_end, run_bp = b["qstart"], b["qend"], b["qend"] - b["qstart"]
+
+    # Join run i with the furthest run j whose gap from i is no longer than
+    # the span of either; runs lying between them are absorbed.
+    merged = True
+    while merged and len(clusters) > 1:
+        merged = False
+        spans = [_union_query_span(c) for c in clusters]
+        starts = [c[0]["qstart"] for c in clusters]
+        ends = [max(b["qend"] for b in c) for c in clusters]
+        out: List[List[dict]] = []
+        i = 0
+        while i < len(clusters):
+            k = i
+            bp = spans[i]
+            for j in range(i + 1, len(clusters)):
+                gap = starts[j] - ends[i]
+                if gap > spans[i]:
+                    break
+                bp += spans[j]
+                if (
+                    gap <= spans[j]
+                    and bp >= _MIN_RUN_DENSITY * (ends[j] - starts[i])
+                    and not _gap_holds_other_sequence(other, ends[i], starts[j])
+                ):
+                    k = j
+            if k > i:
+                merged = True
+            out.append([b for c in clusters[i:k + 1] for b in c])
+            i = k + 1
+        clusters = out
+    if trim_sparse_ends:
+        clusters = [piece for c in clusters for piece in _trim_sparse_ends(c)]
+    return clusters
+
+
+def _trim_sparse_ends(run: List[dict]) -> List[List[dict]]:
+    """Split off sparse stretches at either end of a run.
+
+    An end interval (merged blocks) whose span is less than
+    ``_MIN_RUN_DENSITY`` of its span plus the gap to its neighbour, and
+    less than ``_MIN_RUN_DENSITY`` of the rest of the run, is split off as
+    a run of its own, repeatedly, so a dense segment does not carry
+    scattered hits beyond it.  Small events of a few similar pieces stay
+    whole.  Gaps inside the run are left alone: pieces
+    of a few hundred kb with small hits between them stay one segment.
+    """
+    if len(run) < 2:
+        return [run]
+    blocks = sorted(run, key=lambda x: (x["qstart"], x["qend"]))
+    # Merged intervals with their blocks
+    ivs: List[List] = []
+    for b in blocks:
+        if ivs and b["qstart"] <= ivs[-1][1]:
+            ivs[-1][1] = max(ivs[-1][1], b["qend"])
+            ivs[-1][2].append(b)
+        else:
+            ivs.append([b["qstart"], b["qend"], [b]])
+
+    core_bp = sum(iv[1] - iv[0] for iv in ivs)
+
+    def sparse(iv, gap):
+        span = iv[1] - iv[0]
+        return (span < _MIN_RUN_DENSITY * (span + gap)
+                and span < _MIN_RUN_DENSITY * (core_bp - span))
+
+    head: List[List[dict]] = []
+    tail: List[List[dict]] = []
+    while len(ivs) > 1 and sparse(ivs[-1], ivs[-1][0] - ivs[-2][1]):
+        core_bp -= ivs[-1][1] - ivs[-1][0]
+        tail.append(ivs.pop()[2])
+    while len(ivs) > 1 and sparse(ivs[0], ivs[1][0] - ivs[0][1]):
+        core_bp -= ivs[0][1] - ivs[0][0]
+        head.append(ivs.pop(0)[2])
+    core = [b for iv in ivs for b in iv[2]]
+    return head + [core] + tail[::-1]
 
 
 # ---------------------------------------------------------------------------
@@ -141,6 +329,53 @@ def _unpack_row(row: Tuple) -> dict:
 # Confidence scoring
 # ---------------------------------------------------------------------------
 
+def _is_homeolog(ref_a: str, ref_b: str) -> bool:
+    """True for two nuclear chromosomes with one chromosome number and
+    different subgenomes (chr5A / chr5B).  Never true with a reference
+    that has no subgenome suffixes."""
+    return (
+        ref_a != ref_b
+        and is_nuclear_chromosome(ref_a)
+        and is_nuclear_chromosome(ref_b)
+        and split_chrom_subgenome(ref_a)[0] == split_chrom_subgenome(ref_b)[0]
+    )
+
+
+def _partner_key(ref_id: str, synteny_mode: str) -> str:
+    """Key under which off-target blocks are grouped into runs.
+
+    In protein mode, homeologs share one key (their chromosome number):
+    a protein aligns about equally well to both, so best hits inside one
+    moved segment alternate between them.  Otherwise each reference is
+    its own key.
+    """
+    if synteny_mode == "protein" and is_nuclear_chromosome(ref_id):
+        return split_chrom_subgenome(ref_id)[0]
+    return ref_id
+
+
+def _run_partner(blocks: List[dict]) -> str:
+    """Reference with the most aligned bp (``union_bp``) in a run."""
+    aligned: Dict[str, int] = defaultdict(int)
+    for b in blocks:
+        aligned[b["ref_id"]] += b["union_bp"]
+    return max(sorted(aligned), key=lambda r: aligned[r])
+
+
+def _best_hit_alternate(ref_id: str, run_ref: str, assigned_ref: str,
+                        synteny_mode: str) -> bool:
+    """True when, in protein mode, blocks to ``ref_id`` inside a run to
+    ``run_ref`` are best hits alternating between homeologs rather than
+    other sequence: ``ref_id`` is a homeolog of ``run_ref``.  The assigned
+    chromosome always counts as other sequence (the contig returning to its
+    own chromosome).  Used for inversion runs on the assigned chromosome."""
+    return (
+        synteny_mode == "protein"
+        and ref_id != assigned_ref
+        and _is_homeolog(ref_id, run_ref)
+    )
+
+
 def _score_confidence(span_bp: int, *, reciprocal: bool = False,
                       collinear: bool = False) -> str:
     """Assign confidence level for a rearrangement call.
@@ -168,17 +403,25 @@ def _detect_translocations(
     contig: str,
     contig_len: int,
     assigned_ref: str,
-    blocks_by_ref: Dict[str, List[dict]],
+    runs_by_ref: Dict[str, List[List[dict]]],
     reciprocal_partners: Set[str],
     synteny_mode: str = "protein",
 ) -> List[RearrangementCall]:
     """Detect translocation events for a single contig.
 
-    For each off-target reference, evidence must clear:
+    ``runs_by_ref`` holds, per off-target partner key (``_partner_key``),
+    the blocks grouped into runs along the query (``_cluster_along_query``).
+    In protein mode one key holds all homeologs of a chromosome number, so
+    a moved segment whose best hits alternate between homeologs is one run,
+    reported against the homeolog with the most aligned bp.  Each run is one
+    candidate call, with its own span, query/reference coordinates and
+    confidence.  Each run must clear:
     - genomic span (``_MIN_OFF_TARGET_SPAN_BP``)
     - aligned content / union_bp (``_MIN_OFF_TARGET_UNION_BP``)
 
-    In protein mode, two additional gates apply:
+    In protein mode, two additional gates apply, summed over the runs to
+    that reference that clear the span and union gates (a segment in a
+    gene-poor region can split into runs of one or two genes each):
     - gene count (``_MIN_OFF_TARGET_GENES``) — single- or two-gene off-target
       evidence is too thin to support a structural-variant interpretation.
     - segment count (``_MIN_OFF_TARGET_SEGMENTS``) — guards against single
@@ -195,10 +438,15 @@ def _detect_translocations(
     ``union_bp`` gate alone provides strong evidence in nucleotide mode
     (10 kb of actual aligned sequence).
 
-    For evidence that clears the gates, classification is:
-    - whole-arm if blocks are tightly anchored to one contig terminus
+    For a run that clears the gates, classification is:
+    - whole-arm if the run is anchored to one contig terminus and no other
+      run to the same reference that clears the gates reaches the other
+      terminus
     - reciprocal if the partner contig shows reciprocal off-target evidence
     - generic translocation otherwise
+
+    In protein mode, a run to a homeolog of the assigned chromosome (same
+    chromosome number, other subgenome) is at most ``low``.
     """
     calls: List[RearrangementCall] = []
 
@@ -207,72 +455,103 @@ def _detect_translocations(
     )
     apply_gene_segment_gates = synteny_mode == "protein"
 
-    for ref_id, blocks in blocks_by_ref.items():
-        if ref_id == assigned_ref:
+    for key, runs in runs_by_ref.items():
+        passing = [
+            r for r in runs
+            if _union_query_span(r) >= _MIN_OFF_TARGET_SPAN_BP
+            and sum(b["union_bp"] for b in r) >= _MIN_OFF_TARGET_UNION_BP
+        ]
+        if not passing:
             continue
-
-        total_span = _union_query_span(blocks)
-        if total_span < _MIN_OFF_TARGET_SPAN_BP:
-            continue
-
-        total_union_bp = sum(b["union_bp"] for b in blocks)
-        if total_union_bp < _MIN_OFF_TARGET_UNION_BP:
-            continue
-
         if apply_gene_segment_gates:
-            total_genes = sum(b["gene_count_chain"] for b in blocks)
-            total_segments = sum(b["n_segments"] for b in blocks)
+            total_genes = sum(b["gene_count_chain"] for r in passing for b in r)
+            total_segments = sum(b["n_segments"] for r in passing for b in r)
             if (
                 total_genes < _MIN_OFF_TARGET_GENES
                 or total_segments < _MIN_OFF_TARGET_SEGMENTS
             ):
                 continue
+        group_refs = sorted({b["ref_id"] for r in passing for b in r})
+        group_name = "/".join(group_refs)
 
-        q_min, q_max, r_min, r_max = _block_bounds(blocks)
-        strand = blocks[0]["strand"]
+        # Whole-arm test: a run must reach within terminal_threshold bp of
+        # one contig terminus, and no run to the same reference may reach
+        # the other terminus (XOR).
+        bounds = [_block_bounds(r) for r in passing]
+        ref_at_start = any(qb[0] < terminal_threshold for qb in bounds)
+        ref_at_end = any(contig_len - qb[1] < terminal_threshold for qb in bounds)
 
-        is_reciprocal = ref_id in reciprocal_partners
+        for blocks, (q_min, q_max, _, _) in zip(passing, bounds):
+            total_span = _union_query_span(blocks)
+            # Partner: the reference with the most aligned bp in the run
+            # (in protein mode a run can hold several homeologs).
+            ref_id = _run_partner(blocks)
+            run_refs = sorted({b["ref_id"] for b in blocks})
+            own = [b for b in blocks if b["ref_id"] == ref_id]
+            r_min = min(b["ref_start"] for b in own)
+            r_max = max(b["ref_end"] for b in own)
+            strand = own[0]["strand"]
 
-        # Whole-arm test: leftmost (or rightmost) off-target block must reach
-        # within terminal_threshold bp of the contig terminus, exclusively at
-        # one end (XOR).  Looser thresholds let interstitial blocks deep
-        # inside the contig be miscalled as terminal.
-        at_start = q_min < terminal_threshold
-        at_end = (contig_len - q_max) < terminal_threshold
-        is_terminal = (at_start or at_end) and not (at_start and at_end)
+            is_reciprocal = ref_id in reciprocal_partners
 
-        if is_reciprocal:
-            rtype = "reciprocal_translocation"
-            evidence = (f"Off-target blocks to {ref_id} ({total_span:,} bp) "
-                        f"with reciprocal pattern from partner contig")
-        elif is_terminal:
-            rtype = "whole_arm_translocation"
-            end_label = "5'" if at_start else "3'"
-            evidence = (f"Terminal off-target blocks to {ref_id} at {end_label} end "
-                        f"({total_span:,} bp)")
-        else:
-            rtype = "translocation"
-            evidence = (f"Off-target blocks to {ref_id} ({total_span:,} bp)")
+            # A protein aligns about equally well to both homeologs, so in
+            # protein mode a run to a homeolog of the assigned chromosome
+            # is mostly best hits switching between them, not an exchange:
+            # runs of 45-90 genes still align in nucleotide mode to the
+            # contig's own chromosome.  Such runs stay low; nucleotide mode
+            # separates homeologs by sequence identity.
+            homeolog_cap = (
+                apply_gene_segment_gates and _is_homeolog(assigned_ref, ref_id)
+            )
 
-        confidence = _score_confidence(total_span, reciprocal=is_reciprocal,
-                                       collinear=is_terminal)
+            at_start = q_min < terminal_threshold
+            at_end = (contig_len - q_max) < terminal_threshold
+            is_terminal = (
+                (at_start and not ref_at_end) or (at_end and not ref_at_start)
+            )
 
-        calls.append(RearrangementCall(
-            contig=contig,
-            original_name=contig,  # will be updated later if renamed
-            assigned_ref_id=assigned_ref,
-            rearrangement_type=rtype,
-            partner_ref_id=ref_id,
-            query_start=q_min,
-            query_end=q_max,
-            ref_start=r_min,
-            ref_end=r_max,
-            span_bp=total_span,
-            strand=strand,
-            confidence=confidence,
-            evidence=evidence,
-            misassembly_mimic=_MISASSEMBLY_MIMICS.get(rtype, ""),
-        ))
+            if is_reciprocal:
+                rtype = "reciprocal_translocation"
+                evidence = (f"Off-target blocks to {ref_id} ({total_span:,} bp) "
+                            f"with reciprocal pattern from partner contig")
+            elif is_terminal:
+                rtype = "whole_arm_translocation"
+                end_label = "5'" if at_start else "3'"
+                evidence = (f"Terminal off-target blocks to {ref_id} at "
+                            f"{end_label} end ({total_span:,} bp)")
+            else:
+                rtype = "translocation"
+                evidence = (f"Off-target blocks to {ref_id} ({total_span:,} bp)")
+            if len(run_refs) > 1:
+                evidence += ("; partner homeologs not separated: "
+                             + ", ".join(run_refs))
+            if len(passing) > 1:
+                evidence += (f"; 1 of {len(passing)} separate runs of blocks "
+                             f"to {group_name} on this contig")
+
+            confidence = _score_confidence(total_span, reciprocal=is_reciprocal,
+                                           collinear=is_terminal)
+            if homeolog_cap:
+                confidence = "low"
+                evidence += ("; homeolog partner; protein mode does not "
+                             "separate homeologs")
+
+            calls.append(RearrangementCall(
+                contig=contig,
+                original_name=contig,  # will be updated later if renamed
+                assigned_ref_id=assigned_ref,
+                rearrangement_type=rtype,
+                partner_ref_id=ref_id,
+                query_start=q_min,
+                query_end=q_max,
+                ref_start=r_min,
+                ref_end=r_max,
+                span_bp=total_span,
+                strand=strand,
+                confidence=confidence,
+                evidence=evidence,
+                misassembly_mimic=_MISASSEMBLY_MIMICS.get(rtype, ""),
+            ))
 
     return calls
 
@@ -285,11 +564,16 @@ def _detect_inversions(
     contig: str,
     assigned_ref: str,
     on_target_blocks: List[dict],
+    off_target: Optional[_QueryCoverage] = None,
+    synteny_mode: str = "nucleotide",
 ) -> List[RearrangementCall]:
     """Detect inversions as strand flips within on-target blocks.
 
     Groups consecutive same-strand blocks and identifies strand-flip
-    boundaries as inversion breakpoints.
+    boundaries as inversion breakpoints.  A run of inverted blocks is split
+    further into runs along the query (``_cluster_along_query``), with
+    ``off_target`` (the contig's blocks to other references) as the
+    sequence aligned elsewhere.
     """
     if len(on_target_blocks) < 2:
         return []
@@ -308,15 +592,21 @@ def _detect_inversions(
     inv_run: List[dict] = []
 
     def _flush_inv_run() -> None:
-        if not inv_run:
-            return
-        total_span = _union_query_span(inv_run)
+        # A long stretch without on-target blocks also splits a run, so
+        # scattered inverted hits do not add up to one inversion.
+        for run in _cluster_along_query(
+                inv_run, off_target,
+                trim_sparse_ends=synteny_mode != "protein"):
+            _emit_inversion(run)
+
+    def _emit_inversion(run: List[dict]) -> None:
+        total_span = _union_query_span(run)
         if total_span < _MIN_OFF_TARGET_SPAN_BP:
             return
-        q_min, q_max, r_min, r_max = _block_bounds(inv_run)
+        q_min, q_max, r_min, r_max = _block_bounds(run)
         confidence = _score_confidence(total_span, collinear=True)
         evidence = (f"Strand flip ({inverted_strand}) within {assigned_ref} "
-                    f"({total_span:,} bp, {len(inv_run)} block(s))")
+                    f"({total_span:,} bp, {len(run)} block(s))")
         calls.append(RearrangementCall(
             contig=contig,
             original_name=contig,
@@ -542,21 +832,40 @@ def detect_rearrangements(
         b = _unpack_row(row)
         contig_ref_blocks[b["contig"]][b["ref_id"]].append(b)
 
-    # ---- Build reciprocal partner index ----
-    # For each (contig assigned to refA) that has off-target blocks to refB,
-    # check whether any contig assigned to refB has off-target blocks to refA.
-    # off_target_refs[contig] = set of refs with significant off-target blocks
+    # ---- Group off-target blocks into runs, once per (contig, partner) ----
+    # Partners are keyed by _partner_key (homeologs share a key in protein
+    # mode); the assigned chromosome is never part of a partner group, so
+    # it always counts as other sequence.  Each run is labelled with the
+    # reference holding most of its aligned bp (_run_partner).
     off_target_refs: Dict[str, Set[str]] = defaultdict(set)
+    contig_runs: Dict[str, Dict[str, List[List[dict]]]] = {}
     for contig, ref_blocks in contig_ref_blocks.items():
         assigned = best_ref.get(contig)
         if not assigned:
             continue
+        groups: Dict[str, List[dict]] = defaultdict(list)
         for ref_id, blocks in ref_blocks.items():
-            if ref_id == assigned:
-                continue
-            total_span = _union_query_span(blocks)
-            if total_span >= _MIN_OFF_TARGET_SPAN_BP:
-                off_target_refs[contig].add(ref_id)
+            if ref_id != assigned:
+                groups[_partner_key(ref_id, synteny_mode)].extend(blocks)
+        runs_by_key: Dict[str, List[List[dict]]] = {}
+        for key, blocks in groups.items():
+            if len(blocks) == 1:
+                runs = [blocks]
+            else:
+                other = _QueryCoverage([
+                    (b["qstart"], b["qend"])
+                    for rid, bl in ref_blocks.items()
+                    if rid == assigned or _partner_key(rid, synteny_mode) != key
+                    for b in bl
+                ])
+                runs = _cluster_along_query(
+                    blocks, other,
+                    trim_sparse_ends=synteny_mode != "protein")
+            runs_by_key[key] = runs
+            for r in runs:
+                if _union_query_span(r) >= _MIN_OFF_TARGET_SPAN_BP:
+                    off_target_refs[contig].add(_run_partner(r))
+        contig_runs[contig] = runs_by_key
 
     # Pre-invert best_ref for O(1) lookup: ref_id → set of contigs assigned to it
     contigs_by_ref: Dict[str, Set[str]] = defaultdict(set)
@@ -564,15 +873,15 @@ def detect_rearrangements(
         if rid:
             contigs_by_ref[rid].add(ctg)
 
-    # reciprocal_partners[contig] = set of off-target refs that show reciprocity
+    # reciprocal_partners[contig] = run partners with reciprocity: a contig
+    # assigned to that reference has a run (>= 50 kb) labelled with this
+    # contig's reference.
     reciprocal_partners: Dict[str, Set[str]] = defaultdict(set)
     for contig, off_refs in off_target_refs.items():
-        assigned = best_ref.get(contig)
-        if not assigned:
-            continue
+        assigned = best_ref[contig]
         for off_ref in off_refs:
             for other_contig in contigs_by_ref.get(off_ref, ()):
-                if assigned in off_target_refs.get(other_contig, set()):
+                if assigned in off_target_refs.get(other_contig, ()):
                     reciprocal_partners[contig].add(off_ref)
                     break
 
@@ -600,14 +909,22 @@ def detect_rearrangements(
 
         # Translocation detection
         all_calls.extend(_detect_translocations(
-            contig, contig_len, assigned, ref_blocks,
+            contig, contig_len, assigned, contig_runs[contig],
             reciprocal_partners.get(contig, set()),
             synteny_mode=synteny_mode,
         ))
 
         # Inversion detection (on-target blocks only)
         on_target = ref_blocks.get(assigned, [])
-        all_calls.extend(_detect_inversions(contig, assigned, on_target))
+        off_target = _QueryCoverage([
+            (b["qstart"], b["qend"])
+            for rid, bl in ref_blocks.items()
+            if rid != assigned
+            and not _best_hit_alternate(rid, assigned, assigned, synteny_mode)
+            for b in bl
+        ]) if len(on_target) > 1 else None
+        all_calls.extend(_detect_inversions(contig, assigned, on_target,
+                                            off_target, synteny_mode))
 
         # Fusion detection
         all_calls.extend(_detect_fusions(
