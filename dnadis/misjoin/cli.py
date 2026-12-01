@@ -64,8 +64,8 @@ def _identify_parser(sub) -> None:
                         "NAME's; neither is a sister of the other (repeatable)")
     p.add_argument("--same-run-sisters", action="store_true",
                    help="use the primary and haplotype contigs of one hifiasm run (FASTA paths, "
-                        "or names, that differ only in the .hap1/.hap2/.p_ctg suffix) as "
-                        "sisters of each other")
+                        "or names where an assembly has no path, that differ only in the "
+                        ".hap1/.hap2/.p_ctg suffix) as sisters of each other")
     p.add_argument("--no-sisters", action="store_true", help="reference evidence only")
     p.add_argument("--bam", action="append", metavar="NAME=PATH",
                    help="reads aligned to an assembly's input contigs (indexed BAM/CRAM)")
@@ -177,8 +177,9 @@ def run_identify(args) -> int:
     fastas.update(_name_path_pairs(args.fasta, "fasta"))
     derived: Dict[str, Set[str]] = {}
     if not args.same_run_sisters:
-        labels = {name: str(fastas.get(name, name)) for name in set(found) | set(sisters)}
-        for name, others in sorted(sis.same_run_groups(labels).items()):
+        paths = {name: (str(fastas[name]) if name in fastas else None)
+                 for name in set(found) | set(sisters)}
+        for name, others in sorted(sis.same_run_groups(paths).items()):
             derived.setdefault(name, set()).update(others)
         for group in sorted({tuple(sorted(o | {n})) for n, o in derived.items()}):
             logger.info(f"One hifiasm run, not sisters of each other: {', '.join(group)}")

@@ -51,7 +51,15 @@ junction chromosome of a subgenome it holds: a near-empty haplotype (a few
 Mb of fragments) cannot show where a chromosome continues.  What a unit
 holds of a chromosome is the larger of the length of its contigs assigned
 to it and the reference span of its macro blocks on it, so a chromosome
-fused to another (and assigned to that one) still counts.
+fused to another (and assigned to that one) still counts.  Blocks of a
+homeolog's contigs (same chromosome number, another subgenome) are not
+counted, and a block sparser than the sister's blocks overall counts only
+the span its aligned bp would cover at their density, so scattered repeat
+hits do not fill a chromosome.
+
+Units of assemblies derived from one another (``derived``: the primary and
+haplotype contigs of one hifiasm run, or ``--derived`` pairs) are one
+*source*: each status counts once per source in the call.
 
 The chain ends refine the break: ``x_left`` is where the left side's sister
 chain stops on the junction contig, ``x_right`` where the right side's
@@ -66,11 +74,17 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+from itertools import combinations
 from statistics import median_low
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from dnadis.alignment.external_tools import get_minimap2_exe
-from dnadis.misjoin.junctions import Junction, read_macro_blocks, read_reference_lengths
+from dnadis.misjoin.junctions import (
+    Junction,
+    chromosome_number,
+    read_macro_blocks,
+    read_reference_lengths,
+)
 from dnadis.utils.io_utils import (
     merge_intervals,
     open_maybe_gzip,
@@ -169,6 +183,8 @@ class SisterAssembly:
     chrs_fasta: Path
     contigs: Dict[str, SisterContig] = field(default_factory=dict)
     ref_lengths: Dict[str, int] = field(default_factory=dict)
+    # held_bp per (label, ref, subgenome); contigs are fixed once loaded
+    _held: Dict[Tuple[str, str, str], int] = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def subgenomes(self) -> Set[str]:
@@ -185,14 +201,23 @@ class SisterAssembly:
                 out[self._label(c)].add(c.name)
         return dict(out)
 
-    def held_bp(self, label: str, ref: str) -> int:
-        """bp of reference chromosome *ref* that unit *label* holds: the
-        larger of its contigs assigned to *ref* and the merged reference span
-        of its macro blocks on *ref* (contigs assigned elsewhere included)."""
-        mine = [c for c in self.contigs.values() if self._label(c) == label]
-        assigned = sum(c.length for c in mine if c.ref_id == ref)
-        _, spanned = merge_intervals([(s, e) for c in mine for r, s, e in c.ref_spans if r == ref])
-        return max(assigned, spanned)
+    def held_bp(self, label: str, ref: str, subgenome: str) -> int:
+        """bp of reference chromosome *ref* (of *subgenome*) that unit *label*
+        holds: the larger of its contigs assigned to *ref* and the merged
+        reference span of its macro blocks on *ref*.  Spans of contigs
+        assigned elsewhere count when they are of *subgenome* or of another
+        chromosome number (a fusion), not when they are a homeolog's."""
+        key = (label, ref, subgenome)
+        if key not in self._held:
+            num = chromosome_number(ref)
+            mine = [c for c in self.contigs.values() if self._label(c) == label]
+            assigned = sum(c.length for c in mine if c.ref_id == ref)
+            _, spanned = merge_intervals([
+                (s, e) for c in mine
+                if c.subgenome == subgenome or chromosome_number(c.ref_id) != num
+                for r, s, e in c.ref_spans if r == ref])
+            self._held[key] = max(assigned, spanned)
+        return self._held[key]
 
     def covers(self, label: str, sides: Sequence[Tuple[str, str]], min_frac: float) -> bool:
         """Whether unit *label* holds enough of each junction chromosome.
@@ -205,14 +230,20 @@ class SisterAssembly:
         for ref, sg in sides:
             if sg not in held or ref not in self.ref_lengths:
                 continue
-            if self.held_bp(label, ref) < min_frac * self.ref_lengths[ref]:
+            if self.held_bp(label, ref, sg) < min_frac * self.ref_lengths[ref]:
                 return False
         return True
 
 
 def load_sister(a: AssemblyOutputs, min_block_bp: int = 10_000) -> Optional[SisterAssembly]:
     """Chromosome contigs of a sister, with the reference spans of their
-    macro blocks (``min_block_bp`` aligned bp or more) on nuclear chromosomes."""
+    macro blocks (``min_block_bp`` aligned bp or more) on nuclear chromosomes.
+
+    A block's span is its reference extent, or less when the block is
+    sparser than the chromosome contigs' blocks together: the aligned bp
+    divided by their density (aligned bp per reference bp), centred on the
+    block.
+    """
     fasta = a.chrs_fasta
     if fasta is None:
         return None
@@ -223,9 +254,18 @@ def load_sister(a: AssemblyOutputs, min_block_bp: int = 10_000) -> Optional[Sist
     # macro blocks name contigs by their input names
     spans: Dict[str, List[Tuple[str, int, int]]] = defaultdict(list)
     if rows and a.macro_blocks.exists():
-        for contig, blocks in read_macro_blocks(a.macro_blocks, nuclear).items():
-            spans[contig] = [(b.ref_id, b.ref_start, b.ref_end) for b in blocks
-                             if b.union_bp >= min_block_bp]
+        names = {r.get("original_name") or r["contig"] for r in rows}
+        kept = {c: [b for b in bs if b.union_bp >= min_block_bp]
+                for c, bs in read_macro_blocks(a.macro_blocks, nuclear).items() if c in names}
+        extent = sum(b.ref_end - b.ref_start for bs in kept.values() for b in bs)
+        density = sum(b.union_bp for bs in kept.values() for b in bs) / extent if extent else 0.0
+        for contig, blocks in kept.items():
+            for b in blocks:
+                ext = b.ref_end - b.ref_start
+                span = min(ext, int(b.union_bp / density)) if density else ext
+                mid = (b.ref_start + b.ref_end) // 2
+                s0 = b.ref_start if span == ext else mid - span // 2
+                spans[contig].append((b.ref_id, s0, s0 + span))
     for row in rows:
         s.contigs[row["contig"]] = SisterContig(
             name=row["contig"],
@@ -238,7 +278,7 @@ def load_sister(a: AssemblyOutputs, min_block_bp: int = 10_000) -> Optional[Sist
     return s if s.contigs else None
 
 
-_FASTA_EXT = re.compile(r"\.(?:fa|fasta|fna)(?:\.b?gz)?$")
+_FASTA_EXT = re.compile(r"\.(?:fa|fasta|fna)(?:\.b?gz)?$", re.IGNORECASE)
 _HIFIASM_OUTPUT = re.compile(
     r"\.(?:(?:bp|hic|dip)\.)?(?:hap[12]\.p_ctg|hap[12]|p_ctg|a_ctg|p_utg|r_utg)$")
 
@@ -252,21 +292,47 @@ def hifiasm_run(label: str) -> Optional[str]:
     return stem[:m.start()] if m and m.start() > 0 else None
 
 
-def same_run_groups(labels: Dict[str, str]) -> Dict[str, Set[str]]:
-    """assembly -> the other assemblies from its hifiasm run (``hifiasm_run``
-    of *labels*: assembly -> FASTA path or name).  The primary and haplotype
-    contigs of one run come from one assembly graph, so they are not
-    independent of each other."""
-    runs: Dict[str, Set[str]] = defaultdict(set)
-    for name, label in labels.items():
-        run = hifiasm_run(label)
-        if run is not None:
-            runs[run].add(name)
-    out: Dict[str, Set[str]] = {}
-    for names in runs.values():
-        for n in names:
-            if len(names) > 1:
-                out[n] = names - {n}
+def same_run_groups(paths: Dict[str, Optional[str]]) -> Dict[str, Set[str]]:
+    """assembly -> the other assemblies from its hifiasm run.
+
+    *paths*: assembly name -> its FASTA path, or None.  Two assemblies are
+    one run when their paths give the same ``hifiasm_run``; when either has
+    no path (or no hifiasm suffix in it), when their names or FASTA file
+    names do.  The primary and haplotype contigs of one run come from one
+    assembly graph, so they are not independent of each other.
+    """
+    def keys(name: str, path: Optional[str]) -> Tuple[Optional[str], Set[str]]:
+        full = hifiasm_run(path) if path else None
+        short = {hifiasm_run(name)} | ({hifiasm_run(Path(path).name)} if path else set())
+        return full, short - {None}
+
+    k = {n: keys(n, p) for n, p in paths.items()}
+    out: Dict[str, Set[str]] = defaultdict(set)
+    for a, b in combinations(sorted(paths), 2):
+        (fa, sa), (fb, sb) = k[a], k[b]
+        if (fa == fb) if fa and fb else bool(sa & sb):
+            out[a].add(b)
+            out[b].add(a)
+    return dict(out)
+
+
+def sources(names: Iterable[str], derived: Dict[str, Set[str]]) -> Dict[str, str]:
+    """assembly -> its source: the first name (sorted) of the assemblies
+    connected to it through *derived*."""
+    out: Dict[str, str] = {}
+    for n in sorted(names):
+        if n in out:
+            continue
+        group: Set[str] = set()
+        stack = [n]
+        while stack:
+            x = stack.pop()
+            if x not in group:
+                group.add(x)
+                stack.extend(derived.get(x, ()))
+        first = min(group)
+        for x in group:
+            out[x] = first
     return out
 
 
@@ -289,6 +355,17 @@ def nested(j: Junction) -> bool:
     return j.right.qend <= j.left.qend or j.left.qstart >= j.right.qstart
 
 
+def switch_interval(j: Junction) -> Tuple[int, int]:
+    """Where the contig switches chromosome: the junction interval, or the
+    inner run's edge when the runs are nested (the junction interval then
+    reaches to the end of the outer run)."""
+    if j.right.qend <= j.left.qend:
+        return j.right.qstart, j.right.qstart
+    if j.left.qstart >= j.right.qstart:
+        return j.left.qend, j.left.qend
+    return j.start, j.end
+
+
 def junction_flanks(j: Junction, flank: int) -> Tuple[Tuple[int, int], Tuple[int, int]]:
     """Left and right flanks: up to *flank* bp of each side's run, outside the other run.
 
@@ -297,11 +374,8 @@ def junction_flanks(j: Junction, flank: int) -> Tuple[Tuple[int, int], Tuple[int
     next to it: the switch is at the inner run's edge.
     """
     left, right = j.left, j.right
-    if right.qend <= left.qend:
-        x = right.qstart
-        return (max(left.qstart, x - flank), x), (x, min(right.qend, x + flank))
-    if left.qstart >= right.qstart:
-        x = left.qend
+    if nested(j):
+        x, _ = switch_interval(j)
         return (max(left.qstart, x - flank), x), (x, min(right.qend, x + flank))
     return ((max(left.qstart, j.start - flank), min(left.qend, right.qstart)),
             (max(right.qstart, left.qend), min(right.qend, j.end + flank)))
@@ -313,8 +387,9 @@ def build_regions(junctions: Dict[str, List[Junction]], flank: int) -> List[Regi
     for asm, js in junctions.items():
         for j in js:
             (ls, _), (_, re_) = junction_flanks(j, flank)
+            s0, e0 = switch_interval(j)
             spans[(asm, j.contig)].append(
-                (max(0, ls), min(j.contig_len, max(re_, j.end)), j.subgenomes))
+                (max(0, min(ls, s0)), min(j.contig_len, max(re_, e0)), j.subgenomes))
     regions = []
     for (asm, contig) in sorted(spans):
         merged, _ = merge_intervals([(s, e) for s, e, _ in spans[(asm, contig)]])
@@ -325,8 +400,9 @@ def build_regions(junctions: Dict[str, List[Junction]], flank: int) -> List[Regi
 
 
 def region_for(regions: Iterable[Region], asm: str, j: Junction) -> Optional[Region]:
+    s0, e0 = switch_interval(j)
     for r in regions:
-        if r.assembly == asm and r.contig == j.contig and r.start <= j.start and j.end <= r.end:
+        if r.assembly == asm and r.contig == j.contig and r.start <= s0 and e0 <= r.end:
             return r
     return None
 
@@ -498,6 +574,7 @@ class UnitEvidence:
     right_continues: bool = False
     identity: Optional[float] = None
     same_genotype: bool = False
+    source: str = ""                  # assemblies derived from one another share one
 
 
 def _overlap(a0: int, a1: int, b0: int, b1: int) -> int:
