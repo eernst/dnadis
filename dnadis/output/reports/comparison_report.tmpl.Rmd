@@ -1689,7 +1689,7 @@ chrom_summary_legend <- paste0(
   'rearrangement on this chromosome (blank = none)',
   if (params$synteny_mode == "protein") paste0(
     '; protein mode calls only events spanning several genes in a row, and ',
-    'calls with a homeolog partner are low (a protein aligns about equally ',
+    'translocation calls with a homeolog partner are low (a protein aligns about equally ',
     'well to both homeologs); nucleotide mode resolves smaller events and ',
     'homeologous exchanges') else '',
   '.&emsp;',

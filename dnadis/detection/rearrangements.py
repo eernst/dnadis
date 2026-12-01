@@ -171,7 +171,10 @@ def _cluster_along_query(
     stretch (with small hits inside it) stays one run.  No join may leave
     less than ``_MIN_RUN_DENSITY`` of the run's query extent aligned, or
     cross a gap holding sequence aligned elsewhere on the contig
-    (``other``; see ``_GAP_MAX_OTHER_FRACTION``).
+    (``other``; see ``_GAP_MAX_OTHER_FRACTION``).  In protein mode, ``other``
+    leaves out the run reference's homeologs other than the assigned
+    chromosome, since best hits alternate between homeologs inside one
+    segment (``_best_hit_alternate``).
 
     Returns the runs in query order, each sorted by ``qstart``.
     """
@@ -280,6 +283,20 @@ def _is_homeolog(ref_a: str, ref_b: str) -> bool:
         and is_nuclear_chromosome(ref_a)
         and is_nuclear_chromosome(ref_b)
         and split_chrom_subgenome(ref_a)[0] == split_chrom_subgenome(ref_b)[0]
+    )
+
+
+def _best_hit_alternate(ref_id: str, run_ref: str, assigned_ref: str,
+                        synteny_mode: str) -> bool:
+    """True when, in protein mode, blocks to ``ref_id`` inside a run to
+    ``run_ref`` are best hits alternating between homeologs rather than
+    other sequence: ``ref_id`` is a homeolog of ``run_ref``.  The assigned
+    chromosome always counts as other sequence (the contig returning to its
+    own chromosome)."""
+    return (
+        synteny_mode == "protein"
+        and ref_id != assigned_ref
+        and _is_homeolog(ref_id, run_ref)
     )
 
 
@@ -745,7 +762,10 @@ def detect_rearrangements(
             else:
                 other = _QueryCoverage([
                     (b["qstart"], b["qend"])
-                    for rid, bl in ref_blocks.items() if rid != ref_id
+                    for rid, bl in ref_blocks.items()
+                    if rid != ref_id
+                    and not _best_hit_alternate(rid, ref_id, assigned,
+                                                synteny_mode)
                     for b in bl
                 ])
                 runs = _cluster_along_query(blocks, other)
@@ -805,7 +825,9 @@ def detect_rearrangements(
         on_target = ref_blocks.get(assigned, [])
         off_target = _QueryCoverage([
             (b["qstart"], b["qend"])
-            for rid, bl in ref_blocks.items() if rid != assigned
+            for rid, bl in ref_blocks.items()
+            if rid != assigned
+            and not _best_hit_alternate(rid, assigned, assigned, synteny_mode)
             for b in bl
         ]) if len(on_target) > 1 else None
         all_calls.extend(_detect_inversions(contig, assigned, on_target,

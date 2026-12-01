@@ -739,3 +739,66 @@ def test_nucleotide_homeolog_run_not_capped():
     assert len(calls) == 1
     assert calls[0].confidence == "high"
     assert "homeolog" not in calls[0].evidence
+
+
+def _interleaved_homeolog_rows() -> list:
+    """ctg1 (chr3A) carries a chr12A segment made of five 300 kb pieces with
+    chr12P hits filling the 200 kb between them; ctg2 (chr12A) carries a
+    chr3A run back (reciprocity)."""
+    rows = [
+        _macro_row("ctg1", 30_000_000, "chr3A", qstart=0, qend=10_000_000,
+                   union_bp=3_000_000, n_segments=500, gene_count=500),
+        _macro_row("ctg1", 30_000_000, "chr3A", qstart=12_300_000,
+                   qend=30_000_000, chain_id=2, union_bp=5_000_000,
+                   n_segments=900, gene_count=900),
+        _macro_row("ctg2", 30_000_000, "chr12A", qstart=0, qend=30_000_000,
+                   union_bp=8_000_000, n_segments=1400, gene_count=1400),
+        _macro_row("ctg2", 30_000_000, "chr3A", qstart=14_000_000,
+                   qend=14_300_000, chain_id=2, union_bp=60_000,
+                   n_segments=10, gene_count=10),
+    ]
+    q = 10_000_000
+    for i in range(5):
+        rows.append(_macro_row("ctg1", 30_000_000, "chr12A", qstart=q,
+                               qend=q + 300_000, chain_id=10 + i,
+                               union_bp=60_000, n_segments=15,
+                               gene_count=15))
+        if i < 4:
+            rows.append(_macro_row("ctg1", 30_000_000, "chr12P",
+                                   qstart=q + 300_000, qend=q + 500_000,
+                                   chain_id=20 + i, union_bp=40_000,
+                                   n_segments=8, gene_count=8))
+        q += 500_000
+    return rows
+
+
+def _chr12A_calls(mode: str) -> list:
+    calls = detect_rearrangements(
+        macro_block_rows=_interleaved_homeolog_rows(),
+        best_ref={"ctg1": "chr3A", "ctg2": "chr12A"},
+        ref_lengths={"chr3A": 30_000_000, "chr12A": 30_000_000,
+                     "chr12P": 30_000_000},
+        query_lengths={"ctg1": 30_000_000, "ctg2": 30_000_000},
+        synteny_mode=mode,
+    )
+    return [c for c in calls
+            if c.contig == "ctg1" and c.partner_ref_id == "chr12A"]
+
+
+def test_protein_partner_homeolog_hits_do_not_split_run():
+    """In protein mode, best hits alternating with the partner's homeolog
+    inside a moved segment keep it one run."""
+    calls = _chr12A_calls("protein")
+    assert len(calls) == 1
+    assert (calls[0].query_start, calls[0].query_end) == (10_000_000,
+                                                          12_300_000)
+    assert calls[0].span_bp == 1_500_000
+    assert calls[0].confidence == "high"
+
+
+def test_nucleotide_partner_homeolog_sequence_splits_run():
+    """In nucleotide mode the homeolog's sequence between the pieces is
+    other sequence, so the pieces stay separate runs."""
+    calls = _chr12A_calls("nucleotide")
+    assert len(calls) == 5
+    assert all(c.span_bp == 300_000 for c in calls)

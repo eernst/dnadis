@@ -386,7 +386,7 @@ Candidate structural rearrangements found in phase 12 from `macro_blocks.tsv`, f
 
 A translocation run must cover ≥ 50 kb of the contig with ≥ 10 kb aligned (`union_bp`). In protein mode, the runs to a reference that pass these gates must together hold ≥ 3 genes and ≥ 3 segments. An inversion run must cover ≥ 50 kb.
 
-**Protein mode.** Protein hits tile a chromosome at gene spacing (a gene every ~15–20 kb in a compact plant genome), so a call needs several genes in a row on another chromosome, and events under a few hundred kb are rarely called. A protein aligns about equally well to both homeologs, so runs to a homeolog of the assigned chromosome (same chromosome number, other subgenome) are mostly best hits switching between them; such calls are at most `low`, with `homeolog partner; protein mode does not separate homeologs` in `evidence`. Long runs of consecutive genes switch too, so gene count does not set them apart. Small translocations and homeologous exchanges need nucleotide mode.
+**Protein mode.** Protein hits tile a chromosome at gene spacing (a gene every ~15–20 kb in a compact plant genome), so a call needs several genes in a row on another chromosome, and events under a few hundred kb are rarely called. A protein aligns about equally well to both homeologs, so translocation runs to a homeolog of the assigned chromosome (same chromosome number, other subgenome) are mostly best hits switching between them; such translocation calls are at most `low`, with `homeolog partner; protein mode does not separate homeologs` in `evidence` (fusion calls are not capped). For the same reason, hits to the run reference's other homeologs inside a run do not count as sequence aligned elsewhere when runs are grouped. Long runs of consecutive genes switch too, so gene count does not set them apart. Small translocations and homeologous exchanges need nucleotide mode.
 
 **Types.**
 - A translocation run is `reciprocal_translocation` when a contig assigned to the partner reference has a run of ≥ 50 kb to this contig's reference.
@@ -394,9 +394,9 @@ A translocation run must cover ≥ 50 kb of the contig with ≥ 10 kb aligned (`
 - Any other translocation run is `translocation`.
 
 **Confidence.** It comes from `span_bp`:
-- Reciprocal, whole-arm and inversion calls are `high` above 1 Mb, `medium` from 50 kb to 1 Mb, and `low` below.
-- Other translocations are `medium` above 1 Mb and `low` otherwise.
-- Fusions (two references each covering ≥ 30% of the contig) are scored like reciprocal calls. Fissions (one reference split across contigs that together cover ≥ 50% of it, none covering > 90%) are scored like reciprocal calls when the contigs cover > 80% of the reference, and like other translocations otherwise.
+- Reciprocal, whole-arm and inversion calls are `high` above 1 Mb and `medium` from 50 kb to 1 Mb; runs under 50 kb are not called.
+- Other translocations are `medium` above 1 Mb and `low` otherwise. In protein mode, translocations with a homeolog partner are `low` (see *Protein mode*).
+- Fusions (two references each covering ≥ 30% of the contig) are scored like reciprocal calls, and are `low` below 50 kb. Fissions (one reference split across contigs that together cover ≥ 50% of it, none covering > 90%) are scored like reciprocal calls when the contigs cover > 80% of the reference, and like other translocations otherwise.
 
 ---
 
