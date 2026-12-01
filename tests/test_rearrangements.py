@@ -376,6 +376,19 @@ def _reciprocal_partner_rows() -> list:
     ]
 
 
+def _on_target_outside(*segments: tuple) -> list:
+    """ctgA blocks to its own reference chrA everywhere except ``segments``."""
+    rows, pos = [], 0
+    for i, (start, end) in enumerate(sorted(segments) + [(_LONG, _LONG)]):
+        if start > pos:
+            rows.append(_macro_row("ctgA", _LONG, "chrA", qstart=pos,
+                                   qend=start, chain_id=100 + i,
+                                   union_bp=start - pos, n_segments=1,
+                                   gene_count=0))
+        pos = end
+    return rows
+
+
 def _run(rows: list) -> list:
     return detect_rearrangements(
         macro_block_rows=rows,
@@ -426,8 +439,7 @@ def test_scattered_off_target_hits_called_one_by_one():
 
 def test_contiguous_off_target_segment_reciprocal_high():
     """One 2 Mb segment (four blocks, 100 kb apart) is one high call."""
-    rows = [_macro_row("ctgA", _LONG, "chrA", qstart=0, qend=_LONG,
-                       union_bp=_LONG, n_segments=1, gene_count=0)]
+    rows = _on_target_outside((50_000_000, 52_300_000))
     q = 50_000_000
     for i in range(4):
         rows.append(_macro_row("ctgA", _LONG, "chrB", qstart=q,
@@ -473,9 +485,7 @@ def test_two_off_target_runs_on_one_contig_called_separately():
 def test_segment_split_by_long_gap_stays_one_call():
     """A gap no longer than either side (e.g. a centromere) does not split
     a long segment, and short hits inside the gap are absorbed."""
-    rows = [
-        _macro_row("ctgA", _LONG, "chrA", qstart=0, qend=_LONG,
-                   union_bp=_LONG, n_segments=1, gene_count=0),
+    rows = _on_target_outside((30_000_000, 37_000_000)) + [
         _macro_row("ctgA", _LONG, "chrB", qstart=30_000_000,
                    qend=33_000_000, chain_id=2,
                    union_bp=3_000_000, n_segments=1, gene_count=0),
@@ -552,3 +562,110 @@ def test_contiguous_inversion_still_called():
     assert len(inv) == 1
     assert (inv[0].query_start, inv[0].query_end) == (50_000_000, 52_200_000)
     assert inv[0].confidence == "high"
+
+
+def test_dense_short_hits_do_not_chain_into_a_run():
+    """Short hits every 400 kb stay separate runs (density floor), so no
+    reciprocal call arises from them."""
+    rows = [_macro_row("ctgA", _LONG, "chrA", qstart=0, qend=_LONG,
+                       union_bp=_LONG, n_segments=1, gene_count=0)]
+    for i in range(26):
+        q = 10_000_000 + i * 400_000
+        rows.append(_macro_row("ctgA", _LONG, "chrB", qstart=q,
+                               qend=q + 40_000, chain_id=10 + i,
+                               union_bp=40_000, n_segments=1, gene_count=0))
+    rows += _reciprocal_partner_rows()
+    assert _ctgA_chrB(_run(rows)) == []
+
+
+def test_segments_separated_by_own_reference_are_separate_calls():
+    """Two off-target segments with the contig's own reference between
+    them are two calls, even when the gap is shorter than both."""
+    rows = [
+        _macro_row("ctgA", _LONG, "chrA", qstart=0, qend=10_000_000,
+                   union_bp=10_000_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrB", qstart=10_000_000,
+                   qend=13_000_000, chain_id=2,
+                   union_bp=3_000_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrA", qstart=13_000_000,
+                   qend=16_000_000, chain_id=3,
+                   union_bp=3_000_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrB", qstart=16_000_000,
+                   qend=19_000_000, chain_id=4,
+                   union_bp=3_000_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrA", qstart=19_000_000, qend=_LONG,
+                   chain_id=5, union_bp=_LONG - 19_000_000,
+                   n_segments=1, gene_count=0),
+    ]
+    calls = sorted(_ctgA_chrB(_run(rows)), key=lambda c: c.query_start)
+    assert [(c.query_start, c.query_end) for c in calls] == [
+        (10_000_000, 13_000_000), (16_000_000, 19_000_000),
+    ]
+    assert all(c.span_bp == 3_000_000 for c in calls)
+
+
+def test_segments_separated_by_unaligned_gap_are_one_call():
+    """The same layout with nothing aligned in the gap is one segment."""
+    rows = _on_target_outside((10_000_000, 19_000_000)) + [
+        _macro_row("ctgA", _LONG, "chrB", qstart=10_000_000,
+                   qend=13_000_000, chain_id=2,
+                   union_bp=3_000_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrB", qstart=16_000_000,
+                   qend=19_000_000, chain_id=4,
+                   union_bp=3_000_000, n_segments=1, gene_count=0),
+    ]
+    calls = _ctgA_chrB(_run(rows))
+    assert [(c.query_start, c.query_end, c.span_bp) for c in calls] == [
+        (10_000_000, 19_000_000, 6_000_000),
+    ]
+
+
+def test_protein_gene_gates_sum_over_runs_of_a_reference():
+    """In protein mode, single-gene chains far apart (a gene-poor region)
+    split into runs of one gene each; the gene and segment gates count
+    all runs to the reference, so they are still called."""
+    contig_len = 30_000_000
+    rows = [_macro_row("ctg1", contig_len, "chrA", qstart=0,
+                       qend=10_000_000, union_bp=2_000_000, n_segments=500,
+                       gene_count=400)]
+    for i in range(6):
+        q = 12_000_000 + i * 600_000
+        rows.append(_macro_row("ctg1", contig_len, "chrB", qstart=q,
+                               qend=q + 60_000, chain_id=10 + i,
+                               union_bp=20_000, n_segments=1, gene_count=1))
+
+    def chrB_calls(rows):
+        return [c for c in detect_rearrangements(
+            macro_block_rows=rows,
+            best_ref={"ctg1": "chrA"},
+            ref_lengths={"chrA": 30_000_000, "chrB": 30_000_000},
+            query_lengths={"ctg1": contig_len},
+            synteny_mode="protein",
+        ) if c.partner_ref_id == "chrB"]
+
+    calls = chrB_calls(rows)
+    assert len(calls) == 6
+    assert all(c.span_bp == 60_000 for c in calls)
+    # Two genes in total stay below the gene gate.
+    assert chrB_calls(rows[:3]) == []
+
+
+def test_small_hit_at_far_end_does_not_cancel_whole_arm():
+    """A run that fails the gates (a short hit near the other end) does not
+    count for the both-ends test."""
+    rows = [
+        _macro_row("ctgA", _LONG, "chrA", qstart=3_000_000,
+                   qend=_LONG - 50_000, union_bp=_LONG - 3_050_000,
+                   n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrB", qstart=0, qend=3_000_000,
+                   chain_id=2, union_bp=3_000_000, n_segments=1,
+                   gene_count=0),
+        _macro_row("ctgA", _LONG, "chrB", qstart=_LONG - 10_000,
+                   qend=_LONG - 5_000, chain_id=3, union_bp=5_000,
+                   n_segments=1, gene_count=0),
+    ]
+    calls = _ctgA_chrB(_run(rows))
+    assert len(calls) == 1
+    assert calls[0].rearrangement_type == "whole_arm_translocation"
+    assert calls[0].confidence == "high"
+    assert "separate runs" not in calls[0].evidence
