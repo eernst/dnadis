@@ -1247,11 +1247,12 @@ def _scaffold_group(
                         + (f", RagTag location confidence {loc:.3f}" if loc is not None else "")
                     )
                 result.out_of_order = out_of_order
-                if not scaffold_seq and out_of_order:
-                    # Every placed component was left out: nothing to join.
-                    result.unplaced = unplaced
-                    result.confidences = confidences
-                    return result
+                # A fragment left out has no position in the scaffold; its
+                # location confidence is in the log above.  At least one
+                # component always stays, since a fragment is left out only
+                # beside a neighbour that stays.
+                for frag in out_of_order:
+                    confidences.pop(frag, None)
                 if scaffold_seq and agp_lines:
                     if unplaced:
                         logger.warning(

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import random
+import sys
+from pathlib import Path
 
 from dnadis.models import ContigClassification
 from dnadis.output import scaffolding
@@ -21,6 +23,10 @@ from dnadis.output.scaffolding import (
     scaffold_chromosomes,
 )
 from dnadis.utils.sequence_utils import reverse_complement
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tests.scaffold_helpers import fake_ragtag  # noqa: E402
 
 REF = "chr1A"
 
@@ -520,7 +526,6 @@ def test_gap_placed_fragment_is_not_checked_against_ragtag_order(tmp_path, monke
     """A fragment placed into an anchor's gap lies within the anchor's
     reference footprint, but it is part of the composite RagTag scaffolds, so
     the reference-order check of RagTag's joins leaves it in place."""
-    from tests.test_fasta_output import fake_ragtag
 
     seqs, clfs, kwargs = _gapped_inputs(tmp_path, t2t=False)
     monkeypatch.setattr(scaffolding, "have_exe", lambda exe: True)
