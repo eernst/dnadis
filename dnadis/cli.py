@@ -137,6 +137,8 @@ from dnadis.utils.reference_utils import (
 from dnadis.alignment.external_tools import (
     run_gffread_extract_proteins,
     run_minimap2_synteny,
+    synteny_minimap2_options,
+    synteny_paf_is_current,
     run_miniprot,
 )
 from dnadis.alignment.stats import (
@@ -672,7 +674,10 @@ def run_assembly(
         logger.info("Note: Nucleotide mode is optimized for within-species or closely related genomes. "
                     "For highly divergent species, protein mode may provide more reliable assignments.")
 
-        if output_is_current(paf_gz, ref, qry):
+        synteny_opts = synteny_minimap2_options(
+            args.preset, args.kmer, args.window, permissive=True,
+        )
+        if synteny_paf_is_current(paf_gz, ref, qry, synteny_opts):
             logger.info(f"Reusing cached minimap2 PAF: {paf_gz}")
             synteny_future = LocalFuture(lambda: None)
         else:
@@ -2947,6 +2952,7 @@ def main():
             from dnadis.alignment.pairwise import (
                 compute_pairwise_synteny,
                 pairwise_cache_is_current,
+                pairwise_minimap2_options,
             )
             from dnadis.utils.resource_estimation import estimate_pairwise_resources
 
@@ -2984,6 +2990,11 @@ def main():
             )
 
             use_cluster_pw = cluster_config.enabled
+            pw_paf_options = (
+                pairwise_minimap2_options(args.preset, args.kmer, args.window)
+                if args.synteny_mode == "nucleotide" else None
+            )
+            pw_protein = args.synteny_mode == "protein"
             any_has_sg = any(r.per_subgenome_chrs for r in results)
             pairwise_futures = []  # (pair_name, future)
 
@@ -3020,7 +3031,10 @@ def main():
                         left_fasta = left.per_subgenome_chrs[sg]
                         right_fasta = right.per_subgenome_chrs[sg]
                         macro_tsv = Path(str(pair_prefix) + ".macro_blocks.tsv")
-                        if pairwise_cache_is_current(macro_tsv, left_fasta, right_fasta):
+                        if pairwise_cache_is_current(
+                            macro_tsv, left_fasta, right_fasta, pw_paf_options,
+                            protein=pw_protein,
+                        ):
                             logger.info(f"Reusing cached pairwise: {macro_tsv}")
                             pairwise_pairs.append((pair_name, macro_tsv))
                         else:
@@ -3054,7 +3068,10 @@ def main():
                     left_fasta = left.chrs_fasta
                     right_fasta = right.chrs_fasta
                     macro_tsv = Path(str(pair_prefix) + ".macro_blocks.tsv")
-                    if pairwise_cache_is_current(macro_tsv, left_fasta, right_fasta):
+                    if pairwise_cache_is_current(
+                        macro_tsv, left_fasta, right_fasta, pw_paf_options,
+                        protein=pw_protein,
+                    ):
                         logger.info(f"Reusing cached pairwise: {macro_tsv}")
                         pairwise_pairs.append((pair_name, macro_tsv))
                     else:
@@ -3119,7 +3136,10 @@ def main():
                     pair_prefix = nonadj_dir / pair_name
                     left_fasta, right_fasta = get_fasta(left), get_fasta(right)
                     macro_tsv = Path(str(pair_prefix) + ".macro_blocks.tsv")
-                    if pairwise_cache_is_current(macro_tsv, left_fasta, right_fasta):
+                    if pairwise_cache_is_current(
+                        macro_tsv, left_fasta, right_fasta, pw_paf_options,
+                        protein=pw_protein,
+                    ):
                         logger.info(f"Reusing cached pairwise: {macro_tsv}")
                         pairwise_pairs.append((pair_name, macro_tsv))
                     else:
