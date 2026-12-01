@@ -356,3 +356,199 @@ def test_off_target_spanning_both_ends_not_terminal():
     assert chrB_calls
     # Either a generic translocation or fusion, but never whole_arm.
     assert all(c.rearrangement_type != "whole_arm_translocation" for c in chrB_calls)
+
+
+# ---------------------------------------------------------------------------
+# Off-target runs along the query
+# ---------------------------------------------------------------------------
+
+_LONG = 200_000_000
+
+
+def _reciprocal_partner_rows() -> list:
+    """A contig assigned to chrB that carries a chrA segment (reciprocity)."""
+    return [
+        _macro_row("ctgB", 150_000_000, "chrB", qstart=0, qend=150_000_000,
+                   union_bp=150_000_000, n_segments=1, gene_count=0),
+        _macro_row("ctgB", 150_000_000, "chrA", qstart=70_000_000,
+                   qend=72_000_000, chain_id=2,
+                   union_bp=2_000_000, n_segments=1, gene_count=0),
+    ]
+
+
+def _run(rows: list) -> list:
+    return detect_rearrangements(
+        macro_block_rows=rows,
+        best_ref={"ctgA": "chrA", "ctgB": "chrB"},
+        ref_lengths={"chrA": _LONG, "chrB": 150_000_000},
+        query_lengths={"ctgA": _LONG, "ctgB": 150_000_000},
+        synteny_mode="nucleotide",
+    )
+
+
+def _ctgA_chrB(calls: list) -> list:
+    return [c for c in calls
+            if c.contig == "ctgA" and c.partner_ref_id == "chrB"]
+
+
+def test_scattered_short_off_target_hits_not_called():
+    """Repeat-copy hits spread along a contig do not add up to a segment.
+
+    Thirty 40 kb hits every 5 Mb total 1.2 Mb, which the union of all
+    blocks scored as a high-confidence reciprocal translocation.
+    """
+    rows = [_macro_row("ctgA", _LONG, "chrA", qstart=0, qend=_LONG,
+                       union_bp=_LONG, n_segments=1, gene_count=0)]
+    for i in range(30):
+        q = 10_000_000 + i * 5_000_000
+        rows.append(_macro_row("ctgA", _LONG, "chrB", qstart=q,
+                               qend=q + 40_000, chain_id=10 + i,
+                               union_bp=40_000, n_segments=1, gene_count=0))
+    rows += _reciprocal_partner_rows()
+    assert _ctgA_chrB(_run(rows)) == []
+
+
+def test_scattered_off_target_hits_called_one_by_one():
+    """Hits above the span gate are separate calls sized on their own."""
+    rows = [_macro_row("ctgA", _LONG, "chrA", qstart=0, qend=_LONG,
+                       union_bp=_LONG, n_segments=1, gene_count=0)]
+    for i in range(20):
+        q = 10_000_000 + i * 5_000_000
+        rows.append(_macro_row("ctgA", _LONG, "chrB", qstart=q,
+                               qend=q + 60_000, chain_id=10 + i,
+                               union_bp=60_000, n_segments=1, gene_count=0))
+    calls = _ctgA_chrB(_run(rows))
+    assert len(calls) == 20
+    assert all(c.confidence == "low" for c in calls)
+    assert all(c.span_bp == 60_000 for c in calls)
+    assert all(c.query_end - c.query_start == 60_000 for c in calls)
+
+
+def test_contiguous_off_target_segment_reciprocal_high():
+    """One 2 Mb segment (four blocks, 100 kb apart) is one high call."""
+    rows = [_macro_row("ctgA", _LONG, "chrA", qstart=0, qend=_LONG,
+                       union_bp=_LONG, n_segments=1, gene_count=0)]
+    q = 50_000_000
+    for i in range(4):
+        rows.append(_macro_row("ctgA", _LONG, "chrB", qstart=q,
+                               qend=q + 500_000, chain_id=10 + i,
+                               union_bp=500_000, n_segments=1, gene_count=0,
+                               ref_start=i * 600_000,
+                               ref_end=i * 600_000 + 500_000))
+        q += 600_000
+    rows += _reciprocal_partner_rows()
+    calls = _ctgA_chrB(_run(rows))
+    assert len(calls) == 1
+    call = calls[0]
+    assert call.rearrangement_type == "reciprocal_translocation"
+    assert call.confidence == "high"
+    assert call.span_bp == 2_000_000
+    assert (call.query_start, call.query_end) == (50_000_000, 52_300_000)
+    assert (call.ref_start, call.ref_end) == (0, 2_300_000)
+
+
+def test_two_off_target_runs_on_one_contig_called_separately():
+    """Two separate segments to one reference give two calls."""
+    rows = [
+        _macro_row("ctgA", _LONG, "chrA", qstart=0, qend=_LONG,
+                   union_bp=_LONG, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrB", qstart=20_000_000,
+                   qend=21_500_000, chain_id=2,
+                   union_bp=1_500_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrB", qstart=60_000_000,
+                   qend=60_300_000, chain_id=3,
+                   union_bp=300_000, n_segments=1, gene_count=0),
+    ]
+    rows += _reciprocal_partner_rows()
+    calls = sorted(_ctgA_chrB(_run(rows)), key=lambda c: c.query_start)
+    assert [(c.query_start, c.query_end) for c in calls] == [
+        (20_000_000, 21_500_000), (60_000_000, 60_300_000),
+    ]
+    assert [c.span_bp for c in calls] == [1_500_000, 300_000]
+    assert [c.confidence for c in calls] == ["high", "medium"]
+    assert all(c.rearrangement_type == "reciprocal_translocation"
+               for c in calls)
+
+
+def test_segment_split_by_long_gap_stays_one_call():
+    """A gap no longer than either side (e.g. a centromere) does not split
+    a long segment, and short hits inside the gap are absorbed."""
+    rows = [
+        _macro_row("ctgA", _LONG, "chrA", qstart=0, qend=_LONG,
+                   union_bp=_LONG, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrB", qstart=30_000_000,
+                   qend=33_000_000, chain_id=2,
+                   union_bp=3_000_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrB", qstart=34_000_000,
+                   qend=34_060_000, chain_id=3,
+                   union_bp=60_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrB", qstart=35_000_000,
+                   qend=37_000_000, chain_id=4,
+                   union_bp=2_000_000, n_segments=1, gene_count=0),
+    ]
+    calls = _ctgA_chrB(_run(rows))
+    assert len(calls) == 1
+    assert (calls[0].query_start, calls[0].query_end) == (30_000_000,
+                                                          37_000_000)
+    assert calls[0].span_bp == 5_060_000
+
+
+def test_terminal_run_whole_arm_with_interior_run():
+    """A run at one contig end is whole-arm; an interior run to the same
+    reference is a separate translocation call."""
+    rows = [
+        _macro_row("ctgA", _LONG, "chrA", qstart=3_000_000, qend=_LONG,
+                   union_bp=_LONG - 3_000_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrB", qstart=0, qend=3_000_000,
+                   chain_id=2, union_bp=3_000_000, n_segments=1,
+                   gene_count=0),
+        _macro_row("ctgA", _LONG, "chrB", qstart=100_000_000,
+                   qend=100_200_000, chain_id=3, union_bp=200_000,
+                   n_segments=1, gene_count=0),
+    ]
+    calls = sorted(_ctgA_chrB(_run(rows)), key=lambda c: c.query_start)
+    assert [c.rearrangement_type for c in calls] == [
+        "whole_arm_translocation", "translocation",
+    ]
+    assert calls[0].confidence == "high"
+    assert (calls[0].query_start, calls[0].query_end) == (0, 3_000_000)
+
+
+def test_scattered_inverted_hits_not_one_inversion():
+    """Inverted hits far apart with no on-target block between them do not
+    add up to one inversion."""
+    rows = [
+        _macro_row("ctgA", _LONG, "chrA", qstart=0, qend=10_000_000,
+                   union_bp=10_000_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrA", qstart=150_000_000, qend=_LONG,
+                   chain_id=2, union_bp=50_000_000, n_segments=1,
+                   gene_count=0),
+    ]
+    for i in range(20):
+        q = 20_000_000 + i * 5_000_000
+        rows.append(_macro_row("ctgA", _LONG, "chrA", qstart=q,
+                               qend=q + 40_000, chain_id=10 + i, strand="-",
+                               union_bp=40_000, n_segments=1, gene_count=0))
+    calls = _run(rows)
+    assert [c for c in calls if c.rearrangement_type == "inversion"] == []
+
+
+def test_contiguous_inversion_still_called():
+    """Adjacent inverted blocks form one inversion call."""
+    rows = [
+        _macro_row("ctgA", _LONG, "chrA", qstart=0, qend=50_000_000,
+                   union_bp=50_000_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrA", qstart=50_000_000,
+                   qend=51_000_000, chain_id=2, strand="-",
+                   union_bp=1_000_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrA", qstart=51_200_000,
+                   qend=52_200_000, chain_id=3, strand="-",
+                   union_bp=1_000_000, n_segments=1, gene_count=0),
+        _macro_row("ctgA", _LONG, "chrA", qstart=52_200_000, qend=_LONG,
+                   chain_id=4, union_bp=_LONG - 52_200_000,
+                   n_segments=1, gene_count=0),
+    ]
+    inv = [c for c in _run(rows) if c.rearrangement_type == "inversion"]
+    assert len(inv) == 1
+    assert (inv[0].query_start, inv[0].query_end) == (50_000_000, 52_200_000)
+    assert inv[0].confidence == "high"

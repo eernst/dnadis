@@ -49,6 +49,17 @@ _TERMINAL_MAX_FRACTION = 0.02
 _HIGH_CONFIDENCE_SPAN_BP = 1_000_000
 # Minimum fraction of contig covered by a second ref to call a fusion.
 _MIN_FUSION_FRAC = 0.30
+# Off-target (and inverted) blocks are grouped into runs along the query
+# (``_cluster_along_query``), and each run is sized, gated and scored on its
+# own.  Summing all blocks to one reference anywhere on a contig adds up
+# scattered repeat-copy hits: on repeat-rich genomes a few hundred short
+# hits spread over 100+ Mb pass 1 Mb with no segment behind them.  Between
+# neighbouring blocks of contiguous evidence (query extent <= 5x the
+# aligned span), 85-95% of gaps are <= 500 kb; between scattered hits on
+# repeat-rich genomes, three quarters are longer.  Segments of several Mb
+# that align as pieces of a few hundred kb with 300-500 kb between them
+# stay whole at 500 kb and split at 200-300 kb.
+_CLUSTER_MAX_GAP_BP = 500_000
 
 # Assembly artifacts that can mimic each rearrangement type
 _MISASSEMBLY_MIMICS = {
@@ -93,6 +104,60 @@ def _union_query_span(blocks: List[dict]) -> int:
     """Return the merged (non-overlapping) query span of a list of blocks."""
     _, total = merge_intervals([(b["qstart"], b["qend"]) for b in blocks])
     return total
+
+
+def _cluster_along_query(blocks: List[dict]) -> List[List[dict]]:
+    """Group blocks into runs along the query.
+
+    Neighbouring blocks join when the gap between them is at most
+    ``_CLUSTER_MAX_GAP_BP``.  Two runs then also join, with any runs between
+    them, when the gap is no longer than the merged query span of either
+    run, so a long segment broken by a centromere or another unaligned
+    stretch (with small hits inside it) stays one run while small hits
+    keep the fixed limit.
+
+    Returns the runs in query order, each sorted by ``qstart``.
+    """
+    clusters: List[List[dict]] = []
+    cur_end = None
+    for b in sorted(blocks, key=lambda x: (x["qstart"], x["qend"])):
+        if cur_end is None or b["qstart"] - cur_end > _CLUSTER_MAX_GAP_BP:
+            clusters.append([])
+            cur_end = b["qend"]
+        clusters[-1].append(b)
+        cur_end = max(cur_end, b["qend"])
+
+    # Join run i with the furthest run j whose gap from i is no longer than
+    # the span of either; runs lying between them are absorbed.
+    merged = True
+    while merged and len(clusters) > 1:
+        merged = False
+        spans = [_union_query_span(c) for c in clusters]
+        out: List[List[dict]] = []
+        i = 0
+        while i < len(clusters):
+            end_i = max(b["qend"] for b in clusters[i])
+            k = i
+            for j in range(i + 1, len(clusters)):
+                gap = clusters[j][0]["qstart"] - end_i
+                if gap > spans[i]:
+                    break
+                if gap <= spans[j]:
+                    k = j
+            if k > i:
+                merged = True
+            out.append([b for c in clusters[i:k + 1] for b in c])
+            i = k + 1
+        clusters = out
+    return clusters
+
+
+def _largest_cluster_span(blocks: List[dict]) -> int:
+    """Merged query span of the largest cluster of ``blocks``."""
+    return max(
+        (_union_query_span(c) for c in _cluster_along_query(blocks)),
+        default=0,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +239,10 @@ def _detect_translocations(
 ) -> List[RearrangementCall]:
     """Detect translocation events for a single contig.
 
-    For each off-target reference, evidence must clear:
+    Blocks to each off-target reference are grouped into runs along the
+    query (``_cluster_along_query``); each run is one candidate call, with
+    its own span, query/reference coordinates and confidence.  Each run
+    must clear:
     - genomic span (``_MIN_OFF_TARGET_SPAN_BP``)
     - aligned content / union_bp (``_MIN_OFF_TARGET_UNION_BP``)
 
@@ -195,8 +263,9 @@ def _detect_translocations(
     ``union_bp`` gate alone provides strong evidence in nucleotide mode
     (10 kb of actual aligned sequence).
 
-    For evidence that clears the gates, classification is:
-    - whole-arm if blocks are tightly anchored to one contig terminus
+    For a run that clears the gates, classification is:
+    - whole-arm if the run is anchored to one contig terminus and no run to
+      the same reference reaches the other terminus
     - reciprocal if the partner contig shows reciprocal off-target evidence
     - generic translocation otherwise
     """
@@ -207,72 +276,84 @@ def _detect_translocations(
     )
     apply_gene_segment_gates = synteny_mode == "protein"
 
-    for ref_id, blocks in blocks_by_ref.items():
+    for ref_id, ref_blocks in blocks_by_ref.items():
         if ref_id == assigned_ref:
             continue
 
-        total_span = _union_query_span(blocks)
-        if total_span < _MIN_OFF_TARGET_SPAN_BP:
-            continue
+        clusters = _cluster_along_query(ref_blocks)
 
-        total_union_bp = sum(b["union_bp"] for b in blocks)
-        if total_union_bp < _MIN_OFF_TARGET_UNION_BP:
-            continue
+        # Whole-arm test: a run must reach within terminal_threshold bp of
+        # one contig terminus, and no run to the same reference may reach
+        # the other terminus (XOR).
+        ref_at_start = clusters[0][0]["qstart"] < terminal_threshold
+        ref_at_end = (
+            contig_len - max(b["qend"] for b in clusters[-1])
+        ) < terminal_threshold
 
-        if apply_gene_segment_gates:
-            total_genes = sum(b["gene_count_chain"] for b in blocks)
-            total_segments = sum(b["n_segments"] for b in blocks)
-            if (
-                total_genes < _MIN_OFF_TARGET_GENES
-                or total_segments < _MIN_OFF_TARGET_SEGMENTS
-            ):
+        for blocks in clusters:
+            total_span = _union_query_span(blocks)
+            if total_span < _MIN_OFF_TARGET_SPAN_BP:
                 continue
 
-        q_min, q_max, r_min, r_max = _block_bounds(blocks)
-        strand = blocks[0]["strand"]
+            total_union_bp = sum(b["union_bp"] for b in blocks)
+            if total_union_bp < _MIN_OFF_TARGET_UNION_BP:
+                continue
 
-        is_reciprocal = ref_id in reciprocal_partners
+            if apply_gene_segment_gates:
+                total_genes = sum(b["gene_count_chain"] for b in blocks)
+                total_segments = sum(b["n_segments"] for b in blocks)
+                if (
+                    total_genes < _MIN_OFF_TARGET_GENES
+                    or total_segments < _MIN_OFF_TARGET_SEGMENTS
+                ):
+                    continue
 
-        # Whole-arm test: leftmost (or rightmost) off-target block must reach
-        # within terminal_threshold bp of the contig terminus, exclusively at
-        # one end (XOR).  Looser thresholds let interstitial blocks deep
-        # inside the contig be miscalled as terminal.
-        at_start = q_min < terminal_threshold
-        at_end = (contig_len - q_max) < terminal_threshold
-        is_terminal = (at_start or at_end) and not (at_start and at_end)
+            q_min, q_max, r_min, r_max = _block_bounds(blocks)
+            strand = blocks[0]["strand"]
 
-        if is_reciprocal:
-            rtype = "reciprocal_translocation"
-            evidence = (f"Off-target blocks to {ref_id} ({total_span:,} bp) "
-                        f"with reciprocal pattern from partner contig")
-        elif is_terminal:
-            rtype = "whole_arm_translocation"
-            end_label = "5'" if at_start else "3'"
-            evidence = (f"Terminal off-target blocks to {ref_id} at {end_label} end "
-                        f"({total_span:,} bp)")
-        else:
-            rtype = "translocation"
-            evidence = (f"Off-target blocks to {ref_id} ({total_span:,} bp)")
+            is_reciprocal = ref_id in reciprocal_partners
 
-        confidence = _score_confidence(total_span, reciprocal=is_reciprocal,
-                                       collinear=is_terminal)
+            at_start = q_min < terminal_threshold
+            at_end = (contig_len - q_max) < terminal_threshold
+            is_terminal = (
+                (at_start and not ref_at_end) or (at_end and not ref_at_start)
+            )
 
-        calls.append(RearrangementCall(
-            contig=contig,
-            original_name=contig,  # will be updated later if renamed
-            assigned_ref_id=assigned_ref,
-            rearrangement_type=rtype,
-            partner_ref_id=ref_id,
-            query_start=q_min,
-            query_end=q_max,
-            ref_start=r_min,
-            ref_end=r_max,
-            span_bp=total_span,
-            strand=strand,
-            confidence=confidence,
-            evidence=evidence,
-            misassembly_mimic=_MISASSEMBLY_MIMICS.get(rtype, ""),
-        ))
+            if is_reciprocal:
+                rtype = "reciprocal_translocation"
+                evidence = (f"Off-target blocks to {ref_id} ({total_span:,} bp) "
+                            f"with reciprocal pattern from partner contig")
+            elif is_terminal:
+                rtype = "whole_arm_translocation"
+                end_label = "5'" if at_start else "3'"
+                evidence = (f"Terminal off-target blocks to {ref_id} at "
+                            f"{end_label} end ({total_span:,} bp)")
+            else:
+                rtype = "translocation"
+                evidence = (f"Off-target blocks to {ref_id} ({total_span:,} bp)")
+            if len(clusters) > 1:
+                evidence += (f"; 1 of {len(clusters)} separate runs of blocks "
+                             f"to {ref_id} on this contig")
+
+            confidence = _score_confidence(total_span, reciprocal=is_reciprocal,
+                                           collinear=is_terminal)
+
+            calls.append(RearrangementCall(
+                contig=contig,
+                original_name=contig,  # will be updated later if renamed
+                assigned_ref_id=assigned_ref,
+                rearrangement_type=rtype,
+                partner_ref_id=ref_id,
+                query_start=q_min,
+                query_end=q_max,
+                ref_start=r_min,
+                ref_end=r_max,
+                span_bp=total_span,
+                strand=strand,
+                confidence=confidence,
+                evidence=evidence,
+                misassembly_mimic=_MISASSEMBLY_MIMICS.get(rtype, ""),
+            ))
 
     return calls
 
@@ -308,15 +389,19 @@ def _detect_inversions(
     inv_run: List[dict] = []
 
     def _flush_inv_run() -> None:
-        if not inv_run:
-            return
-        total_span = _union_query_span(inv_run)
+        # A long stretch without on-target blocks also splits a run, so
+        # scattered inverted hits do not add up to one inversion.
+        for run in _cluster_along_query(inv_run):
+            _emit_inversion(run)
+
+    def _emit_inversion(run: List[dict]) -> None:
+        total_span = _union_query_span(run)
         if total_span < _MIN_OFF_TARGET_SPAN_BP:
             return
-        q_min, q_max, r_min, r_max = _block_bounds(inv_run)
+        q_min, q_max, r_min, r_max = _block_bounds(run)
         confidence = _score_confidence(total_span, collinear=True)
         evidence = (f"Strand flip ({inverted_strand}) within {assigned_ref} "
-                    f"({total_span:,} bp, {len(inv_run)} block(s))")
+                    f"({total_span:,} bp, {len(run)} block(s))")
         calls.append(RearrangementCall(
             contig=contig,
             original_name=contig,
@@ -554,8 +639,7 @@ def detect_rearrangements(
         for ref_id, blocks in ref_blocks.items():
             if ref_id == assigned:
                 continue
-            total_span = _union_query_span(blocks)
-            if total_span >= _MIN_OFF_TARGET_SPAN_BP:
+            if _largest_cluster_span(blocks) >= _MIN_OFF_TARGET_SPAN_BP:
                 off_target_refs[contig].add(ref_id)
 
     # Pre-invert best_ref for O(1) lookup: ref_id → set of contigs assigned to it
