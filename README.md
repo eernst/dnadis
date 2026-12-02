@@ -509,7 +509,7 @@ Reference preparation runs first: read reference genome, compute GC statistics, 
 | 1 | **Read query assembly** — parse FASTA, compute contig lengths and GC, and record scaffold gaps (N runs) in `*.gaps.bed` |
 | 2 | **Synteny analysis** — protein mode (miniprot) or nucleotide mode (minimap2); chain alignments into synteny blocks and identify chromosome candidates |
 | 3 | **Organelle detection** — BLAST against chrC/chrM references (skip with `--skip-organelles`) |
-| 4 | **rDNA detection** — BLAST against rDNA reference (skip with `--skip-rdna`) |
+| 4 | **rDNA detection** — BLAST against rDNA reference; only non-chromosome contigs can become `rDNA`, but with the consensus step on every contig is searched, since chromosome-level assemblies carry their arrays on chromosomes (skip with `--skip-rdna`) |
 | 5 | **Chromosome debris detection** — high-coverage, high-identity matches to assembled chromosomes (minimap2) |
 | 6 | **Cobiont detection** — centrifuger taxonomic classification with two-gate filtering (score ≥1000, coverage ≥0.50; requires `--centrifuger-idx`) |
 | 7 | **Debris classification** — reference-based debris detection for remaining contigs |

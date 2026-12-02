@@ -512,6 +512,18 @@ def _resolve_reciprocal_translocations(
     return result
 
 
+def _rdna_blast_all_contigs(args: argparse.Namespace, blast_query_fasta: Path, qry: Path) -> bool:
+    """Whether the phase-4 rDNA BLAST searches every contig instead of the
+    non-chromosome subset the other BLAST searches use.
+
+    Only non-chromosome contigs can become rDNA-class, but the consensus step
+    (phase 14) needs hits from every contig: a chromosome-level assembly
+    carries its rDNA arrays on chromosome contigs (acrocentric short arms,
+    NOR ends), so with the subset it finds no arrays.
+    """
+    return not args.skip_rdna_consensus and Path(blast_query_fasta) != Path(qry)
+
+
 # ---------------------------------------------------------------------------
 # run_assembly: per-assembly analysis pipeline
 # ---------------------------------------------------------------------------
@@ -957,11 +969,18 @@ def run_assembly(
     rdna_hits: Dict = {}
     rdna_hit_intervals: Dict[str, list] = {}  # Raw BLAST intervals for consensus building
 
+    rdna_on_all = _rdna_blast_all_contigs(args, blast_query_fasta, qry)
+    rdna_query_fasta = qry if rdna_on_all else blast_query_fasta
+    rdna_query_lengths = qry_lengths if rdna_on_all else blast_query_lengths
+
     if use_cluster:
         from dnadis.utils.resource_estimation import estimate_blast_resources
         blast_spec = estimate_blast_resources(blast_query_fasta, cluster_config, job_name="blast")
+        rdna_spec = (estimate_blast_resources(rdna_query_fasta, cluster_config, job_name="blast_rdna")
+                     if rdna_on_all else blast_spec)
     else:
         blast_spec = ResourceSpec()
+        rdna_spec = blast_spec
 
     organelle_future = None
     rdna_future = None
@@ -992,14 +1011,14 @@ def run_assembly(
         logger.phase("Phase 4: rDNA detection")
         rdna_future = executor.submit(
             detect_rdna_contigs,
-            query_fasta=blast_query_fasta,
-            query_lengths=blast_query_lengths,
+            query_fasta=rdna_query_fasta,
+            query_lengths=rdna_query_lengths,
             rdna_ref=ref_ctx.rdna_ref,
             work_dir=work_dir / "rdna",
-            threads=_job_threads(blast_spec),
+            threads=_job_threads(rdna_spec),
             min_coverage=args.rdna_min_cov,
-            exclude_contigs=set(),  # reconcile after organelle results
-            resource_spec=blast_spec,
+            exclude_contigs=set(chromosome_contigs),  # organelles reconciled below
+            resource_spec=rdna_spec,
         )
 
     # Collect organelle results
@@ -1015,13 +1034,13 @@ def run_assembly(
         logger.phase("Phase 4: rDNA detection")
         rdna_future = executor.submit(
             detect_rdna_contigs,
-            query_fasta=blast_query_fasta,
-            query_lengths=blast_query_lengths,
+            query_fasta=rdna_query_fasta,
+            query_lengths=rdna_query_lengths,
             rdna_ref=ref_ctx.rdna_ref,
             work_dir=work_dir / "rdna",
-            threads=_job_threads(blast_spec),
+            threads=_job_threads(rdna_spec),
             min_coverage=args.rdna_min_cov,
-            exclude_contigs=already_classified,
+            exclude_contigs=already_classified | chromosome_contigs,
             resource_spec=None,
         )
 
