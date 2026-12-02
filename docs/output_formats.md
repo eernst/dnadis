@@ -376,6 +376,16 @@ Candidate structural rearrangements found in phase 12 from `macro_blocks.tsv`, f
 | `confidence` | string | `high`, `medium` or `low` (below) |
 | `evidence` | string | Short description; says when the partner reference has several runs on the contig; for fusions, the junction and each side's span, reference positions and why it counts (chromosome-scale, joins at a chromosome end) |
 | `misassembly_mimic` | string | Assembly errors that produce the same pattern |
+| `junction_pos` | integer | Fusions: contig position of the junction, midway between the two sides; empty for other types |
+| `misjoin_call` | string | Fusions, multi-assembly runs: the `call` of the junction between the two chromosomes from the misjoin check (see [misjoins.tsv](#misjoinstsv)), or `no_junction` when the misjoin rules find no junction between them; empty when the check did not run |
+| `misjoin_action`, `misjoin_confidence` | string | `action` and `confidence` of that junction |
+| `misjoin_break_pos` | integer(s) | Break position(s) on the contig; two, `;`-separated, when the junction has a segment shared with its partner junction or a repeat copy at the break (one per edge of the segment), whatever the call |
+| `misjoin_sister_units` | integer | Sister units examined |
+| `misjoin_sister_carry` | integer | Units that carry the join (`n_carry` + `n_nearby`) |
+| `misjoin_sister_contradict` | integer | Units that contradict it |
+| `misjoin_reads_split`, `misjoin_reads_spanning` | integer(s) | Split and spanning reads per break, `;`-separated in break order, `NA` for a break without read evidence; empty without a read alignment |
+| `misjoin_flags` | string | Flags of the junction (`homeolog_switch`, `interstitial_telomere`, `reads_mixed`, …) |
+| `misjoin_evidence` | string | Short description of the sister and read evidence |
 
 **Runs.** Blocks to one off-target reference (translocations), and consecutive inverted blocks on the assigned reference (inversions), are grouped into runs along the contig, and each run is gated and scored on its own. Fusions are built from the same runs (below).
 
@@ -411,6 +421,8 @@ A translocation run must cover ≥ 50 kb of the contig with ≥ 10 kb aligned (`
   - A side that meets neither test joins the other inside its chromosome, as an exchange of segments does. The translocation calls report those.
 - Two chromosome-scale sides can still meet inside both chromosomes. When another contig, assigned to one of the two chromosomes, carries the rest of both (≥ 50 kb of its own chromosome, and a run of the other that passes the translocation gates, each lying on the reference beyond this contig's junction), the two contigs exchanged segments and no fusion is called; both report a reciprocal translocation. A run of the partner chromosome that lies inside this contig's own side (a shared repeat or a duplicated segment) does not count.
 - A fusion call replaces the contig's translocation calls to the partner whose run has at least half of its extent inside the partner's side, when the fusion is at least as confident. A more confident run (a `medium` call beside a `low` fusion) is kept, with `partner side of a low-confidence fusion` in `evidence`.
+
+**Misjoin check of fusions.** The reference alone cannot tell a fused chromosome from two chromosomes joined by the assembler. In multi-assembly runs (unless `--skip-fusion-misjoin-check`), `dnadis misjoin identify` runs on each contig with a fusion call, and on the contigs of their partner junctions (the other product of an exchange), with every other assembly as a sister. Reads are used where an indexed alignment to the input contigs exists: reads given as an aligned BAM, or the depth alignment kept with `--keep-depth-bam` when this run's depth step made or validated it. Its junction between `assigned_ref_id` and `partner_ref_id` nearest `junction_pos` fills the `misjoin_*` columns. A sister whose alignment fails is left out; when every sister alignment fails, the columns stay empty. A read alignment that cannot be read, or whose contig lengths differ from the input's (reads aligned to another assembly with the same contig names), leaves the calls without reads. The fusion's own `confidence` is not changed.
 
 **Confidence.** It comes from `span_bp`:
 - Reciprocal, whole-arm and inversion calls are `high` above 1 Mb and `medium` from 50 kb to 1 Mb; runs under 50 kb are not called.
@@ -476,7 +488,7 @@ Organelle columns: `chrC_found` / `chrM_found` are `yes` (one `organelle_complet
 
 ## misjoins.tsv
 
-`{prefix}.misjoins.tsv`, written by `dnadis misjoin identify` (not by a pipeline run): one row per candidate break in a contig that switches from one reference chromosome to another. A junction whose two sides share a segment (a repeat copy) has two rows, one per edge of the segment, with `break_id` `<junction_id>a`/`b`. Contig coordinates are 0-based; a break at `break_pos` cuts between bases `break_pos - 1` and `break_pos`. Rows are in contig-name order. See the README section *Finding and breaking misjoins* for how calls are made.
+`{prefix}.misjoins.tsv`, written by `dnadis misjoin identify` (not by a pipeline run; a multi-assembly run puts the calls for fusion contigs into `rearrangements.tsv` instead): one row per candidate break in a contig that switches from one reference chromosome to another. A junction whose two sides share a segment (a repeat copy) has two rows, one per edge of the segment, with `break_id` `<junction_id>a`/`b`. Contig coordinates are 0-based; a break at `break_pos` cuts between bases `break_pos - 1` and `break_pos`. Rows are in contig-name order. See the README section *Finding and breaking misjoins* for how calls are made.
 
 | Column | Description |
 |--------|-------------|
