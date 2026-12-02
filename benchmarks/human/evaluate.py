@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Score a dnadis run on the human-assembly benchmark against
+expected_differences.tsv.
+
+    python benchmarks/human/evaluate.py RESULTS_DIR [--inventory TSV] [--out DIR]
+
+RESULTS_DIR is the ``-o`` directory of run_dnadis.sh: one subdirectory per
+query (``<name>/<name>.contig_summary.tsv``, ``<name>.rearrangements.tsv``
+when there are calls) and ``chromosome_completeness.tsv``.
+
+Each inventory row names one expectation (``expected``):
+
+``inversion``
+    A ``rearrangements.tsv`` row of type ``inversion`` on ``chrom`` whose
+    interval overlaps the expected one by at least ``MIN_OVERLAP`` of the
+    shorter of the two. ``coord_system=ref`` compares ``ref_start/ref_end``
+    on the assigned reference; ``query`` compares ``query_start/query_end``
+    on the contig whose ``original_name`` is ``chrom``.
+``no_call``
+    No ``medium``/``high`` rearrangement call overlaps the interval (any
+    call anywhere in the query when ``chrom`` is ``*``).
+``state:<STATE>`` / ``copies:<N>``
+    ``chromosome_completeness.tsv`` state / n_copies of reference ``chrom``
+    (``|`` separates accepted values: ``state:single|gapped``). ``chrom``
+    may be ``autosomes`` (chr1-chr22) or a comma-separated list.
+``class:<CLASS>`` / ``not_class:<CLASS>``
+    ``contig_summary.tsv`` classification of the contig whose
+    ``original_name`` is ``chrom`` (``*_random``-style globs allowed with
+    ``not_class``: every matching contig must pass).
+``none``
+    Documented, not expected to be visible to dnadis (``detectable=no``).
+
+``check`` decides what a miss means: ``hard`` rows must pass (the
+integration test asserts them), ``scored`` rows count towards recall,
+``info`` rows are reported only.
+
+Writes ``benchmark_report.tsv`` (one row per inventory row) and
+``unmatched_calls.tsv`` (medium/high rearrangement calls that overlap no
+inventory row: candidate false positives) to ``--out`` (default RESULTS_DIR).
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import fnmatch
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Tuple
+
+MIN_OVERLAP = 0.5
+CALL_CONFIDENCES = ("medium", "high")
+AUTOSOMES = [f"chr{i}" for i in range(1, 23)]
+
+INVENTORY = Path(__file__).with_name("expected_differences.tsv")
+
+
+@dataclass
+class Expectation:
+    id: str
+    query: str
+    chrom: str
+    coord_system: str
+    start: Optional[int]
+    end: Optional[int]
+    type: str
+    expected: str
+    check: str
+    verified: bool
+    source: str
+    notes: str = ""
+
+
+@dataclass
+class Outcome:
+    exp: Expectation
+    status: str          # pass | fail | not_scored
+    observed: str
+
+
+@dataclass
+class QueryResults:
+    contigs: List[Dict[str, str]] = field(default_factory=list)
+    calls: List[Dict[str, str]] = field(default_factory=list)
+    completeness: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    found: bool = False
+
+
+def _int_or_none(v: str) -> Optional[int]:
+    v = (v or "").strip()
+    return int(v.replace(",", "")) if v else None
+
+
+def _read_tsv(path: Path) -> List[Dict[str, str]]:
+    with path.open() as fh:
+        lines = (ln for ln in fh if ln.strip() and not ln.startswith("#"))
+        return list(csv.DictReader(lines, delimiter="\t"))
+
+
+def read_inventory(path: Path = INVENTORY) -> List[Expectation]:
+    out = []
+    for r in _read_tsv(path):
+        out.append(Expectation(
+            id=r["id"], query=r["query"], chrom=r["chrom"],
+            coord_system=r["coord_system"] or "ref",
+            start=_int_or_none(r["start"]), end=_int_or_none(r["end"]),
+            type=r["type"], expected=r["expected"], check=r["check"],
+            verified=r["verified"].strip().lower() == "yes",
+            source=r["source"], notes=r.get("notes", "") or "",
+        ))
+    return out
+
+
+def read_results(results_dir: Path, queries: Iterable[str]) -> Dict[str, QueryResults]:
+    completeness_path = results_dir / "chromosome_completeness.tsv"
+    completeness = _read_tsv(completeness_path) if completeness_path.exists() else []
+    out: Dict[str, QueryResults] = {}
+    for q in sorted(set(queries)):
+        qr = QueryResults()
+        summary = results_dir / q / f"{q}.contig_summary.tsv"
+        if summary.exists():
+            qr.found = True
+            qr.contigs = _read_tsv(summary)
+            rearr = results_dir / q / f"{q}.rearrangements.tsv"
+            qr.calls = _read_tsv(rearr) if rearr.exists() else []
+        qr.completeness = {r["ref_id"]: r for r in completeness if r["assembly"] == q}
+        out[q] = qr
+    return out
+
+
+def _overlap_frac(a0: int, a1: int, b0: int, b1: int) -> float:
+    ov = min(a1, b1) - max(a0, b0)
+    shorter = min(a1 - a0, b1 - b0)
+    return ov / shorter if ov > 0 and shorter > 0 else 0.0
+
+
+def _call_interval(call: Dict[str, str], exp: Expectation) -> Optional[Tuple[int, int]]:
+    """Interval of *call* in *exp*'s coordinate system, or None if the call
+    is not on *exp*'s chromosome."""
+    if exp.coord_system == "query":
+        if call.get("original_name") != exp.chrom:
+            return None
+        s, e = _int_or_none(call["query_start"]), _int_or_none(call["query_end"])
+    else:
+        if exp.chrom not in (call.get("assigned_ref_id"), call.get("partner_ref_id")):
+            return None
+        s, e = _int_or_none(call["ref_start"]), _int_or_none(call["ref_end"])
+    if s is None or e is None:
+        return None
+    return (min(s, e), max(s, e))
+
+
+def _calls_overlapping(qr: QueryResults, exp: Expectation, min_frac: float,
+                       types: Optional[Tuple[str, ...]] = None,
+                       confidences: Optional[Tuple[str, ...]] = None) -> List[Dict[str, str]]:
+    hits = []
+    for c in qr.calls:
+        if types and c["rearrangement_type"] not in types:
+            continue
+        if confidences and c["confidence"] not in confidences:
+            continue
+        if exp.chrom == "*":
+            hits.append(c)
+            continue
+        iv = _call_interval(c, exp)
+        if iv is None or exp.start is None or exp.end is None:
+            continue
+        frac = _overlap_frac(iv[0], iv[1], exp.start, exp.end)
+        if (min_frac > 0 and frac >= min_frac) or (min_frac == 0 and frac > 0):
+            hits.append(c)
+    return hits
+
+
+def _describe(calls: List[Dict[str, str]]) -> str:
+    return "; ".join(
+        f"{c['rearrangement_type']}:{c['original_name']}:{c['query_start']}-{c['query_end']}"
+        f"->{c['assigned_ref_id']}:{c['ref_start']}-{c['ref_end']}({c['confidence']})"
+        for c in calls[:5]
+    ) + (f"; +{len(calls) - 5} more" if len(calls) > 5 else "")
+
+
+def _expand_chroms(chrom: str) -> List[str]:
+    out: List[str] = []
+    for part in chrom.split(","):
+        part = part.strip()
+        out.extend(AUTOSOMES if part == "autosomes" else [part])
+    return out
+
+
+def _check_completeness(qr: QueryResults, exp: Expectation) -> Tuple[bool, str]:
+    key, _, want = exp.expected.partition(":")
+    accepted = set(want.split("|"))
+    col = "state" if key == "state" else "n_copies"
+    bad, seen = [], []
+    for chrom in _expand_chroms(exp.chrom):
+        row = qr.completeness.get(chrom)
+        got = row[col] if row else "missing"
+        seen.append(f"{chrom}={got}")
+        if got not in accepted:
+            bad.append(f"{chrom}={got}")
+    if bad:
+        return False, "; ".join(bad)
+    return True, "all " + want if len(seen) > 3 else "; ".join(seen)
+
+
+def _check_class(qr: QueryResults, exp: Expectation) -> Tuple[bool, str]:
+    negate = exp.expected.startswith("not_class:")
+    want = exp.expected.split(":", 1)[1]
+    rows = [r for r in qr.contigs if fnmatch.fnmatchcase(r.get("original_name", ""), exp.chrom)]
+    if not rows:
+        return negate and any(ch in exp.chrom for ch in "*?["), "no matching contig"
+    bad = [f"{r['original_name']}={r['classification']}" for r in rows
+           if (r["classification"] == want) == negate]
+    if bad:
+        return False, "; ".join(bad[:5]) + (f"; +{len(bad) - 5} more" if len(bad) > 5 else "")
+    if len(rows) == 1:
+        return True, rows[0]["classification"]
+    return True, f"{len(rows)} contigs"
+
+
+def evaluate_one(exp: Expectation, qr: QueryResults) -> Outcome:
+    if exp.expected == "none":
+        return Outcome(exp, "not_scored", "")
+    if not qr.found:
+        return Outcome(exp, "fail", "query results missing")
+    kind = exp.expected.split(":", 1)[0]
+    if kind == "inversion":
+        hits = _calls_overlapping(qr, exp, MIN_OVERLAP, types=("inversion",))
+        return Outcome(exp, "pass" if hits else "fail", _describe(hits))
+    if kind == "no_call":
+        hits = _calls_overlapping(qr, exp, 0.0, confidences=CALL_CONFIDENCES)
+        return Outcome(exp, "fail" if hits else "pass", _describe(hits))
+    if kind in ("state", "copies"):
+        ok, obs = _check_completeness(qr, exp)
+        return Outcome(exp, "pass" if ok else "fail", obs)
+    if kind in ("class", "not_class"):
+        ok, obs = _check_class(qr, exp)
+        return Outcome(exp, "pass" if ok else "fail", obs)
+    raise ValueError(f"{exp.id}: unknown expectation {exp.expected!r}")
+
+
+def unmatched_calls(inventory: List[Expectation], results: Dict[str, QueryResults]):
+    """Medium/high calls that overlap no located inventory row of their query."""
+    out = []
+    for q, qr in results.items():
+        located = [e for e in inventory if e.query == q and e.chrom != "*"
+                   and e.start is not None and e.end is not None]
+        for c in qr.calls:
+            if c["confidence"] not in CALL_CONFIDENCES:
+                continue
+            if not any(_call_interval(c, e) and _overlap_frac(*_call_interval(c, e), e.start, e.end) > 0
+                       for e in located):
+                out.append((q, c))
+    return out
+
+
+def evaluate(results_dir: Path, inventory: Optional[List[Expectation]] = None) -> List[Outcome]:
+    inventory = inventory if inventory is not None else read_inventory()
+    results = read_results(results_dir, (e.query for e in inventory))
+    return [evaluate_one(e, results[e.query]) for e in inventory]
+
+
+def write_report(outcomes: List[Outcome], path: Path) -> None:
+    with path.open("w") as fh:
+        w = csv.writer(fh, delimiter="\t", lineterminator="\n")
+        w.writerow(["id", "query", "chrom", "start", "end", "type", "expected",
+                    "check", "verified", "status", "observed"])
+        for o in outcomes:
+            e = o.exp
+            w.writerow([e.id, e.query, e.chrom, e.start or "", e.end or "", e.type,
+                        e.expected, e.check, "yes" if e.verified else "no",
+                        o.status, o.observed])
+
+
+def summarize(outcomes: List[Outcome]) -> str:
+    lines = []
+    for q in sorted({o.exp.query for o in outcomes}):
+        mine = [o for o in outcomes if o.exp.query == q]
+        hard = [o for o in mine if o.exp.check == "hard"]
+        scored = [o for o in mine if o.exp.check == "scored" and o.exp.verified]
+        hard_fail = [o for o in hard if o.status == "fail"]
+        found = sum(o.status == "pass" for o in scored)
+        lines.append(
+            f"{q}: hard {len(hard) - len(hard_fail)}/{len(hard)} pass"
+            + (f", scored {found}/{len(scored)} found" if scored else "")
+        )
+        for o in hard_fail:
+            lines.append(f"  FAIL {o.exp.id} ({o.exp.expected} {o.exp.chrom}): {o.observed}")
+    return "\n".join(lines)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("results_dir", type=Path)
+    ap.add_argument("--inventory", type=Path, default=INVENTORY)
+    ap.add_argument("--out", type=Path, default=None,
+                    help="Directory for benchmark_report.tsv and unmatched_calls.tsv [RESULTS_DIR]")
+    args = ap.parse_args(argv)
+
+    inventory = read_inventory(args.inventory)
+    results = read_results(args.results_dir, (e.query for e in inventory))
+    outcomes = [evaluate_one(e, results[e.query]) for e in inventory]
+    out = args.out or args.results_dir
+    out.mkdir(parents=True, exist_ok=True)
+    write_report(outcomes, out / "benchmark_report.tsv")
+    extra = unmatched_calls(inventory, results)
+    with (out / "unmatched_calls.tsv").open("w") as fh:
+        cols = ["contig", "original_name", "assigned_ref_id", "rearrangement_type",
+                "partner_ref_id", "query_start", "query_end", "ref_start", "ref_end",
+                "span_bp", "confidence"]
+        fh.write("query\t" + "\t".join(cols) + "\n")
+        for q, c in extra:
+            fh.write(q + "\t" + "\t".join(c.get(k, "") for k in cols) + "\n")
+    print(summarize(outcomes))
+    print(f"{len(extra)} medium/high calls overlap no inventory row (unmatched_calls.tsv)")
+    return 1 if any(o.status == "fail" and o.exp.check == "hard" for o in outcomes) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

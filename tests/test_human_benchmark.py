@@ -1,0 +1,167 @@
+"""Human-assembly benchmark (benchmarks/human/).
+
+Unit tests of the evaluator run everywhere. The integration test scores a
+finished run of ``benchmarks/human/run_dnadis.sh`` (inputs from
+``fetch_data.sh``): set ``DNADIS_HUMAN_RESULTS`` to its output directory.
+No test downloads data or runs dnadis on the human assemblies.
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+import warnings
+from pathlib import Path
+
+import pytest
+
+_EVAL_PATH = Path(__file__).resolve().parents[1] / "benchmarks" / "human" / "evaluate.py"
+_spec = importlib.util.spec_from_file_location("human_benchmark_evaluate", _EVAL_PATH)
+ev = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = ev  # dataclasses look the module up by name
+_spec.loader.exec_module(ev)
+
+INV_HEADER = ("id\tquery\tchrom\tcoord_system\tstart\tend\ttype\tsize_bp\texpected\t"
+              "check\tverified\tsource\tnotes\n")
+CS_HEADER = "contig\toriginal_name\tclassification\tassigned_ref_id\n"
+RE_HEADER = ("contig\toriginal_name\tassigned_ref_id\trearrangement_type\tpartner_ref_id\t"
+             "query_start\tquery_end\tref_start\tref_end\tspan_bp\tstrand\tconfidence\n")
+CC_HEADER = "ref_id\tassembly\tn_copies\tstate\n"
+
+
+def _write(path: Path, header: str, rows) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(header + "".join("\t".join(map(str, r)) + "\n" for r in rows))
+
+
+def _inv(tmp_path: Path, rows) -> list:
+    p = tmp_path / "inv.tsv"
+    _write(p, INV_HEADER, [list(r) + ["src", ""] for r in rows])
+    return ev.read_inventory(p)
+
+
+@pytest.fixture
+def results(tmp_path: Path) -> Path:
+    res = tmp_path / "res"
+    _write(res / "qa" / "qa.contig_summary.tsv", CS_HEADER, [
+        ("chr8", "chr8", "chrom_assigned", "chr8"),
+        ("chrM", "chrM", "organelle_complete", ""),
+        ("x1", "chr1_KI270706v1_random", "debris", ""),
+        ("x2", "chr1_KI270707v1_random", "chrom_fragment", "chr1"),
+    ])
+    _write(res / "qa" / "qa.rearrangements.tsv", RE_HEADER, [
+        ("chr8", "chr8", "chr8", "inversion", "", 7_000_000, 11_000_000,
+         7_200_000, 11_300_000, 4_000_000, "-", "high"),
+        ("chr8", "chr8", "chr8", "translocation", "chr4", 50_000_000, 50_200_000,
+         1_000_000, 1_200_000, 200_000, "+", "medium"),
+    ])
+    _write(res / "qb" / "qb.contig_summary.tsv", CS_HEADER, [("chr1", "chr1", "chrom_assigned", "chr1")])
+    _write(res / "chromosome_completeness.tsv", CC_HEADER,
+           [(f"chr{i}", "qb", 1, "T2T") for i in range(1, 23)]
+           + [("chrX", "qb", 1, "T2T"), ("chrY", "qb", 0, "absent"),
+              ("chr1", "qa", 2, "gapped")])
+    return res
+
+
+def test_inversion_matched_by_ref_and_query_coords(tmp_path, results):
+    inv = _inv(tmp_path, [
+        ("ref", "qa", "chr8", "ref", 7_370_000, 11_680_000, "inversion", 0, "inversion", "scored", "yes"),
+        ("qry", "qa", "chr8", "query", 7_100_000, 10_900_000, "inversion", 0, "inversion", "scored", "yes"),
+        ("far", "qa", "chr8", "ref", 40_000_000, 41_000_000, "inversion", 0, "inversion", "scored", "yes"),
+        ("other_chr", "qa", "chr9", "ref", 7_370_000, 11_680_000, "inversion", 0, "inversion", "scored", "yes"),
+    ])
+    status = {o.exp.id: o.status for o in ev.evaluate(results, inv)}
+    assert status == {"ref": "pass", "qry": "pass", "far": "fail", "other_chr": "fail"}
+
+
+def test_small_overlap_is_not_a_match(tmp_path, results):
+    # Overlap is measured on the shorter interval: a call inside a larger
+    # expected interval matches; one overlapping by 10% of the shorter does not.
+    inv = _inv(tmp_path, [
+        ("inside", "qa", "chr8", "ref", 1_000_000, 21_000_000, "inversion", 0, "inversion", "scored", "yes"),
+        ("edge", "qa", "chr8", "ref", 10_900_000, 15_000_000, "inversion", 0, "inversion", "scored", "yes"),
+    ])
+    status = {o.exp.id: o.status for o in ev.evaluate(results, inv)}
+    assert status == {"inside": "pass", "edge": "fail"}
+
+
+def test_no_call_region_and_whole_query(tmp_path, results):
+    inv = _inv(tmp_path, [
+        ("quiet", "qa", "chr8", "ref", 20_000_000, 30_000_000, "rdna_model", 0, "no_call", "hard", "yes"),
+        ("noisy", "qa", "chr4", "ref", 1_100_000, 1_150_000, "par", 0, "no_call", "hard", "yes"),
+        ("neg_qa", "qa", "*", "ref", "", "", "negative_control", 0, "no_call", "hard", "yes"),
+        ("neg_qb", "qb", "*", "ref", "", "", "negative_control", 0, "no_call", "hard", "yes"),
+    ])
+    status = {o.exp.id: o.status for o in ev.evaluate(results, inv)}
+    assert status == {"quiet": "pass", "noisy": "fail", "neg_qa": "fail", "neg_qb": "pass"}
+
+
+def test_completeness_and_class(tmp_path, results):
+    inv = _inv(tmp_path, [
+        ("t2t", "qb", "autosomes,chrX", "ref", "", "", "chromosome", 0, "state:T2T", "hard", "yes"),
+        ("noY", "qb", "chrY", "ref", "", "", "absent_chromosome", 0, "state:absent", "hard", "yes"),
+        ("copies", "qa", "chr1", "ref", "", "", "chromosome", 0, "copies:2", "hard", "yes"),
+        ("missing", "qa", "chr2", "ref", "", "", "chromosome", 0, "copies:2", "hard", "yes"),
+        ("mito", "qa", "chrM", "query", "", "", "organelle", 0, "class:organelle_complete", "hard", "yes"),
+        ("randoms", "qa", "chr*_random", "query", "", "", "unplaced", 0, "not_class:chrom_assigned", "hard", "yes"),
+        ("frag", "qa", "chr*_random", "query", "", "", "unplaced", 0, "not_class:chrom_fragment", "info", "yes"),
+        ("doc", "qa", "chr9", "ref", 1, 2, "satellite", 0, "none", "info", "no"),
+    ])
+    out = {o.exp.id: o for o in ev.evaluate(results, inv)}
+    assert {k: o.status for k, o in out.items()} == {
+        "t2t": "pass", "noY": "pass", "copies": "pass", "missing": "fail",
+        "mito": "pass", "randoms": "pass", "frag": "fail", "doc": "not_scored",
+    }
+    assert out["missing"].observed == "chr2=missing"
+
+
+def test_missing_query_fails(tmp_path, results):
+    inv = _inv(tmp_path, [("gone", "qz", "*", "ref", "", "", "negative_control", 0, "no_call", "hard", "yes")])
+    [o] = ev.evaluate(results, inv)
+    assert (o.status, o.observed) == ("fail", "query results missing")
+
+
+def test_cli_writes_report_and_unmatched(tmp_path, results):
+    inv_path = tmp_path / "inv.tsv"
+    _write(inv_path, INV_HEADER, [
+        ("inv8", "qa", "chr8", "ref", 7_370_000, 11_680_000, "inversion", 0, "inversion", "scored", "yes", "s", ""),
+        ("neg", "qb", "*", "ref", "", "", "negative_control", 0, "no_call", "hard", "yes", "s", ""),
+    ])
+    rc = ev.main([str(results), "--inventory", str(inv_path), "--out", str(tmp_path / "o")])
+    assert rc == 0
+    report = (tmp_path / "o" / "benchmark_report.tsv").read_text().splitlines()
+    assert len(report) == 3
+    unmatched = (tmp_path / "o" / "unmatched_calls.tsv").read_text().splitlines()
+    assert len(unmatched) == 2 and "translocation" in unmatched[1]
+
+
+def test_shipped_inventory_parses():
+    inv = ev.read_inventory()
+    assert len({e.id for e in inv}) == len(inv)
+    queries = {e.query for e in inv}
+    assert queries == {"chm13v1.0", "chm13v2.0_noY", "hg002v1.1", "grch38"}
+    for e in inv:
+        assert e.check in ("hard", "scored", "info"), e.id
+        assert e.coord_system in ("ref", "query"), e.id
+        kind = e.expected.split(":", 1)[0]
+        assert kind in ("inversion", "no_call", "state", "copies", "class", "not_class", "none"), e.id
+        if kind in ("inversion",) or (kind == "no_call" and e.chrom != "*"):
+            assert e.start is not None and e.end is not None and e.start < e.end, e.id
+        if e.check != "info":
+            assert e.verified, f"{e.id}: unverified rows must be check=info"
+
+
+@pytest.mark.integration
+def test_human_benchmark_run():
+    res = os.environ.get("DNADIS_HUMAN_RESULTS")
+    if not res:
+        pytest.skip("set DNADIS_HUMAN_RESULTS to a finished benchmarks/human/run_dnadis.sh output")
+    outcomes = ev.evaluate(Path(res))
+    hard_fail = [o for o in outcomes if o.exp.check == "hard" and o.status == "fail"]
+    scored = [o for o in outcomes if o.exp.check == "scored"]
+    if scored:
+        found = sum(o.status == "pass" for o in scored)
+        if found / len(scored) < 0.7:
+            warnings.warn(f"human benchmark: {found}/{len(scored)} scored differences found\n"
+                          + ev.summarize(outcomes))
+    assert not hard_fail, ev.summarize(outcomes)

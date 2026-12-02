@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Download and verify the inputs of the human-assembly benchmark.
+#
+#   benchmarks/human/fetch_data.sh DEST_DIR
+#
+# Reads sources.tsv (next to this script). Each file is downloaded to
+# DEST_DIR/<file>.part (resumed if present), checked against its size and,
+# where one is published, its md5, then renamed into place. A verified file
+# leaves DEST_DIR/<file>.ok holding its size and md5, so reruns skip it.
+# Writes DEST_DIR/assemblies.tsv (FOFN for dnadis --fofn) from the query rows.
+#
+# About 5.5 GB in total.
+set -euo pipefail
+
+if [[ $# -ne 1 ]]; then
+    echo "usage: $0 DEST_DIR" >&2
+    exit 2
+fi
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+sources="$here/sources.tsv"
+dest="$1"
+mkdir -p "$dest"
+dest="$(cd "$dest" && pwd)"
+
+file_size() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1"; }
+file_md5() {
+    if command -v md5sum >/dev/null; then md5sum "$1" | cut -d' ' -f1
+    else md5 -q "$1"; fi
+}
+
+fetch() {
+    local file="$1" url="$2" md5="$3" size="$4"
+    local out="$dest/$file" ok="$dest/$file.ok"
+    if [[ -s "$out" && -s "$ok" ]] && [[ "$(cut -f1 "$ok")" == "$(file_size "$out")" ]]; then
+        echo "[done] $file (verified earlier)"
+        return 0
+    fi
+    rm -f "$ok"
+    if [[ -s "$out" ]]; then
+        mv "$out" "$out.part"   # unverified: check (and resume) it below
+    fi
+    local got
+    got="$(file_size "$out.part" 2>/dev/null || echo 0)"
+    if [[ "$got" -lt "$size" ]]; then
+        echo "[info] downloading $file"
+        curl -fL --retry 5 --retry-delay 10 -C - -o "$out.part" "$url"
+    fi
+    got="$(file_size "$out.part")"
+    if [[ "$got" != "$size" ]]; then
+        echo "[error] $file: $got bytes, expected $size; delete $out.part and rerun" >&2
+        return 1
+    fi
+    local sum
+    sum="$(file_md5 "$out.part")"
+    if [[ "$md5" != "-" && "$sum" != "$md5" ]]; then
+        echo "[error] $file: md5 $sum, expected $md5; delete $out.part and rerun" >&2
+        return 1
+    fi
+    mv "$out.part" "$out"
+    printf '%s\t%s\n' "$size" "$sum" > "$ok"
+    echo "[done] $file ($size bytes, md5 $sum)"
+}
+
+fofn="$dest/assemblies.tsv.part"
+printf 'path\tname\n' > "$fofn"
+failed=0
+while IFS=$'\t' read -r name role file url md5 size _desc; do
+    [[ -z "$name" || "$name" == \#* || "$name" == "name" ]] && continue
+    if ! fetch "$file" "$url" "$md5" "$size"; then
+        failed=1
+        continue
+    fi
+    case "$role" in
+        reference) ln -sfn "$file" "$dest/reference.fa.gz" ;;
+        query) printf '%s\t%s\n' "$dest/$file" "$name" >> "$fofn" ;;
+    esac
+done < "$sources"
+
+if [[ "$failed" -ne 0 ]]; then
+    rm -f "$fofn"
+    echo "[error] some downloads failed; rerun to resume" >&2
+    exit 1
+fi
+mv "$fofn" "$dest/assemblies.tsv"
+[[ -e "$dest/reference.fa.gz" ]] && echo "[done] reference: $dest/reference.fa.gz"
+echo "[done] queries:   $dest/assemblies.tsv"
