@@ -684,7 +684,9 @@ def _run_alignments(
 
     With a SLURM executor (``cluster_config.enabled``), each alignment is a
     job sized on the sister's chromosome FASTA.  A sister whose alignment
-    fails is logged and left out of the result.
+    fails is logged and left out of the result; when every alignment fails
+    (no minimap2, say), RuntimeError is raised, since calls without any
+    sister would read as no sister holding the chromosomes.
     """
     if executor is not None and cluster_config is not None and cluster_config.enabled:
         from dnadis.utils.resource_estimation import estimate_sister_alignment_resources
@@ -705,11 +707,15 @@ def _run_alignments(
 
 def _collect(futs) -> Dict[str, Path]:
     out: Dict[str, Path] = {}
+    errors = []
     for name in sorted(futs):
         try:
             out[name] = futs[name].result()
         except Exception as e:
             logger.warning(f"Alignment to sister {name} failed; it is left out: {e}")
+            errors.append(e)
+    if futs and not out:
+        raise RuntimeError(f"every sister alignment failed (first error: {errors[0]})")
     return out
 
 
@@ -960,6 +966,17 @@ def identify(
             except Exception as e:
                 logger.warning(f"{name}: cannot open {inputs.bams[name]}; calls without "
                                f"reads: {e}")
+        if bam is not None:
+            # reads aligned to another assembly can share contig names
+            # (hifiasm ptg000001l...); its lengths tell them apart
+            wrong = sorted({j.contig for j in js if j.contig in bam.references
+                            and bam.get_reference_length(j.contig) != j.contig_len})
+            if wrong:
+                logger.warning(f"{name}: {inputs.bams[name]} was not aligned to this "
+                               f"assembly ({', '.join(wrong[:3])}: other lengths); "
+                               f"calls without reads")
+                bam.close()
+                bam = None
         calls = []
         for j in js:
             key = (name, j.junction_id)

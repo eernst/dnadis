@@ -41,14 +41,21 @@ dnadis_name_cols <- c(
 
 # read_tsv() for dnadis outputs: name columns (dnadis_name_cols) present in
 # the file are read as character unless `col_types` already sets them; the
-# remaining columns follow `col_types` (default: guessed).
+# remaining columns follow `col_types` (default: guessed).  The misjoin_*
+# columns of rearrangements.tsv are character too: per-break values are
+# ";"-separated lists in one file and single numbers in another.  They and
+# junction_pos are filled on fusion rows only, which can lie beyond the rows
+# readr guesses types from, so junction_pos is read as double.
 read_dnadis_tsv <- function(path, col_types = NULL, ...) {
   header <- names(readr::read_tsv(path, n_max = 0, show_col_types = FALSE,
                                   col_types = readr::cols(.default = readr::col_character()),
                                   ...))
   spec <- if (is.null(col_types)) readr::cols(.default = readr::col_guess()) else col_types
-  for (nm in intersect(header, dnadis_name_cols)) {
+  for (nm in union(intersect(header, dnadis_name_cols), grep("^misjoin_", header, value = TRUE))) {
     if (is.null(spec$cols[[nm]])) spec$cols[[nm]] <- readr::col_character()
+  }
+  if ("junction_pos" %in% header && is.null(spec$cols[["junction_pos"]])) {
+    spec$cols[["junction_pos"]] <- readr::col_double()
   }
   readr::read_tsv(path, col_types = spec, show_col_types = FALSE, ...)
 }

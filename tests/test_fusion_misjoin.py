@@ -240,3 +240,47 @@ def test_contigs_filter_keeps_partner_junctions_and_unreadable_bam(tmp_path):
     assert set(by_contig) == {"ptgX", "ptgY"}
     assert by_contig["ptgX"].partner == by_contig["ptgY"].junction.junction_id
     assert by_contig["ptgX"].call == "reference_only"
+
+
+def test_every_failed_sister_alignment_raises(tmp_path, monkeypatch):
+    # no sister at all would read as reference_only; the pass leaves the
+    # columns empty instead
+    def align(query, target, paf, threads, copies):
+        raise RuntimeError("Neither mm2plus nor minimap2 found in PATH")
+
+    monkeypatch.setattr(sis, "align_sister", align)
+    sisters = {n: SimpleNamespace(chrs_fasta=tmp_path / f"{n}.fa") for n in ("s1", "s2")}
+    plan = [(n, tmp_path / "q.fa", tmp_path / f"{n}.paf.gz") for n in sisters]
+    with pytest.raises(RuntimeError, match="every sister alignment failed"):
+        idf._run_alignments(plan, sisters, 2, 1, copies=False)
+    assert idf._run_alignments([], sisters, 2, 1, copies=False) == {}
+
+
+@pytest.mark.parametrize("bam_len, used", [(400_000, True), (399_000, False)])
+def test_bam_of_another_assembly_is_not_used(tmp_path, bam_len, used):
+    pysam = pytest.importorskip("pysam")
+    rng = random.Random(5)
+    root = tmp_path / "out"
+    blocks = [
+        blk("ptgX", "chr1A", "+", 0, 190_000, 0, 190_000, length=400_000),
+        blk("ptgX", "chr2A", "+", 210_000, 400_000, 210_000, 400_000, length=400_000),
+    ]
+    _write_assembly(root, "tgt", {"chr1A_f1": _rand(400_000, rng)}, [
+        {"contig": "chr1A_f1", "original_name": "ptgX", "classification": "chrom_assigned",
+         "assigned_subgenome": "A", "length": 400_000, "reversed": "no"}], blocks)
+    # same contig name; a different length means another assembly's contig
+    bam = tmp_path / "reads.bam"
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "ptgX", "LN": bam_len}]}
+    with pysam.AlignmentFile(str(bam), "wb", header=header) as out:
+        a = pysam.AlignedSegment()
+        a.query_name, a.query_sequence = "r1", "A" * 30_000
+        a.reference_id, a.reference_start = 0, 185_000
+        a.cigartuples, a.mapping_quality = [(0, 30_000)], 60
+        out.write(a)
+    pysam.index(str(bam))
+    inputs = idf.IdentifyInputs(targets=sis.discover_assemblies(root), sisters={},
+                                bams={"tgt": bam})
+    calls = idf.identify(inputs, tmp_path / "work", idf.IdentifyParams(), threads=1,
+                         use_sisters=False)
+    (jc,) = calls["tgt"]
+    assert bool(jc.reads) is used
