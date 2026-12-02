@@ -1284,8 +1284,7 @@ def test_reciprocal_exchange_is_not_a_fusion():
         query_lengths={"A": 48_000_000, "B": 32_000_000},
         synteny_mode="nucleotide",
     )
-    assert sorted((c.contig, c.rearrangement_type) for c in calls
-                  if c.rearrangement_type != "fission") == [
+    assert sorted((c.contig, c.rearrangement_type) for c in calls) == [
         ("A", "reciprocal_translocation"), ("B", "reciprocal_translocation"),
     ]
 
@@ -1330,3 +1329,17 @@ def test_overlap_of_a_sparse_side_does_not_count_past_the_junction():
     calls = _fusions(rows, "chr1", L,
                      ref_lengths={"chr1": L, "chr2": 30_000_000})
     assert [c.partner_ref_id for c in calls] == ["chr2"]
+
+
+def test_chromosome_in_two_contigs_is_not_a_call():
+    """A chromosome assembled in two pieces is the `split` contiguity state,
+    not a rearrangement."""
+    rows = (_side("A", 20_000_000, "chr1", 0, 20_000_000, 0, 20_000_000)
+            + _side("B", 20_000_000, "chr1", 0, 20_000_000,
+                    20_000_000, 40_000_000, chain_id=10))
+    assert detect_rearrangements(
+        macro_block_rows=rows, best_ref={"A": "chr1", "B": "chr1"},
+        ref_lengths={"chr1": _CHR_LEN},
+        query_lengths={"A": 20_000_000, "B": 20_000_000},
+        synteny_mode="nucleotide",
+    ) == []
