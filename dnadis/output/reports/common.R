@@ -461,3 +461,34 @@ setup_subgenomes <- function(ref_lengths) {
     col_light = col_light
   )
 }
+
+# IQ-TREE command recorded next to a species-tree treefile (<prefix>.cmd), as
+# whitespace-separated tokens; NULL when there is no record.
+iqtree_cmd_tokens <- function(treefile) {
+  cmd <- sub("\\.treefile$", ".cmd", treefile)
+  if (!nzchar(treefile) || !file.exists(cmd)) return(NULL)
+  strsplit(trimws(paste(readLines(cmd, warn = FALSE), collapse = " ")), "\\s+")[[1]]
+}
+
+# Branch supports in the treefile's node labels, in Newick order ("SH-aLRT",
+# "UFBoot"). With no command record, both are assumed (the default run).
+iqtree_support_kinds <- function(tokens) {
+  if (is.null(tokens)) return(c("SH-aLRT", "UFBoot"))
+  kinds <- character(0)
+  if ("--alrt" %in% tokens) kinds <- c(kinds, "SH-aLRT")
+  if (any(c("-B", "--ufboot") %in% tokens) && !("--fast" %in% tokens)) kinds <- c(kinds, "UFBoot")
+  kinds
+}
+
+# Blank node labels whose supports are all at or above the strong-support
+# thresholds (SH-aLRT >= 80, UFBoot >= 95). Labels without one number per
+# support kind are kept.
+hide_strong_supports <- function(labels, kinds) {
+  thr <- c("SH-aLRT" = 80, "UFBoot" = 95)[kinds]
+  vapply(labels, function(lbl) {
+    if (is.na(lbl) || lbl == "" || length(kinds) == 0) return(lbl)
+    parts <- suppressWarnings(as.numeric(strsplit(lbl, "/", fixed = TRUE)[[1]]))
+    if (length(parts) != length(kinds) || anyNA(parts)) return(lbl)
+    if (all(parts >= thr)) "" else lbl
+  }, character(1), USE.NAMES = FALSE)
+}

@@ -592,11 +592,13 @@ def run_iqtree(
     models: str = "LG,WAG,JTT",
     outgroup: Optional[str] = None,
     err_path: Optional[Path] = None,
+    model: Optional[str] = None,
+    fast: bool = False,
 ) -> bool:
     """Run IQ-TREE on a concatenated protein supermatrix.
 
     The output Newick is at ``{prefix}.treefile``; branch support values are
-    ``SH-aLRT/UFBoot`` (in that order in the newick).
+    ``SH-aLRT/UFBoot`` (in that order in the newick), or the one that was run.
 
     Args:
         supermatrix: Concatenated alignment FASTA.
@@ -605,9 +607,14 @@ def run_iqtree(
         max_mem_gb: Peak memory cap in GB passed to ``--mem``.
         bootstrap: Ultrafast bootstrap replicates (``-B``); 0 disables.
         alrt: SH-aLRT replicates (``--alrt``); 0 disables.
-        models: Comma-separated model set passed to ``--mset``.
+        models: Comma-separated model set passed to ``--mset`` (ModelFinder).
         outgroup: Taxon name(s) for ``-o`` (comma-separated for multiple); None = unrooted.
         err_path: Path for stderr.
+        model: Substitution model passed to ``-m`` (e.g. ``JTT+F+I+R5``); skips
+            ModelFinder, and *models* is not used.
+        fast: Pass ``--fast`` (NNI-only search from two starting trees).
+            IQ-TREE does not run ultrafast bootstrap with ``--fast``, so
+            *bootstrap* is not used.
 
     Returns:
         True on success, False otherwise.
@@ -620,6 +627,8 @@ def run_iqtree(
     treefile = Path(f"{prefix}.treefile")
 
     validate_extra_args(models, arg_name="iqtree models")
+    if model is not None:
+        validate_extra_args(model, arg_name="iqtree model")
     if outgroup is not None:
         validate_extra_args(outgroup, arg_name="iqtree outgroup")
 
@@ -629,10 +638,12 @@ def run_iqtree(
         "--prefix", str(prefix),
         "-T", str(threads),
         "--redo",
-        "--mset", models,
+        *(["-m", model] if model else ["--mset", models]),
         "--mem", f"{max_mem_gb}G",
     ]
-    if bootstrap and bootstrap > 0:
+    if fast:
+        cmd.append("--fast")
+    elif bootstrap and bootstrap > 0:
         cmd.extend(["-B", str(bootstrap)])
     if alrt and alrt > 0:
         cmd.extend(["--alrt", str(alrt)])
