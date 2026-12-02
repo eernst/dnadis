@@ -22,7 +22,8 @@ repository; the data (about 5.5 GB) are downloaded and checksummed by
 benchmarks/human/fetch_data.sh DATA_DIR
 ```
 
-Downloads resume, and verified files are skipped on reruns. Writes
+Downloads resume, and files verified against the current `sources.tsv`
+size and md5 are skipped on reruns. Writes
 `DATA_DIR/reference.fa.gz` and `DATA_DIR/assemblies.tsv` (the `--fofn`).
 
 ```bash
@@ -43,9 +44,10 @@ DNADIS_HUMAN_RESULTS=OUT_DIR pytest -m integration tests/test_human_benchmark.py
 inventory row: pass / fail / not_scored, with what dnadis reported) and
 `OUT_DIR/unmatched_calls.tsv` (medium/high rearrangement calls that match no
 expected inversion, i.e. candidate false positives, including calls inside
-documented but unscored regions). It exits non-zero when a
-`hard` row fails; the integration test asserts the same and warns when
-fewer than 70% of the `scored` rows are found.
+documented but unscored regions). It prints recall per query and
+expectation kind (`inversion 15/23`) and exits non-zero when a `hard` row
+fails; the integration test asserts the same and warns when a query finds
+fewer than 70% of its `scored` inversions.
 
 ## The inventory
 
@@ -96,8 +98,9 @@ give both GRCh38 and CHM13 coordinates) are compared with
 `coord_system=query` rows with the query sequence of that name
 (`original_name`).
 
-A call matches an `inversion` row when the two intervals overlap by at least
-half of each (reciprocal overlap), so neither a small call inside a large
+A `medium` or `high` call matches an `inversion` row when the two intervals
+overlap by at least half of each (reciprocal overlap; `low` calls count
+neither as found nor as unmatched), so neither a small call inside a large
 expected inversion nor a chromosome-wide call over a small one counts.
 Translocation and fusion calls carry reference coordinates on their partner
 chromosome, and are compared on it.

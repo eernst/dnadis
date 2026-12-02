@@ -76,8 +76,8 @@ def test_inversion_matched_by_ref_and_query_coords(tmp_path, results):
 
 def test_overlap_is_reciprocal(tmp_path, results):
     # The 4.1 Mb call (ref chr8:7.2-11.3 Mb) lies inside a 20 Mb expected
-    # interval: it covers half of the call but a fifth of the interval, so it
-    # does not match. Nor does one overlapping by 10%.
+    # interval: the overlap is all of the call but a fifth of the interval, so
+    # it does not match. Nor does an interval overlapping the call by 10%.
     inv = _inv(tmp_path, [
         ("inside", "qa", "chr8", "ref", 1_000_000, 21_000_000, "inversion", 0, "inversion", "scored", "yes"),
         ("edge", "qa", "chr8", "ref", 10_900_000, 15_000_000, "inversion", 0, "inversion", "scored", "yes"),
@@ -85,6 +85,45 @@ def test_overlap_is_reciprocal(tmp_path, results):
     ])
     status = {o.exp.id: o.status for o in ev.evaluate(results, inv)}
     assert status == {"inside": "fail", "edge": "fail", "small": "fail"}
+
+
+def test_low_inversion_call_does_not_match(tmp_path, results):
+    """Recall counts only medium/high calls, like the false-positive list."""
+    rearr = results / "qa" / "qa.rearrangements.tsv"
+    rearr.write_text(rearr.read_text().replace("\thigh\n", "\tlow\n"))
+    inv = _inv(tmp_path, [
+        ("ref", "qa", "chr8", "ref", 7_370_000, 11_680_000, "inversion", 0, "inversion", "scored", "yes"),
+    ])
+    [o] = ev.evaluate(results, inv)
+    assert o.status == "fail"
+
+
+def test_newest_completeness_table_is_read(tmp_path, results, capsys):
+    """An older table from another comparison name sorts first by name but
+    is not read; the choice is reported."""
+    old = results / "alt_chromosome_completeness.tsv"
+    _write(old, CC_HEADER, [("chr1", "qa", 1, "single")])
+    os.utime(old, (1, 1))
+    inv = _inv(tmp_path, [("copies", "qa", "chr1", "ref", "", "", "chromosome", 0, "copies:2", "hard", "yes")])
+    [o] = ev.evaluate(results, inv)
+    assert o.status == "pass"
+    assert "comparison_chromosome_completeness.tsv" in capsys.readouterr().err
+
+
+def test_report_keeps_zero_start_and_recall_by_kind(tmp_path, results):
+    inv = _inv(tmp_path, [
+        ("par", "qa", "chr8", "ref", 0, 1_000, "par", 0, "no_call", "info", "yes"),
+        ("inv8", "qa", "chr8", "ref", 7_370_000, 11_680_000, "inversion", 0, "inversion", "scored", "yes"),
+        ("far", "qa", "chr8", "ref", 40_000_000, 41_000_000, "inversion", 0, "inversion", "scored", "yes"),
+        ("mito", "qa", "chrM", "query", "", "", "organelle", 0, "class:organelle_complete", "scored", "yes"),
+    ])
+    outcomes = ev.evaluate(results, inv)
+    ev.write_report(outcomes, tmp_path / "r.tsv")
+    par = (tmp_path / "r.tsv").read_text().splitlines()[1].split("\t")
+    assert par[3:5] == ["0", "1000"]
+    assert ev.recall(outcomes) == {"qa": (1, 2)}
+    assert ev.recall(outcomes, "class") == {"qa": (1, 1)}
+    assert "scored found: class 1/1, inversion 1/2" in ev.summarize(outcomes)
 
 
 def test_translocation_coords_are_on_the_partner(tmp_path, results):
@@ -182,10 +221,8 @@ def test_human_benchmark_run():
         pytest.skip("set DNADIS_HUMAN_RESULTS to a finished benchmarks/human/run_dnadis.sh output")
     outcomes = ev.evaluate(Path(res))
     hard_fail = [o for o in outcomes if o.exp.check == "hard" and o.status == "fail"]
-    scored = [o for o in outcomes if o.exp.check == "scored"]
-    if scored:
-        found = sum(o.status == "pass" for o in scored)
-        if found / len(scored) < 0.7:
-            warnings.warn(f"human benchmark: {found}/{len(scored)} scored differences found\n"
+    for query, (found, total) in ev.recall(outcomes, "inversion").items():
+        if found / total < 0.7:
+            warnings.warn(f"human benchmark: {query}: {found}/{total} scored inversions found\n"
                           + ev.summarize(outcomes))
     assert not hard_fail, ev.summarize(outcomes)

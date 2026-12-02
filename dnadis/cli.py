@@ -1267,10 +1267,17 @@ def run_assembly(
         synteny_mode=args.synteny_mode,
     )
     rearrangements_tsv: Optional[Path] = None
+    rearrangements_path = Path(str(outprefix) + ".rearrangements.tsv")
     if rearrangement_calls:
-        rearrangements_tsv = Path(str(outprefix) + ".rearrangements.tsv")
+        rearrangements_tsv = rearrangements_path
         write_rearrangements_tsv(rearrangements_tsv, rearrangement_calls)
         logger.done(f"Rearrangements:    {rearrangements_tsv}")
+    elif rearrangements_path.exists():
+        # No calls: a file left by an earlier run at this prefix would be
+        # read as this run's calls.
+        rearrangements_path.unlink()
+        logger.info(f"No rearrangement calls; removed {rearrangements_path} "
+                    "from an earlier run")
 
     # --- Phase 13: Read depth analysis (optional) ---
     depth_stats: Dict[str, 'DepthStats'] = {}

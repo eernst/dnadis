@@ -7,7 +7,7 @@
 # DEST_DIR/<file>.part (resumed if present), checked against its size and,
 # where one is published, its md5, then renamed into place. A verified file
 # leaves DEST_DIR/<file>.ok holding its size, md5 and mtime, so reruns skip
-# it while it is unchanged.
+# it while it is unchanged and sources.tsv still gives that size and md5.
 # Writes DEST_DIR/assemblies.tsv (FOFN for dnadis --fofn) from the query rows.
 #
 # About 5.5 GB in total.
@@ -34,12 +34,16 @@ file_md5() {
 fetch() {
     local file="$1" url="$2" md5="$3" size="$4"
     local out="$dest/$file" ok="$dest/$file.ok"
-    # Verified earlier and untouched since (same size and mtime); otherwise
-    # check it again.
-    if [[ -s "$out" && -s "$ok" ]] \
-        && [[ "$(cut -f1,3 "$ok")" == "$(file_size "$out")"$'\t'"$(file_mtime "$out")" ]]; then
-        echo "[done] $file (verified earlier)"
-        return 0
+    # Verified earlier against this size and md5, and untouched since (same
+    # size and mtime); otherwise check it again.
+    if [[ -s "$out" && -s "$ok" ]]; then
+        local ok_size ok_md5 ok_mtime
+        IFS=$'\t' read -r ok_size ok_md5 ok_mtime < "$ok" || true
+        if [[ "$ok_size" == "$size" && ( "$md5" == "-" || "$ok_md5" == "$md5" ) \
+              && "$ok_size" == "$(file_size "$out")" && "$ok_mtime" == "$(file_mtime "$out")" ]]; then
+            echo "[done] $file (verified earlier)"
+            return 0
+        fi
     fi
     rm -f "$ok"
     if [[ -s "$out" ]]; then
@@ -49,7 +53,11 @@ fetch() {
     got="$(file_size "$out.part" 2>/dev/null || echo 0)"
     if [[ "$got" -lt "$size" ]]; then
         echo "[info] downloading $file"
-        curl -fL --retry 5 --retry-delay 10 -C - -o "$out.part" "$url"
+        # fetch runs as an `if` condition, where set -e does not apply.
+        if ! curl -fL --retry 5 --retry-delay 10 -C - -o "$out.part" "$url"; then
+            echo "[error] $file: download interrupted; rerun to resume it" >&2
+            return 1
+        fi
     fi
     got="$(file_size "$out.part")"
     if [[ "$got" != "$size" ]]; then
@@ -70,7 +78,7 @@ fetch() {
 fofn="$dest/assemblies.tsv.part"
 printf 'path\tname\n' > "$fofn"
 failed=0
-while IFS=$'\t' read -r name role file url md5 size _desc; do
+while IFS=$'\t' read -r name role file url md5 size _desc || [[ -n "${name:-}" ]]; do
     [[ -z "$name" || "$name" == \#* || "$name" == "name" ]] && continue
     if ! fetch "$file" "$url" "$md5" "$size"; then
         failed=1

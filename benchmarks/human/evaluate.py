@@ -11,7 +11,8 @@ when there are calls) and ``comparison_chromosome_completeness.tsv``.
 Each inventory row names one expectation (``expected``):
 
 ``inversion``
-    A ``rearrangements.tsv`` row of type ``inversion`` on ``chrom`` whose
+    A ``medium``/``high`` ``rearrangements.tsv`` row of type ``inversion``
+    on ``chrom`` whose
     interval and the expected one overlap by at least ``MIN_OVERLAP`` of
     each (reciprocal overlap). ``coord_system=ref`` compares
     ``ref_start/ref_end`` on the call's reference (the partner for
@@ -33,8 +34,8 @@ Each inventory row names one expectation (``expected``):
     Documented, not expected to be visible to dnadis (``detectable=no``).
 
 ``check`` decides what a miss means: ``hard`` rows must pass (the
-integration test asserts them), ``scored`` rows count towards recall,
-``info`` rows are reported only.
+integration test asserts them), ``scored`` rows count towards recall
+(reported per expectation kind), ``info`` rows are reported only.
 
 Writes ``benchmark_report.tsv`` (one row per inventory row) and
 ``unmatched_calls.tsv`` (medium/high rearrangement calls that match no
@@ -113,10 +114,20 @@ def read_inventory(path: Path = INVENTORY) -> List[Expectation]:
     return out
 
 
+def _completeness_path(results_dir: Path) -> Optional[Path]:
+    """``<comparison>_chromosome_completeness.tsv`` (``comparison_`` by
+    default); the newest one, with a warning, when there are several."""
+    paths = sorted(results_dir.glob("*chromosome_completeness.tsv"),
+                   key=lambda p: (p.stat().st_mtime, p.name))
+    if len(paths) > 1:
+        print(f"[warn] {len(paths)} chromosome completeness tables in {results_dir}; "
+              f"using the newest, {paths[-1].name}", file=sys.stderr)
+    return paths[-1] if paths else None
+
+
 def read_results(results_dir: Path, queries: Iterable[str]) -> Dict[str, QueryResults]:
-    # Named <comparison>_chromosome_completeness.tsv (``comparison_`` by default).
-    found_paths = sorted(results_dir.glob("*chromosome_completeness.tsv"))
-    completeness = _read_tsv(found_paths[0]) if found_paths else []
+    cc_path = _completeness_path(results_dir)
+    completeness = _read_tsv(cc_path) if cc_path else []
     out: Dict[str, QueryResults] = {}
     for q in sorted(set(queries)):
         qr = QueryResults()
@@ -236,7 +247,8 @@ def evaluate_one(exp: Expectation, qr: QueryResults) -> Outcome:
         return Outcome(exp, "fail", "query results missing")
     kind = exp.expected.split(":", 1)[0]
     if kind == "inversion":
-        hits = _calls_overlapping(qr, exp, MIN_OVERLAP, types=("inversion",))
+        hits = _calls_overlapping(qr, exp, MIN_OVERLAP, types=("inversion",),
+                                  confidences=CALL_CONFIDENCES)
         return Outcome(exp, "pass" if hits else "fail", _describe(hits))
     if kind == "no_call":
         hits = _calls_overlapping(qr, exp, 0.0, confidences=CALL_CONFIDENCES)
@@ -282,22 +294,43 @@ def write_report(outcomes: List[Outcome], path: Path) -> None:
                     "check", "verified", "status", "observed"])
         for o in outcomes:
             e = o.exp
-            w.writerow([e.id, e.query, e.chrom, e.start or "", e.end or "", e.type,
+            w.writerow([e.id, e.query, e.chrom,
+                        "" if e.start is None else e.start,
+                        "" if e.end is None else e.end, e.type,
                         e.expected, e.check, "yes" if e.verified else "no",
                         o.status, o.observed])
 
 
+def expectation_kind(exp: Expectation) -> str:
+    """``inversion``, ``no_call``, ``state``, ``copies``, ``class``, ..."""
+    return exp.expected.split(":", 1)[0]
+
+
+def recall(outcomes: List[Outcome], kind: str = "inversion") -> Dict[str, Tuple[int, int]]:
+    """Per query, (found, total) over the verified ``scored`` rows of one
+    expectation kind."""
+    out: Dict[str, Tuple[int, int]] = {}
+    for o in outcomes:
+        if o.exp.check != "scored" or not o.exp.verified or expectation_kind(o.exp) != kind:
+            continue
+        found, total = out.get(o.exp.query, (0, 0))
+        out[o.exp.query] = (found + (o.status == "pass"), total + 1)
+    return out
+
+
 def summarize(outcomes: List[Outcome]) -> str:
     lines = []
+    kinds = sorted({expectation_kind(o.exp) for o in outcomes if o.exp.check == "scored"})
+    by_kind = {k: recall(outcomes, k) for k in kinds}
     for q in sorted({o.exp.query for o in outcomes}):
         mine = [o for o in outcomes if o.exp.query == q]
         hard = [o for o in mine if o.exp.check == "hard"]
-        scored = [o for o in mine if o.exp.check == "scored" and o.exp.verified]
         hard_fail = [o for o in hard if o.status == "fail"]
-        found = sum(o.status == "pass" for o in scored)
+        scored = [f"{k} {by_kind[k][q][0]}/{by_kind[k][q][1]}"
+                  for k in kinds if q in by_kind[k]]
         lines.append(
             f"{q}: hard {len(hard) - len(hard_fail)}/{len(hard)} pass"
-            + (f", scored {found}/{len(scored)} found" if scored else "")
+            + (f"; scored found: {', '.join(scored)}" if scored else "")
         )
         for o in hard_fail:
             lines.append(f"  FAIL {o.exp.id} ({o.exp.expected} {o.exp.chrom}): {o.observed}")
