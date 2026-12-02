@@ -1166,3 +1166,14 @@ def test_scattered_short_side_is_not_chromosome_scale():
                                union_bp=20_000, n_segments=1, gene_count=0,
                                ref_start=r0, ref_end=r1))
     assert _fusions(rows, "chr1", 20_060_000) == []
+
+
+def test_side_stretched_by_a_larger_reference_is_kept():
+    """A reference chromosome three times the size of the assembly's: the
+    partner side spans 30 Mb of reference over 10 Mb of contig."""
+    rows = (_side("ctg", 20_000_000, "chr1", 0, 10_000_000, 0, 30_000_000)
+            + _side("ctg", 20_000_000, "chr2", 10_000_000, 20_000_000,
+                    30_000_000, 0, chain_id=20))
+    calls = _fusions(rows, "chr1", 20_000_000)
+    assert len(calls) == 1
+    assert calls[0].confidence == "high"

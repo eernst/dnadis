@@ -92,9 +92,16 @@ _FUSION_CHROM_SCALE_FRAC = 0.50
 _FUSION_REF_END_FRAC = 0.05
 # A side is one collinear segment only when the reference distance between
 # its two end positions is at most this multiple of its extent on the
-# contig.  Sides of the called fusions have 0.74-1.41; a 60 kb side of
-# scattered blocks whose ends lay 17 Mb apart on the reference had ~99.
-_FUSION_MAX_REF_STRETCH = 2.0
+# contig.  The ratio follows the chromosome-size ratio between reference and
+# assembly, not divergence: a chromosome contig's own side has a median of
+# 0.7-1.0 per assembly against references of its own species, section or
+# genus, and 2.1-2.3 for an assembly from another genus whose chromosomes
+# are about half the reference's size (own sides up to 3.1, and fusion
+# sides up to 2.5).  The one fusion side of scattered blocks in these sets,
+# 60 kb of contig whose ends lie 17 Mb apart on the reference, had ~99.
+# A fixed limit covers references with chromosomes up to about three times
+# the assembly's.
+_FUSION_MAX_REF_STRETCH = 5.0
 # Fraction of a side's aligned bp, nearest one of its ends, whose weighted
 # median reference position is taken as the reference position at that end.
 # Repeat-copy blocks inside a side align anywhere on the chromosome, so the

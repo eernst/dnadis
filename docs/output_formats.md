@@ -407,7 +407,7 @@ A translocation run must cover ≥ 50 kb of the contig with ≥ 10 kb aligned (`
   - chromosome-scale: the reference positions at its two ends lie ≥ half the chromosome apart;
   - joins at a chromosome end: the reference position at the junction lies within 5% of the chromosome's length of one end, nearer to that end than the side's outer end is.
   - Each position is the weighted median over the blocks holding the 10% of the side's aligned bp nearest that end, since repeat copies inside a side align anywhere on the chromosome.
-  - The reference distance between a side's two end positions may be at most twice its extent on the contig; scattered blocks whose ends lie far apart on the reference are not one segment.
+  - The reference distance between a side's two end positions may be at most five times its extent on the contig; scattered blocks whose ends lie far apart on the reference are not one segment. The ratio follows the chromosome-size ratio between reference and assembly (about 1 within a genus, 2–3 against a reference from another genus with chromosomes about twice as large).
   - A side that meets neither test joins the other inside its chromosome, as an exchange of segments does. The translocation calls report those.
 - A fusion call replaces the contig's translocation calls to the partner whose run has at least half of its extent inside the partner's side, when the fusion is at least as confident. A more confident run (a `medium` call beside a `low` fusion) is kept, with `partner side of a low-confidence fusion` in `evidence`.
 
