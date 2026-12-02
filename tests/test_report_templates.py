@@ -128,7 +128,8 @@ cat("OK\\n")
 
 
 def _contiguity_cases():
-    """(ref_id, [(contig, ref_copy, has_5p, has_3p, n_gaps), ...]) for each state rule."""
+    """(ref_id, [(contig, ref_copy, has_5p, has_3p, n_gaps[, ref_piece]), ...])
+    for each state rule."""
     return [
         ("chr1", [("t2t", 1, True, True, 0)]),
         ("chr2", [("one", 1, True, False, 0)]),
@@ -144,6 +145,15 @@ def _contiguity_cases():
         ("chr9", [("gap_single", 1, True, False, 2)]),
         ("chr10", [("t2t10", 1, True, True, 0), ("gapped10", 2, True, True, 1)]),
         ("chr11", [("gapped11", 1, True, True, 1), ("one11", 2, False, False, 0)]),
+        # Fission copies: pieces with telomeres at both ends are complete
+        # (T2T, gapped when a piece has gaps); a fission copy with a further
+        # telomere-less piece is split.  A homeolog beside it is another copy.
+        ("chr12", [("p1", 1, True, True, 0, 1), ("p2", 1, True, True, 0, 2)]),
+        ("chr13", [("p1", 1, True, True, 0, 1), ("p2", 1, True, True, 2, 2)]),
+        ("chr14", [("p1", 1, True, True, 0, 1), ("p2", 1, True, True, 0, 2),
+                   ("frag", 1, False, False, 0)]),
+        ("chr15", [("p1", 1, True, True, 0, 1), ("p2", 1, True, True, 0, 2),
+                   ("h", 2, True, True, 0)]),
     ]
 
 
@@ -155,11 +165,12 @@ def test_contiguity_state_python_and_r_agree(tmp_path):
     from dnadis.output.comparison import _chrom_contiguity_state
 
     rows = ["contig\toriginal_name\tclassification\tassigned_ref_id\tlength\t"
-            "ref_copy\thas_5p_telomere\thas_3p_telomere\tn_gaps"]
+            "ref_copy\tref_piece\thas_5p_telomere\thas_3p_telomere\tn_gaps"]
     expected = {}
     for ref_id, contigs in _contiguity_cases():
         clfs = []
-        for name, copy, t5, t3, gaps in contigs:
+        for name, copy, t5, t3, gaps, *piece in contigs:
+            piece = piece[0] if piece else None
             name = f"{ref_id}_{name}"
             c = ContigClassification(
                 original_name=name, new_name=name, classification="chrom_assigned",
@@ -167,11 +178,12 @@ def test_contiguity_state_python_and_r_agree(tmp_path):
                 assigned_ref_id=ref_id, ref_gene_proportion=None, contig_len=1_000_000,
             )
             c.ref_copy, c.has_5p_telomere, c.has_3p_telomere = copy, t5, t3
-            c.n_gaps = gaps
+            c.n_gaps, c.ref_piece = gaps, piece
             clfs.append(c)
             yn = lambda v: "yes" if v else "no"
             rows.append(f"{name}\t{name}\tchrom_assigned\t{ref_id}\t1000000\t"
-                        f"{'' if copy is None else copy}\t{yn(t5)}\t{yn(t3)}\t{gaps}")
+                        f"{'' if copy is None else copy}\t{'' if piece is None else piece}\t"
+                        f"{yn(t5)}\t{yn(t3)}\t{gaps}")
         state, n_copies = _chrom_contiguity_state(clfs, 0)
         both = any(c.has_5p_telomere and c.has_3p_telomere for c in clfs)
         expected[ref_id] = f"{state}|{n_copies}|{'TRUE' if both else 'FALSE'}"
@@ -195,6 +207,8 @@ cat(paste0(ct$ref_id, "=", ct$state, "|", ct$n_copies, "|", ct$both_telo), sep =
     assert got == expected
     assert expected["chr8"].startswith("gapped|") and expected["chr9"].startswith("single|")
     assert expected["chr10"].startswith("gapped|") and expected["chr11"].startswith("single|")
+    assert expected["chr12"] == "T2T|1|TRUE" and expected["chr13"].startswith("gapped|1|")
+    assert expected["chr14"].startswith("split|1|") and expected["chr15"] == "T2T|2|TRUE"
 
 
 @pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")

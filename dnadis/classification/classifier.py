@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from dnadis.alignment.external_tools import get_minimap2_exe, run_minimap2
+from dnadis.detection.rearrangements import mark_fission_pieces
 from dnadis.utils.logging_config import get_logger
 from dnadis.models import (
     ChainEvidenceResult,
@@ -844,7 +845,9 @@ def demote_split_copies(
     telomeres at both ends: a complete chromosome beside sequence placed on
     the same reference (e.g. a translocated segment).  A copy keeps at most
     one such piece, the one with the largest reference footprint, so that
-    pieces of one copy are never named as separate copies.  Demoted pieces
+    pieces of one copy are never named as separate copies; in a fission copy
+    (``ref_piece`` set by ``rearrangements.mark_fission_pieces``) every
+    piece is a complete chromosome and keeps its status.  Demoted pieces
     keep their ``chromosome_scale_basis``, the rule they passed on their own.
 
     Returns the number of contigs demoted.
@@ -862,7 +865,7 @@ def demote_split_copies(
         keep = max(t2t, key=lambda c: (_footprint_bp(c, ref_footprints), c.contig_len),
                    default=None)
         for clf in pieces:
-            if clf is keep or not clf.is_chromosome_scale:
+            if clf is keep or clf.ref_piece is not None or not clf.is_chromosome_scale:
                 continue
             clf.is_chromosome_scale = False
             n_demoted += 1
@@ -883,11 +886,22 @@ def _subgenome_copies(
     Chromosome-scale contigs are copies.  A copy split into pieces, none of
     them chromosome-scale (see :func:`demote_split_copies`), is represented
     by its largest piece that passed the chromosome-scale rules on its own,
-    so a split copy still counts as a homeolog.  ``is_chromosome_scale`` is
-    None only when it was never computed (e.g. unit tests); such contigs are
-    copies, as under the original ``len(ref_clfs)`` rule.
+    so a split copy still counts as a homeolog.  A fission copy (pieces with
+    ``ref_piece``) is represented by its piece with the largest footprint.
+    ``is_chromosome_scale`` is None only when it was never computed (e.g.
+    unit tests); such contigs are copies, as under the original
+    ``len(ref_clfs)`` rule.
     """
-    copies = [c for c in ref_clfs if c.is_chromosome_scale is not False]
+    fission: Dict[int, List[ContigClassification]] = defaultdict(list)
+    for c in ref_clfs:
+        if c.ref_piece is not None and c.ref_copy is not None:
+            fission[c.ref_copy].append(c)
+    copies = [
+        max(pieces, key=lambda c: (_footprint_bp(c, ref_footprints), c.contig_len))
+        for pieces in fission.values()
+    ]
+    copies += [c for c in ref_clfs
+               if c.is_chromosome_scale is not False and c.ref_copy not in fission]
     represented = {c.ref_copy for c in copies if c.ref_copy is not None}
     split: Dict[int, List[ContigClassification]] = defaultdict(list)
     for c in ref_clfs:
@@ -1371,8 +1385,18 @@ def infer_query_subgenomes(
                 cluster = min(candidates, key=lambda j: abs(score - sorted_means[j]))
                 frag_assign.append((frag, cluster, "score"))
 
+        # The other pieces of a fission copy are in the copy's set.
+        piece_assign: List[Tuple[ContigClassification, Optional[int], str]] = []
+        for c, a in zip(copies, copy_assign):
+            if c.ref_piece is not None:
+                for frag, cluster, basis in list(frag_assign):
+                    if frag.ref_piece is not None and frag.ref_copy == c.ref_copy:
+                        frag_assign.remove((frag, cluster, basis))
+                        piece_assign.append((frag, a, "copy"))
+
         for clf, cluster, basis in (
-            [(c, a, "copy") for c, a in zip(copies, copy_assign)] + frag_assign
+            [(c, a, "copy") for c, a in zip(copies, copy_assign)]
+            + piece_assign + frag_assign
         ):
             clf.subgenome_basis = basis
             if cluster is None:
@@ -1395,12 +1419,15 @@ def generate_contig_names(
 ) -> Dict[str, str]:
     """Generate new contig names with chromosome-scale/fragment distinction.
 
-    Naming scheme: chr<ref>(_s<set>)?(_c<copy>|_f<frag>)?
+    Naming scheme: chr<ref>(_s<set>)?(_c<copy>)?(_p<piece>)? or
+    chr<ref>(_s<set>)?_f<frag>
 
     Suffixes compose left-to-right; subgenome comes before copy/fragment:
     - chr1A:           Chromosome-scale chr1A, single copy, no resolved subgenome
     - chr1A_s1/s2:     Chromosome-scale chr1A, query subgenome sets 1 and 2
     - chr1A_c1/c2:     Multiple chromosome-scale copies, ordered by descending identity
+    - chr1A_p1/p2:     Pieces of a fission copy (``ref_piece``), in reference
+                       order; with other copies, chr1A_c2_p1/p2
     - chr1A_f1/f2:     Chromosome fragments, ordered by descending identity
     - chr1A_s2_f1:     Highest-identity fragment of chr1A from query set 2
 
@@ -1463,16 +1490,23 @@ def generate_contig_names(
         def _copy_order(c: ContigClassification) -> Tuple[float, int, str]:
             return (-(c.seq_identity_vs_ref or 0.0), -c.contig_len, c.original_name)
 
-        scale_contigs.sort(key=_copy_order)
         fragments.sort(key=_copy_order)
 
-        # Name chromosome-scale contigs
-        if len(scale_contigs) == 1:
-            name_mapping[scale_contigs[0].original_name] = base_name
-        elif len(scale_contigs) > 1:
+        # Chromosome-scale copies: a contig, or the pieces of a fission copy
+        # (ordered as a copy by their best piece, named in reference order).
+        units: Dict[object, List[ContigClassification]] = defaultdict(list)
+        for c in scale_contigs:
+            key = ("piece", c.ref_copy) if c.ref_piece is not None else ("contig", c.original_name)
+            units[key].append(c)
+        ordered = sorted(units.values(), key=lambda u: min(_copy_order(c) for c in u))
+        for i, unit in enumerate(ordered, start=1):
             # Multiple chromosome-scale copies - use _c1, _c2
-            for i, clf in enumerate(scale_contigs, start=1):
-                name_mapping[clf.original_name] = f"{base_name}_c{i}"
+            copy_name = base_name if len(ordered) == 1 else f"{base_name}_c{i}"
+            if len(unit) == 1 and unit[0].ref_piece is None:
+                name_mapping[unit[0].original_name] = copy_name
+                continue
+            for clf in unit:
+                name_mapping[clf.original_name] = f"{copy_name}_p{clf.ref_piece}"
 
         # Name fragments - use _f1, _f2
         for i, clf in enumerate(fragments, start=1):
@@ -2274,6 +2308,8 @@ def classify_all_contigs(
             )
 
     assign_ref_copies(classifications, ref_footprints)
+    mark_fission_pieces(classifications, ev.macro_block_rows, ref_lengths or {},
+                        telomere_results)
     demote_split_copies(classifications, ref_footprints)
 
     # Infer query subgenomes when multiple contigs map to same reference.

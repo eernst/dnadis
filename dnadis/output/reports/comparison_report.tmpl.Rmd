@@ -24,7 +24,7 @@ params:
   # Version of the TSV columns and values this template reads.  Bump it when
   # the template starts to need columns or values that older dnadis runs did
   # not write; refresh_reports.py then refuses to re-render older outputs.
-  output_schema: 4
+  output_schema: 5
 output:
   html_document:
     self_contained: __SELF_CONTAINED__
@@ -2238,7 +2238,7 @@ build_synteny_plot <- function(sg) {
       if (!is.null(agp_idx[[paste(asm, rid, sep = "\x01")]]))
         scaffold_names <- c(scaffold_names, rid)
       qs_suffixes <- unique(lk$contig)
-      qs_bases <- unique(sub("_[fc]\\d+$", "", qs_suffixes))
+      qs_bases <- unique(sub("(_c\\d+)?_[fp]\\d+$|_c\\d+$", "", qs_suffixes))
       qs_bases <- setdiff(qs_bases, rid)
       for (qb in qs_bases) {
         if (!is.null(agp_idx[[paste(asm, qb, sep = "\x01")]]))

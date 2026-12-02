@@ -399,12 +399,13 @@ def split_chrom_subgenome(
             chrom_id = "Chr" + chrom_id[3:]
         return chrom_id, "NA"
 
-    # Strip query subgenome set + fragment/copy suffixes so that contigs like
-    # chr6A_s2_f1 or chr1A_c2 are recognized as belonging to their base chromosome.
-    # Naming scheme: chr<ref>(_s<set>)?(_c<copy>|_f<frag>)?
-    # Strip right-to-left: first _f1/_c2, then _s1/_s2.  Single uppercase
-    # letters (_B, _C) are the set labels of earlier dnadis versions.
-    base_id = re.sub(r"_[fc]\d+$", "", norm_id)
+    # Strip query subgenome set + fragment/copy/piece suffixes so that contigs
+    # like chr6A_s2_f1, chr1A_c2 or chr1A_c2_p1 are recognized as belonging to
+    # their base chromosome.
+    # Naming scheme: chr<ref>(_s<set>)?((_c<copy>)?(_p<piece>)?|_f<frag>)
+    # Strip right-to-left: first _f1/_c2/_c2_p1/_p1, then _s1/_s2.  Single
+    # uppercase letters (_B, _C) are the set labels of earlier dnadis versions.
+    base_id = re.sub(r"(_c\d+)?_[fp]\d+$|_c\d+$", "", norm_id)
     base_id = re.sub(r"_(s\d+|[A-Z])$", "", base_id)
 
     active_patterns = patterns if patterns is not None else get_ref_id_patterns()

@@ -1343,3 +1343,183 @@ def test_chromosome_in_two_contigs_is_not_a_call():
         query_lengths={"A": 20_000_000, "B": 20_000_000},
         synteny_mode="nucleotide",
     ) == []
+
+
+# ---------------------------------------------------------------------------
+# Fission copies: one reference chromosome held by two complete chromosomes
+# ---------------------------------------------------------------------------
+
+def _chrom_clf(name: str, length: int, ref_id: str = "chr1", *,
+               t5: bool = True, t3: bool = True, identity: float = 0.99):
+    from dnadis.models import ContigClassification
+    from dnadis.classification.classifier import classify_chromosome_scale
+    c = ContigClassification(
+        original_name=name, new_name="", classification="chrom_assigned",
+        reversed=False, cobiont_taxid=None, cobiont_sci=None,
+        assigned_ref_id=ref_id, ref_gene_proportion=None, contig_len=length,
+    )
+    c.has_5p_telomere, c.has_3p_telomere = t5, t3
+    c.is_chromosome_scale, c.chromosome_scale_basis = classify_chromosome_scale(
+        0.0, t5, t3, length_ratio=length / _CHR_LEN)
+    c.seq_identity_vs_ref = identity
+    return c
+
+
+def _place(clfs, rows, telomere_results=None):
+    """Copies, fission pieces and demotion, as classify_all_contigs runs them."""
+    from dnadis.classification.classifier import (
+        _build_ref_footprints, assign_ref_copies, demote_split_copies,
+    )
+    from dnadis.detection.rearrangements import mark_fission_pieces
+    fps = _build_ref_footprints(rows)
+    assign_ref_copies(clfs, fps)
+    found = mark_fission_pieces(clfs, rows, {"chr1": _CHR_LEN}, telomere_results)
+    demote_split_copies(clfs, fps)
+    return found
+
+
+def _fission_rows(split: int = 16_000_000):
+    """Contig A carries chr1 [0, split), contig B chr1 [split, end)."""
+    return (_side("A", split, "chr1", 0, split, 0, split)
+            + _side("B", _CHR_LEN - split, "chr1", 0, _CHR_LEN - split,
+                    split, _CHR_LEN, chain_id=10))
+
+
+def _fission_calls(clfs, rows):
+    return [c for c in detect_rearrangements(
+        macro_block_rows=rows, best_ref={c.original_name: "chr1" for c in clfs},
+        ref_lengths={"chr1": _CHR_LEN},
+        query_lengths={c.original_name: c.contig_len for c in clfs},
+        classifications=clfs, synteny_mode="nucleotide",
+    ) if c.rearrangement_type == "fission"]
+
+
+def test_fission_pieces_with_telomeres_are_called():
+    """Two contigs with telomeres at both ends that tile one reference
+    chromosome are one copy, both stay chromosome-scale, and each gets a
+    high-confidence fission row."""
+    a, b = _chrom_clf("A", 16_000_000), _chrom_clf("B", 24_000_000)
+    rows = _fission_rows()
+    found = _place([a, b], rows)
+    assert a.ref_copy == b.ref_copy == 1
+    assert [[c.original_name for c in f] for f in found] == [["A", "B"]]
+    assert (a.ref_piece, b.ref_piece) == (1, 2)
+    assert a.is_chromosome_scale and b.is_chromosome_scale
+    calls = _fission_calls([a, b], rows)
+    assert sorted((c.contig, c.ref_start, c.ref_end, c.confidence) for c in calls) == [
+        ("A", 0, 16_000_000, "high"), ("B", 16_000_000, _CHR_LEN, "high"),
+    ]
+    assert all(c.partner_ref_id is None for c in calls)
+
+
+def test_overlapping_full_length_copies_are_not_a_fission():
+    """Two complete copies of one chromosome (homeologs, haplotypes) overlap
+    on the reference: separate copies, no pieces, no call."""
+    a, b = _chrom_clf("A", _CHR_LEN), _chrom_clf("B", _CHR_LEN)
+    rows = (_side("A", _CHR_LEN, "chr1", 0, _CHR_LEN, 0, _CHR_LEN)
+            + _side("B", _CHR_LEN, "chr1", 0, _CHR_LEN, 0, _CHR_LEN, chain_id=10))
+    assert _place([a, b], rows) == []
+    assert {a.ref_copy, b.ref_copy} == {1, 2}
+    assert a.ref_piece is None and b.ref_piece is None
+    assert _fission_calls([a, b], rows) == []
+
+
+def test_split_copy_with_a_telomere_less_piece_is_not_a_fission():
+    """A chromosome assembled in two pieces, one ending without a telomere at
+    the break, is a split copy: the two-telomere-less piece is demoted."""
+    a = _chrom_clf("A", 16_000_000, t3=False)
+    b = _chrom_clf("B", 24_000_000)
+    rows = _fission_rows()
+    assert _place([a, b], rows) == []
+    assert a.ref_copy == b.ref_copy
+    assert a.ref_piece is None and b.ref_piece is None
+    assert _fission_calls([a, b], rows) == []
+
+
+def test_fission_pieces_must_be_complementary():
+    """Pieces sharing more than _FISSION_MAX_OVERLAP of the shorter footprint
+    are not a fission, even with telomeres at every end."""
+    from dnadis.detection.rearrangements import _FISSION_MAX_OVERLAP
+    share = int(16_000_000 * (_FISSION_MAX_OVERLAP + 0.1))
+    a, b = _chrom_clf("A", 16_000_000), _chrom_clf("B", 24_000_000 + share)
+    rows = (_side("A", 16_000_000, "chr1", 0, 16_000_000, 0, 16_000_000)
+            + _side("B", 24_000_000 + share, "chr1", 0, 24_000_000 + share,
+                    16_000_000 - share, _CHR_LEN, chain_id=10))
+    # Shared bp below half the shorter footprint: still one copy.
+    assert _place([a, b], rows) == []
+    assert a.ref_copy == b.ref_copy and a.ref_piece is None
+
+
+def test_two_telomere_contig_with_a_degenerate_footprint_is_not_a_piece():
+    """A contig whose end blocks align near one reference position has no
+    stretch of the reference to complement another piece; the remaining
+    contig alone is not a fission."""
+    a = _chrom_clf("A", _CHR_LEN)
+    b = _chrom_clf("B", 2_000_000)
+    rows = (_side("A", _CHR_LEN, "chr1", 0, 30_000_000, 0, 30_000_000)
+            + _side("B", 2_000_000, "chr1", 0, 2_000_000,
+                    35_000_000, 36_000_000, chain_id=10))
+    assert _place([a, b], rows) == []
+
+
+def test_interstitial_telomeric_repeat_break_is_not_a_fission():
+    """An assembly break inside an interstitial telomeric array in
+    head-to-tail orientation leaves the right piece starting with the motif
+    itself, which points into the contig.  The array still counts as a 5'
+    telomere (the rule does not check orientation), so has_5p_telomere is
+    True, but the fission rule requires arrays pointing outward."""
+    from dnadis.detection.telomere import detect_telomeres_single
+    import random
+    rng = random.Random(1)
+    unique = lambda n: "".join(rng.choice("ACGT") for _ in range(n))
+    itr = "TTTAGGG" * 300
+    left_piece = "CCCTAAA" * 300 + unique(30_000) + itr[:1050]
+    right_piece = itr[1050:] + unique(30_000) + "TTTAGGG" * 300
+    ta, tb = detect_telomeres_single(left_piece), detect_telomeres_single(right_piece)
+    assert ta.has_5p_telomere and ta.has_3p_telomere
+    assert ta.telomere_5p_outward and ta.telomere_3p_outward
+    assert tb.has_5p_telomere and tb.has_3p_telomere
+    assert not tb.telomere_5p_outward and tb.telomere_3p_outward
+
+    a, b = _chrom_clf("A", 16_000_000), _chrom_clf("B", 24_000_000)
+    rows = _fission_rows()
+    assert _place([a, b], rows, telomere_results={"A": ta, "B": tb}) == []
+    assert a.ref_piece is None and b.ref_piece is None
+    # Same pieces with outward arrays at the break: called.
+    assert len(_place([a, b], rows, telomere_results={"A": ta, "B": ta})) == 1
+
+
+def test_fission_piece_names():
+    """Pieces are named _p1/_p2 in reference order, never _f or _c alone;
+    beside another copy the fission copy takes a _c number."""
+    from dnadis.classification.classifier import generate_contig_names
+    a, b = _chrom_clf("A", 16_000_000), _chrom_clf("B", 24_000_000)
+    rows = _fission_rows()
+    _place([a, b], rows)
+    names = generate_contig_names([a, b], {"A": a.contig_len, "B": b.contig_len}, None)
+    assert names == {"A": "chr1_p1", "B": "chr1_p2"}
+
+    a, b = _chrom_clf("A", 16_000_000, identity=0.95), _chrom_clf("B", 24_000_000, identity=0.95)
+    h = _chrom_clf("H", _CHR_LEN, identity=0.99)
+    rows = rows + _side("H", _CHR_LEN, "chr1", 0, _CHR_LEN, 0, _CHR_LEN, chain_id=20)
+    _place([a, b, h], rows)
+    assert (a.ref_piece, b.ref_piece, h.ref_piece) == (1, 2, None)
+    names = generate_contig_names(
+        [a, b, h], {c.original_name: c.contig_len for c in (a, b, h)}, None)
+    assert names == {"H": "chr1_c1", "A": "chr1_c2_p1", "B": "chr1_c2_p2"}
+
+
+def test_piece_names_resolve_to_their_chromosome():
+    from dnadis.utils.reference_utils import split_chrom_subgenome
+    for name in ("chr1A_p1", "chr1A_c2_p2", "chr1A_s2_c1_p1", "chr1A_s1_f3", "chr1A_c2"):
+        assert split_chrom_subgenome(name) == ("chr1", "A"), name
+
+
+def test_fission_copy_counts_once_as_a_subgenome_copy():
+    from dnadis.classification.classifier import _subgenome_copies
+    a, b = _chrom_clf("A", 16_000_000), _chrom_clf("B", 24_000_000)
+    h = _chrom_clf("H", _CHR_LEN)
+    rows = _fission_rows() + _side("H", _CHR_LEN, "chr1", 0, _CHR_LEN, 0, _CHR_LEN, chain_id=20)
+    _place([a, b, h], rows)
+    copies = _subgenome_copies([a, b, h])
+    assert sorted(c.original_name for c in copies) in (["A", "H"], ["B", "H"])

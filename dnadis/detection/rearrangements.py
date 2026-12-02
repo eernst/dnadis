@@ -2,8 +2,8 @@
 """
 Rearrangement detection module for dnadis.
 
-Classifies structural variants (translocations, inversions, fusions)
-per contig from macro_block alignment evidence.  All detection is pure Python
+Classifies structural variants (translocations, inversions, fusions,
+fissions) per contig from macro_block alignment evidence.  All detection is pure Python
 analysis of existing macro_block data — no external tools are required.
 
 Detection inherits the pipeline's existing macro_block minimum span
@@ -179,6 +179,11 @@ _MISASSEMBLY_MIMICS = {
     "fusion": (
         "Scaffolding error joining two chromosomes end-to-end, especially if "
         "both lack telomeres at the join"
+    ),
+    "fission": (
+        "Assembly break inside an interstitial telomeric repeat array whose "
+        "two halves point outward (head-to-head, as left by an ancestral "
+        "fusion), so that both new contig ends read as telomeres"
     ),
 }
 
@@ -1172,6 +1177,210 @@ def _fold_into_fusion(
 
 
 # ---------------------------------------------------------------------------
+# Fission (one reference chromosome held by several complete chromosomes)
+# ---------------------------------------------------------------------------
+
+# End blocks of a footprint span at least this much of the contig.  Measured
+# on the contig, not by aligned bp: protein-mode blocks align a few kb of
+# exons per 100 kb, so an aligned-bp floor leaves one or two end candidates
+# and the footprint can shrink to a single block.
+_FISSION_END_BLOCK_BP = 20_000
+# Fission pieces share at most this fraction of the shorter footprint.  On
+# saved multi-assembly runs (both synteny modes, 395 pairs), every pair of
+# two-telomere contigs assigned to one reference overlapped by >= 0.91 of the
+# shorter footprint, since such pairs are homeolog or haplotype copies; the
+# one exception had a shorter footprint of 0.3% of the reference
+# (_FISSION_MIN_PIECE_FRAC).  The pieces of a fission abut, sharing at most
+# the sequence at the break (e.g. a split centromere).
+_FISSION_MAX_OVERLAP = 0.2
+# Each piece's footprint spans at least this fraction of the reference: a
+# piece carries its own centromere, and a contig whose end blocks align near
+# one reference position has no stretch of the reference to complement
+# another piece.  On the same runs, 99% of two-telomere contigs had
+# footprints >= 0.5 of their reference.
+_FISSION_MIN_PIECE_FRAC = 0.1
+# The pieces' footprints together span at least this fraction of the
+# reference: the threshold at which one contig counts as chromosome-scale by
+# reference span (--chr-scale-ref-coverage default).  On the same runs 92% of
+# single two-telomere contigs spanned >= 0.86 of their reference, and 97%
+# >= 0.7.
+_FISSION_MIN_COVER = 0.70
+
+
+def end_to_end_footprints(
+    macro_block_rows: List[Tuple],
+    pairs: Optional[Set[Tuple[str, str]]] = None,
+) -> Dict[Tuple[str, str], Tuple[int, int]]:
+    """(contig, ref_id) -> the reference span between the contig's two ends.
+
+    The span runs between the reference positions of the contig's first and
+    last macro blocks along the contig (as ``scaffolding._footprints``), so
+    blocks inside the contig that align elsewhere on the chromosome (a
+    transposed segment, a repeat hit) do not widen it.  End blocks are taken
+    among blocks spanning >= ``_FISSION_END_BLOCK_BP`` of the contig (all
+    blocks if none does).  ``pairs`` limits the result to those keys.
+    """
+    blocks: Dict[Tuple[str, str], List[Tuple[int, int, int, int]]] = defaultdict(list)
+    for row in macro_block_rows or ():
+        if len(row) < 19 or row[17] in (None, "") or row[18] in (None, ""):
+            continue
+        key = (row[0], row[2])
+        if pairs is not None and key not in pairs:
+            continue
+        rs, re_ = int(row[17]), int(row[18])
+        blocks[key].append((int(row[7]), int(row[8]), min(rs, re_), max(rs, re_)))
+    out: Dict[Tuple[str, str], Tuple[int, int]] = {}
+    for key, bl in blocks.items():
+        ends = [b for b in bl if b[1] - b[0] >= _FISSION_END_BLOCK_BP] or bl
+        first = min(ends, key=lambda b: (b[0], -(b[1] - b[0]), b[2]))
+        last = max(ends, key=lambda b: (b[1], b[1] - b[0], -b[2]))
+        out[key] = (min(first[2], last[2]), max(first[3], last[3]))
+    return out
+
+
+def _has_outward_telomeres(clf, telomere_results: Optional[Dict]) -> bool:
+    """Telomeres at both ends of a contig, pointing out of it.
+
+    Without telomere results (unit tests) the ``has_*_telomere`` flags
+    decide.  With them, both arrays must point out of the contig: an
+    assembly break inside an interstitial telomeric array in head-to-tail
+    orientation leaves one side ending in an array that points inward.
+    """
+    if not (clf.has_5p_telomere and clf.has_3p_telomere):
+        return False
+    if telomere_results is None:
+        return True
+    telo = telomere_results.get(clf.original_name)
+    return bool(telo and telo.telomere_5p_outward and telo.telomere_3p_outward)
+
+
+def mark_fission_pieces(
+    classifications: List,
+    macro_block_rows: List[Tuple],
+    ref_lengths: Dict[str, int],
+    telomere_results: Optional[Dict] = None,
+) -> List[List]:
+    """Find copies of a reference chromosome held by several complete
+    chromosomes and set ``ref_piece`` on their pieces.
+
+    A copy (``ref_copy``, see ``classifier.assign_ref_copies``: contigs that
+    tile the reference share one) is a fission copy when at least two of its
+    ``chrom_assigned`` contigs have telomeres at both ends, pointing out of
+    the contig (:func:`_has_outward_telomeres`), and their end-to-end
+    footprints (:func:`end_to_end_footprints`) each span
+    >= ``_FISSION_MIN_PIECE_FRAC`` of the reference, pairwise share at most
+    ``_FISSION_MAX_OVERLAP`` of the shorter one, and together span
+    >= ``_FISSION_MIN_COVER`` of it.  Two-telomere contigs below the piece
+    floor are not pieces; other pieces of the copy (telomere-less) are left
+    as they are.  ``ref_piece`` numbers the pieces by footprint start
+    (1 = leftmost); it is cleared on every other contig.
+
+    Returns the fission copies as lists of pieces in reference order.
+    """
+    copies: Dict[Tuple[str, int], List] = defaultdict(list)
+    for clf in classifications:
+        clf.ref_piece = None
+        if (clf.classification == "chrom_assigned" and clf.ref_copy is not None
+                and clf.assigned_ref_id):
+            copies[(clf.assigned_ref_id, clf.ref_copy)].append(clf)
+
+    candidates = {
+        key: [c for c in members if _has_outward_telomeres(c, telomere_results)]
+        for key, members in copies.items() if len(members) > 1
+    }
+    candidates = {k: v for k, v in candidates.items() if len(v) > 1}
+    if not candidates:
+        return []
+    footprints = end_to_end_footprints(
+        macro_block_rows,
+        {(c.original_name, c.assigned_ref_id) for v in candidates.values() for c in v},
+    )
+
+    found: List[List] = []
+    for (ref_id, _), members in sorted(candidates.items()):
+        ref_len = ref_lengths.get(ref_id, 0)
+        if ref_len <= 0:
+            continue
+        pieces = []
+        for c in members:
+            fp = footprints.get((c.original_name, ref_id))
+            if fp and fp[1] - fp[0] >= _FISSION_MIN_PIECE_FRAC * ref_len:
+                pieces.append((fp, c))
+        if len(pieces) < 2:
+            continue
+        pieces.sort(key=lambda p: (p[0], p[1].original_name))
+        complementary = all(
+            min(a[1], b[1]) - max(a[0], b[0])
+            <= _FISSION_MAX_OVERLAP * min(a[1] - a[0], b[1] - b[0])
+            for i, (a, _) in enumerate(pieces) for b, _ in pieces[i + 1:]
+        )
+        _, covered = merge_intervals([fp for fp, _ in pieces])
+        if not complementary or covered < _FISSION_MIN_COVER * ref_len:
+            continue
+        for i, (_, c) in enumerate(pieces, start=1):
+            c.ref_piece = i
+        found.append([c for _, c in pieces])
+        logger.info(
+            f"{ref_id}: fission copy in {len(pieces)} two-telomere contigs ("
+            + ", ".join(f"{c.original_name} {fp[0]:,}-{fp[1]:,}" for fp, c in pieces)
+            + f"; {covered / ref_len:.0%} of the reference)"
+        )
+    return found
+
+
+def _fission_calls(
+    classifications: List,
+    macro_block_rows: List[Tuple],
+    ref_lengths: Dict[str, int],
+) -> List[RearrangementCall]:
+    """One ``fission`` call per piece of each fission copy (``ref_piece``
+    set by :func:`mark_fission_pieces`), named by original contig name."""
+    by_copy: Dict[Tuple[str, int], List] = defaultdict(list)
+    for clf in classifications:
+        if getattr(clf, "ref_piece", None) is not None and clf.ref_copy is not None:
+            by_copy[(clf.assigned_ref_id, clf.ref_copy)].append(clf)
+    if not by_copy:
+        return []
+    footprints = end_to_end_footprints(
+        macro_block_rows,
+        {(c.original_name, c.assigned_ref_id) for v in by_copy.values() for c in v},
+    )
+    calls: List[RearrangementCall] = []
+    for (ref_id, _), pieces in by_copy.items():
+        pieces.sort(key=lambda c: c.ref_piece)
+        ref_len = ref_lengths.get(ref_id, 0)
+        fps = [footprints.get((c.original_name, ref_id), (0, 0)) for c in pieces]
+        _, covered = merge_intervals(list(fps))
+        for clf, (rs, re_) in zip(pieces, fps):
+            others = ", ".join(
+                f"{o.new_name or o.original_name} {ofp[0]:,}-{ofp[1]:,}"
+                for o, ofp in zip(pieces, fps) if o is not clf
+            )
+            frac = f"; the pieces span {covered / ref_len:.0%} of it" if ref_len else ""
+            calls.append(RearrangementCall(
+                contig=clf.original_name,
+                original_name=clf.original_name,
+                assigned_ref_id=ref_id,
+                rearrangement_type="fission",
+                partner_ref_id=None,
+                query_start=0,
+                query_end=clf.contig_len,
+                ref_start=rs,
+                ref_end=re_,
+                span_bp=re_ - rs,
+                strand="+",
+                confidence="high",
+                evidence=(
+                    f"piece {clf.ref_piece} of {len(pieces)} of {ref_id}, "
+                    f"each with telomeres at both ends; other pieces: {others}"
+                    f"{frac}"
+                ),
+                misassembly_mimic=_MISASSEMBLY_MIMICS["fission"],
+            ))
+    return calls
+
+
+# ---------------------------------------------------------------------------
 # Main entry point
 # ---------------------------------------------------------------------------
 
@@ -1186,7 +1395,9 @@ def detect_rearrangements(
     """Detect structural rearrangements from macro_block evidence.
 
     Analyses contigs assigned to a reference chromosome (``chrom_assigned``)
-    for translocation, inversion and fusion signatures.
+    for translocation, inversion and fusion signatures, and reports the
+    pieces of fission copies (``ref_piece``, set during classification by
+    :func:`mark_fission_pieces`).
 
     Args:
         macro_block_rows: Macro-block tuples from chain parsing.
@@ -1325,6 +1536,9 @@ def detect_rearrangements(
                                                synteny_mode=synteny_mode)
             all_calls.append(fusion[0])
         all_calls.extend(translocations)
+
+    if classifications:
+        all_calls.extend(_fission_calls(classifications, macro_block_rows, ref_lengths))
 
     # ---- Map contig names (original → renamed) ----
     if orig_to_new:

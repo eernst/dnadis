@@ -30,7 +30,9 @@ from dnadis.models import (
 # tiling anchors are pieces of one copy).  Each copy is T2T (one gap-free
 # contig with telomeres at both ends), gapped (one contig with telomeres at
 # both ends and scaffold gaps inside), single (one contig) or split (two or
-# more contigs);
+# more contigs).  A fission copy, whose contigs are all pieces with telomeres
+# at both ends (``ref_piece``), is complete: T2T, or gapped when a piece has
+# scaffold gaps;
 # the chromosome takes its least contiguous copy's state, and the number of
 # copies is reported separately.  Anchors without a ref_copy (no alignment to
 # the reference, e.g. placed by sister anchoring) cannot be placed in a copy
@@ -60,7 +62,9 @@ def _chrom_contiguity_state(
     order = {s: i for i, s in enumerate(CHROM_STATE_LEVELS)}
     state = "T2T"
     for members in copies.values():
-        if len(members) > 1:
+        if len(members) > 1 and all(c.ref_piece is not None for c in members):
+            copy_state = "gapped" if any(c.n_gaps for c in members) else "T2T"
+        elif len(members) > 1:
             copy_state = "split"
         elif members[0].has_5p_telomere and members[0].has_3p_telomere:
             copy_state = "gapped" if members[0].n_gaps else "T2T"

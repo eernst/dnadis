@@ -55,22 +55,33 @@ def _telomere_runs(
     Returns:
         Tuple of (total bp in runs, longest run in repeats)
     """
+    fwd_bp, fwd_count, rev_bp, rev_count = _stranded_telomere_runs(
+        sequence, motif, min_repeats)
+    return fwd_bp + rev_bp, max(fwd_count, rev_count)
+
+
+def _stranded_telomere_runs(
+    sequence: str,
+    motif: str,
+    min_repeats: int = 3,
+) -> Tuple[int, int, int, int]:
+    """As :func:`_telomere_runs`, per strand: (bp, longest run) of the motif,
+    then (bp, longest run) of its reverse complement."""
     if not sequence or not motif:
-        return 0, 0
+        return 0, 0, 0, 0
 
     sequence = sequence.upper()
     motif = motif.upper()
-    rc_motif = reverse_complement(motif)
-
-    total_bp = 0
-    max_count = 0
-    for m in (motif, rc_motif):
+    out: List[int] = []
+    for m in (motif, reverse_complement(motif)):
+        total_bp = 0
+        max_count = 0
         for match in re.finditer(f"(?:{re.escape(m)}){{{min_repeats},}}", sequence):
             run_bp = match.end() - match.start()
             total_bp += run_bp
             max_count = max(max_count, run_bp // len(m))
-
-    return total_bp, max_count
+        out.extend((total_bp, max_count))
+    return out[0], out[1], out[2], out[3]
 
 
 def telomere_arrays(
@@ -143,8 +154,17 @@ def detect_telomeres_single(
     five_prime = sequence[:window]
     three_prime = sequence[-window:] if seq_len > window else sequence[window:]
 
-    bp_5p, count_5p = _telomere_runs(five_prime, motif, min_repeats)
-    bp_3p, count_3p = _telomere_runs(three_prime, motif, min_repeats)
+    # A chromosome's right end carries the motif (TTTAGGG...3'), its left end
+    # the reverse complement (5'...CCCTAAA), so runs pointing out of the
+    # contig are the reverse complement at the 5' end and the motif at the 3'
+    # end.  Both strands count towards the call; the orientation is recorded
+    # separately (an assembly break inside an interstitial array in
+    # head-to-tail orientation leaves one side ending in runs that point
+    # inward).
+    f5, c5f, r5, c5r = _stranded_telomere_runs(five_prime, motif, min_repeats)
+    f3, c3f, r3, c3r = _stranded_telomere_runs(three_prime, motif, min_repeats)
+    bp_5p, count_5p = f5 + r5, max(c5f, c5r)
+    bp_3p, count_3p = f3 + r3, max(c3f, c3r)
 
     return TelomereResult(
         has_5p_telomere=bp_5p >= min_bp,
@@ -153,6 +173,8 @@ def detect_telomeres_single(
         telomere_3p_count=count_3p,
         telomere_5p_bp=bp_5p,
         telomere_3p_bp=bp_3p,
+        telomere_5p_outward=r5 >= min_bp and r5 > f5,
+        telomere_3p_outward=f3 >= min_bp and f3 > r3,
     )
 
 
