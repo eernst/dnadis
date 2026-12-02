@@ -74,15 +74,28 @@ def test_inversion_matched_by_ref_and_query_coords(tmp_path, results):
     assert status == {"ref": "pass", "qry": "pass", "far": "fail", "other_chr": "fail"}
 
 
-def test_small_overlap_is_not_a_match(tmp_path, results):
-    # Overlap is measured on the shorter interval: a call inside a larger
-    # expected interval matches; one overlapping by 10% of the shorter does not.
+def test_overlap_is_reciprocal(tmp_path, results):
+    # The 4.1 Mb call (ref chr8:7.2-11.3 Mb) lies inside a 20 Mb expected
+    # interval: it covers half of the call but a fifth of the interval, so it
+    # does not match. Nor does one overlapping by 10%.
     inv = _inv(tmp_path, [
         ("inside", "qa", "chr8", "ref", 1_000_000, 21_000_000, "inversion", 0, "inversion", "scored", "yes"),
         ("edge", "qa", "chr8", "ref", 10_900_000, 15_000_000, "inversion", 0, "inversion", "scored", "yes"),
+        ("small", "qa", "chr8", "ref", 9_000_000, 9_100_000, "inversion", 0, "inversion", "scored", "yes"),
     ])
     status = {o.exp.id: o.status for o in ev.evaluate(results, inv)}
-    assert status == {"inside": "pass", "edge": "fail"}
+    assert status == {"inside": "fail", "edge": "fail", "small": "fail"}
+
+
+def test_translocation_coords_are_on_the_partner(tmp_path, results):
+    # The chr8 contig's translocation has ref coords chr4:1.0-1.2 Mb, so it
+    # touches a chr4 region and not chr8:1.0-1.2 Mb.
+    inv = _inv(tmp_path, [
+        ("on_assigned", "qa", "chr8", "ref", 1_000_000, 1_200_000, "par", 0, "no_call", "hard", "yes"),
+        ("on_partner", "qa", "chr4", "ref", 1_000_000, 1_200_000, "par", 0, "no_call", "hard", "yes"),
+    ])
+    status = {o.exp.id: o.status for o in ev.evaluate(results, inv)}
+    assert status == {"on_assigned": "pass", "on_partner": "fail"}
 
 
 def test_no_call_region_and_whole_query(tmp_path, results):
@@ -133,6 +146,17 @@ def test_cli_writes_report_and_unmatched(tmp_path, results):
     assert len(report) == 3
     unmatched = (tmp_path / "o" / "unmatched_calls.tsv").read_text().splitlines()
     assert len(unmatched) == 2 and "translocation" in unmatched[1]
+
+
+def test_calls_in_unscored_regions_stay_unmatched(tmp_path, results):
+    """A call inside a none/no_call row is still a candidate false positive."""
+    inv = _inv(tmp_path, [
+        ("inv8", "qa", "chr8", "ref", 7_370_000, 11_680_000, "inversion", 0, "inversion", "scored", "yes"),
+        ("dup4", "qa", "chr4", "ref", 900_000, 1_300_000, "false_duplication", 0, "none", "info", "yes"),
+    ])
+    res = ev.read_results(results, ["qa"])
+    extra = ev.unmatched_calls(inv, res)
+    assert [c["rearrangement_type"] for _, c in extra] == ["translocation"]
 
 
 def test_shipped_inventory_parses():

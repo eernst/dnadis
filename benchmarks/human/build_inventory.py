@@ -152,13 +152,15 @@ def par_rows(data: Path) -> List[Dict[str, str]]:
 
 def false_dup_rows(data: Path) -> List[Dict[str, str]]:
     out = []
+    # The file is 1-based inclusive despite the .bed name: its whole-scaffold
+    # rows run from 1 to the scaffold length.
     for f in _bed(data / "GCA_000001405.15_GRCh38_GRC_exclusions_T2Tv2.bed"):
-        chrom, s, e = f[0], int(f[1]), int(f[2])
+        chrom, s, e = f[0], int(f[1]) - 1, int(f[2])
         common = dict(query="grch38", chrom=chrom, coord_system="query", type="false_duplication",
                       verified="yes", source="Aganezov et al. 2022 Science doi:10.1126/science.abl3533; "
                                              "GIAB GRCh38 GRC exclusions BED")
         if chrom.endswith("_random") or chrom.startswith("chrUn"):
-            out.append(_row(id=f"grch38_falsedup_{chrom}", start="", end="", size_bp=e - s + 1,
+            out.append(_row(id=f"grch38_falsedup_{chrom}", start="", end="", size_bp=e - s,
                             expected="class:chrom_debris", check="scored",
                             notes="Whole unlocalized scaffold duplicates sequence of a main chromosome",
                             **common))

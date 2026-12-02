@@ -12,10 +12,12 @@ Each inventory row names one expectation (``expected``):
 
 ``inversion``
     A ``rearrangements.tsv`` row of type ``inversion`` on ``chrom`` whose
-    interval overlaps the expected one by at least ``MIN_OVERLAP`` of the
-    shorter of the two. ``coord_system=ref`` compares ``ref_start/ref_end``
-    on the assigned reference; ``query`` compares ``query_start/query_end``
-    on the contig whose ``original_name`` is ``chrom``.
+    interval and the expected one overlap by at least ``MIN_OVERLAP`` of
+    each (reciprocal overlap). ``coord_system=ref`` compares
+    ``ref_start/ref_end`` on the call's reference (the partner for
+    translocations and fusions, else the assigned chromosome); ``query``
+    compares ``query_start/query_end`` on the contig whose
+    ``original_name`` is ``chrom``.
 ``no_call``
     No ``medium``/``high`` rearrangement call overlaps the interval (any
     call anywhere in the query when ``chrom`` is ``*``).
@@ -35,8 +37,8 @@ integration test asserts them), ``scored`` rows count towards recall,
 ``info`` rows are reported only.
 
 Writes ``benchmark_report.tsv`` (one row per inventory row) and
-``unmatched_calls.tsv`` (medium/high rearrangement calls that overlap no
-inventory row: candidate false positives) to ``--out`` (default RESULTS_DIR).
+``unmatched_calls.tsv`` (medium/high rearrangement calls that match no
+expected inversion: candidate false positives) to ``--out`` (default RESULTS_DIR).
 """
 from __future__ import annotations
 
@@ -128,10 +130,14 @@ def read_results(results_dir: Path, queries: Iterable[str]) -> Dict[str, QueryRe
     return out
 
 
-def _overlap_frac(a0: int, a1: int, b0: int, b1: int) -> float:
-    ov = min(a1, b1) - max(a0, b0)
-    shorter = min(a1 - a0, b1 - b0)
-    return ov / shorter if ov > 0 and shorter > 0 else 0.0
+def _overlap_bp(a0: int, a1: int, b0: int, b1: int) -> int:
+    return max(0, min(a1, b1) - max(a0, b0))
+
+
+def _reciprocal_overlap(a0: int, a1: int, b0: int, b1: int) -> float:
+    """Overlap as a fraction of the longer interval (so of both)."""
+    longer = max(a1 - a0, b1 - b0)
+    return _overlap_bp(a0, a1, b0, b1) / longer if longer > 0 else 0.0
 
 
 def _call_interval(call: Dict[str, str], exp: Expectation) -> Optional[Tuple[int, int]]:
@@ -142,7 +148,9 @@ def _call_interval(call: Dict[str, str], exp: Expectation) -> Optional[Tuple[int
             return None
         s, e = _int_or_none(call["query_start"]), _int_or_none(call["query_end"])
     else:
-        if exp.chrom not in (call.get("assigned_ref_id"), call.get("partner_ref_id")):
+        # ref_start/ref_end are on the partner for translocations and
+        # fusions, on the assigned chromosome otherwise.
+        if (call.get("partner_ref_id") or call.get("assigned_ref_id")) != exp.chrom:
             return None
         s, e = _int_or_none(call["ref_start"]), _int_or_none(call["ref_end"])
     if s is None or e is None:
@@ -165,8 +173,10 @@ def _calls_overlapping(qr: QueryResults, exp: Expectation, min_frac: float,
         iv = _call_interval(c, exp)
         if iv is None or exp.start is None or exp.end is None:
             continue
-        frac = _overlap_frac(iv[0], iv[1], exp.start, exp.end)
-        if (min_frac > 0 and frac >= min_frac) or (min_frac == 0 and frac > 0):
+        if min_frac > 0:
+            if _reciprocal_overlap(iv[0], iv[1], exp.start, exp.end) >= min_frac:
+                hits.append(c)
+        elif _overlap_bp(iv[0], iv[1], exp.start, exp.end) > 0:
             hits.append(c)
     return hits
 
@@ -240,16 +250,20 @@ def evaluate_one(exp: Expectation, qr: QueryResults) -> Outcome:
 
 
 def unmatched_calls(inventory: List[Expectation], results: Dict[str, QueryResults]):
-    """Medium/high calls that overlap no located inventory row of their query."""
+    """Medium/high calls that match no expected call of their query.
+
+    Only rows expecting a call (``inversion``) can explain a call: one inside
+    a ``none`` or ``no_call`` region is a candidate false positive too.
+    """
     out = []
     for q, qr in results.items():
-        located = [e for e in inventory if e.query == q and e.chrom != "*"
-                   and e.start is not None and e.end is not None]
+        expected_calls = [e for e in inventory if e.query == q and e.expected == "inversion"]
         for c in qr.calls:
             if c["confidence"] not in CALL_CONFIDENCES:
                 continue
-            if not any(_call_interval(c, e) and _overlap_frac(*_call_interval(c, e), e.start, e.end) > 0
-                       for e in located):
+            if not any(c in _calls_overlapping(QueryResults(calls=[c]), e, MIN_OVERLAP,
+                                               types=("inversion",))
+                       for e in expected_calls):
                 out.append((q, c))
     return out
 

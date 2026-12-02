@@ -26,7 +26,7 @@ Downloads resume, and verified files are skipped on reruns. Writes
 `DATA_DIR/reference.fa.gz` and `DATA_DIR/assemblies.tsv` (the `--fofn`).
 
 ```bash
-sbatch -c 4 --mem 32G -t 2-0 --wrap "benchmarks/human/run_dnadis.sh DATA_DIR OUT_DIR --cluster --partition cpuq --max-threads-dist 32 --max-mem-dist 128"
+sbatch -c 4 --mem 128G -t 2-0 --wrap "benchmarks/human/run_dnadis.sh DATA_DIR OUT_DIR --cluster --partition cpuq --max-threads-dist 32 --max-mem-dist 128"
 ```
 
 `run_dnadis.sh` runs nucleotide mode with the vertebrate telomere motif
@@ -41,8 +41,9 @@ DNADIS_HUMAN_RESULTS=OUT_DIR pytest -m integration tests/test_human_benchmark.py
 
 `evaluate.py` writes `OUT_DIR/benchmark_report.tsv` (one row per
 inventory row: pass / fail / not_scored, with what dnadis reported) and
-`OUT_DIR/unmatched_calls.tsv` (medium/high rearrangement calls that overlap
-no inventory row, i.e. candidate false positives). It exits non-zero when a
+`OUT_DIR/unmatched_calls.tsv` (medium/high rearrangement calls that match no
+expected inversion, i.e. candidate false positives, including calls inside
+documented but unscored regions). It exits non-zero when a
 `hard` row fails; the integration test asserts the same and warns when
 fewer than 70% of the `scored` rows are found.
 
@@ -95,9 +96,11 @@ give both GRCh38 and CHM13 coordinates) are compared with
 `coord_system=query` rows with the query sequence of that name
 (`original_name`).
 
-A call matches an `inversion` row when it overlaps it by at least half of the
-shorter of the two intervals; inversions flanked by segmental duplications
-are often called between the duplications.
+A call matches an `inversion` row when the two intervals overlap by at least
+half of each (reciprocal overlap), so neither a small call inside a large
+expected inversion nor a chromosome-wide call over a small one counts.
+Translocation and fusion calls carry reference coordinates on their partner
+chromosome, and are compared on it.
 
 ## Known blind spots
 

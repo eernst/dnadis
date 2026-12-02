@@ -6,7 +6,8 @@
 # Reads sources.tsv (next to this script). Each file is downloaded to
 # DEST_DIR/<file>.part (resumed if present), checked against its size and,
 # where one is published, its md5, then renamed into place. A verified file
-# leaves DEST_DIR/<file>.ok holding its size and md5, so reruns skip it.
+# leaves DEST_DIR/<file>.ok holding its size, md5 and mtime, so reruns skip
+# it while it is unchanged.
 # Writes DEST_DIR/assemblies.tsv (FOFN for dnadis --fofn) from the query rows.
 #
 # About 5.5 GB in total.
@@ -24,6 +25,7 @@ mkdir -p "$dest"
 dest="$(cd "$dest" && pwd)"
 
 file_size() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1"; }
+file_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
 file_md5() {
     if command -v md5sum >/dev/null; then md5sum "$1" | cut -d' ' -f1
     else md5 -q "$1"; fi
@@ -32,7 +34,10 @@ file_md5() {
 fetch() {
     local file="$1" url="$2" md5="$3" size="$4"
     local out="$dest/$file" ok="$dest/$file.ok"
-    if [[ -s "$out" && -s "$ok" ]] && [[ "$(cut -f1 "$ok")" == "$(file_size "$out")" ]]; then
+    # Verified earlier and untouched since (same size and mtime); otherwise
+    # check it again.
+    if [[ -s "$out" && -s "$ok" ]] \
+        && [[ "$(cut -f1,3 "$ok")" == "$(file_size "$out")"$'\t'"$(file_mtime "$out")" ]]; then
         echo "[done] $file (verified earlier)"
         return 0
     fi
@@ -58,7 +63,7 @@ fetch() {
         return 1
     fi
     mv "$out.part" "$out"
-    printf '%s\t%s\n' "$size" "$sum" > "$ok"
+    printf '%s\t%s\t%s\n' "$size" "$sum" "$(file_mtime "$out")" > "$ok"
     echo "[done] $file ($size bytes, md5 $sum)"
 }
 

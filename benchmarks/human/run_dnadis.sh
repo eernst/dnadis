@@ -8,9 +8,13 @@
 # on a compute node (e.g. inside an sbatch job) and, on a SLURM cluster,
 # add --cluster to submit each phase as its own job, e.g.
 #
-#   sbatch -c 4 --mem 32G -t 2-0 --wrap \
+#   sbatch -c 4 --mem 128G -t 2-0 --wrap \
 #     "benchmarks/human/run_dnadis.sh DATA OUT --cluster --partition cpuq \
 #        --max-threads-dist 32 --max-mem-dist 128"
+#
+# The coordinator itself holds query sequences for the phases it runs
+# in-process (several assemblies at once in multi-assembly mode), hence the
+# 128 GB.
 #
 # Skipped, since evaluate.py does not score them: compleasm, rDNA consensus
 # and the HTML report (set DNADIS_BENCH_PLOT=1 to keep the report).
@@ -41,6 +45,6 @@ exec python "$dnadis" \
     --telomere-motif TTAGGG \
     --skip-compleasm \
     --skip-rdna-consensus \
-    "${plot[@]}" \
+    ${plot[@]+"${plot[@]}"} \
     --log-file "$out/dnadis.log" \
     "$@"
