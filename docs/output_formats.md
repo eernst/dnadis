@@ -427,6 +427,7 @@ A translocation run must cover ≥ 50 kb of the contig with ≥ 10 kb aligned (`
 **Confidence.** It comes from `span_bp`:
 - Reciprocal, whole-arm and inversion calls are `high` above 1 Mb and `medium` from 50 kb to 1 Mb; runs under 50 kb are not called.
 - Other translocations are `medium` above 1 Mb and `low` otherwise. In protein mode, translocations and fusions with a homeolog partner are `low` (see *Protein mode*).
+- A translocation between the two sex chromosomes (chrX and chrY, chrZ and chrW) is `low` in either mode, with `other sex chromosome` in `evidence`: pseudoautosomal and other gametologous sequence aligns to either of them.
 - Fusions are `high` when both sides span > 1 Mb of the contig, and `low` otherwise. A sub-Mb piece of another chromosome's end at a contig end can also be a small terminal translocation, or subtelomeric sequence that several chromosome ends share. In protein mode a homeolog partner is `low`, as for translocations.
 - Fissions (one reference split across contigs that together cover ≥ 50% of it, none covering > 90%) are scored like reciprocal calls when the contigs cover > 80% of the reference, and like other translocations otherwise.
 
