@@ -357,8 +357,7 @@ def prepare_reference(args, ref_outprefix: Path) -> ReferenceContext:
     # --- Prepare rDNA reference ---
     rdna_ref_path: Optional[Path] = None
     if not args.skip_rdna:
-        script_dir = Path(__file__).resolve().parent
-        rdna_ref_path = prepare_rdna_reference(args.rdna_ref, script_dir)
+        rdna_ref_path = prepare_rdna_reference(args.rdna_ref)
 
     logger.done("Reference preparation complete")
 
@@ -1403,14 +1402,13 @@ def run_assembly(
     rdna_rerouted = False
     if not args.skip_rdna_consensus and not args.skip_rdna and rdna_hit_intervals:
         logger.phase("Phase 14: Building rDNA consensus from query assembly")
+        from dnadis.detection.rdna import rdna_features_path, rdna_period_bounds
         from dnadis.detection.rdna_consensus import build_rdna_consensus
 
         # Build classification lookup for annotation
         clf_lookup = {clf.original_name: clf.classification for clf in classifications}
 
-        rdna_ref_features = None
-        if getattr(args, 'rdna_ref_features', None):
-            rdna_ref_features = Path(args.rdna_ref_features)
+        rdna_ref_features = rdna_features_path(rdna_ref, getattr(args, 'rdna_ref_features', None))
 
         rdna_consensus_obj, rdna_loci, rdna_arrays = build_rdna_consensus(
             query_fasta=qry,
@@ -1421,6 +1419,7 @@ def run_assembly(
             threads=args.threads,
             rdna_ref_features_path=rdna_ref_features,
             classifications=clf_lookup,
+            period_bounds=rdna_period_bounds(rdna_ref),
         )
 
         if rdna_consensus_obj:
@@ -1432,7 +1431,11 @@ def run_assembly(
 
             # Reclassify contigs using consensus-based rDNA coverage
             # Only reclassify contigs that are not already chromosomes or organelles
-            if rdna_loci:
+            # Without rRNA gene positions on the consensus, loci are not
+            # limited to ones with gene sequence (an IGS-only hit can be a
+            # genome-wide repeat), so contigs are not rerouted from them; the
+            # seed-hit fallback below still reroutes rDNA-rich fragments.
+            if rdna_loci and rdna_consensus_obj and rdna_consensus_obj.sub_features:
                 from dnadis.detection.rdna_consensus import identify_rdna_contigs_from_loci
                 exclude_from_reclass = chromosome_contigs | organelle_calls.organelle_contigs()
 
@@ -1518,6 +1521,7 @@ def run_assembly(
     # Without consensus-based rerouting, fall back to the seed BLAST hits so
     # chromosome fragments made up mostly of rDNA are still moved to rDNA.
     if not rdna_rerouted and rdna_hit_intervals:
+        from dnadis.detection.rdna import rdna_period_bounds
         from dnadis.detection.rdna_consensus import detect_rdna_repeat_period, rdna_span_coverage
         frag_intervals = {
             clf.original_name: rdna_hit_intervals[clf.original_name]
@@ -1527,6 +1531,7 @@ def run_assembly(
         if frag_intervals:
             rdna_period = detect_rdna_repeat_period(
                 qry, rdna_hit_intervals, qry_lengths, work_dir / "rdna_period",
+                period_bounds=rdna_period_bounds(ref_ctx.rdna_ref),
             )
             seed_cov = rdna_span_coverage(frag_intervals, qry_lengths, rdna_period)
             n_reclassified = 0
@@ -2262,7 +2267,8 @@ def main():
     )
     refs.add_argument(
         "--rdna-ref", type=str, default=None,
-        help="rDNA reference FASTA, or 'default' for bundled Arabidopsis 45S reference.",
+        help="rDNA reference FASTA, or a bundled 45S rDNA unit: 'arabidopsis' (the default) "
+        "or 'human'.",
     )
     refs.add_argument(
         "--centrifuger-idx", type=str, default=None,
@@ -2452,8 +2458,9 @@ def main():
     )
     rdna_thresh.add_argument(
         "--rdna-ref-features", type=str, default=None, metavar="TSV",
-        help="Sub-feature coordinate TSV for the rDNA reference (columns: feature, start, end). "
-        "Default: use bundled Arabidopsis 45S features if using default reference.",
+        help="Sub-feature coordinate TSV for the rDNA reference (columns: feature, start, end; "
+        "1-based inclusive). Used to place the rRNA genes on the rDNA consensus when Infernal "
+        "is unavailable. Default: the bundled TSV of a bundled --rdna-ref.",
     )
 
     # =========================================================================

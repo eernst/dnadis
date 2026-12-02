@@ -7,6 +7,7 @@ Contains functions for identifying contigs with significant ribosomal DNA conten
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -21,37 +22,87 @@ from dnadis.utils.logging_config import get_logger
 logger = get_logger("rdna")
 
 
-def prepare_rdna_reference(
-    rdna_ref_arg: Optional[str],
-    script_dir: Path,
-) -> Optional[Path]:
-    """Prepare rDNA reference FASTA.
+RDNA_DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "rdna"
 
-    If rdna_ref_arg is None or 'default', search for data/athal-45s-ref.fa in:
-      1. script_dir/data/ (for package installations)
-      2. script_dir/../data/ (for running from repo root via shim)
-    Otherwise, use the provided path.
+@dataclass(frozen=True)
+class RdnaPreset:
+    """A bundled 45S reference: one transcription unit (18S-5.8S-25S/28S
+    with its spacers) and the length range of the species' whole repeat
+    unit (transcribed region + IGS), which bounds rDNA period detection."""
+    fasta: str
+    min_period: int
+    max_period: int
+
+
+# By preset name.  Plant units are about 10 kb; human units about 43-45 kb,
+# of which the IGS (about 31 kb, rich in Alu and other repeats, left out of
+# the bundled unit) is the larger part.
+RDNA_REF_PRESETS: Dict[str, RdnaPreset] = {
+    "arabidopsis": RdnaPreset("athal-45s-ref.fa", 5_000, 25_000),
+    "human": RdnaPreset("human-45s-ref.fa", 30_000, 60_000),
+}
+DEFAULT_RDNA_PRESET = "arabidopsis"
+
+
+def _preset_for(rdna_ref: Optional[Path]) -> Optional[RdnaPreset]:
+    if rdna_ref is None:
+        return None
+    for preset in RDNA_REF_PRESETS.values():
+        if Path(rdna_ref).resolve() == (RDNA_DATA_DIR / preset.fasta).resolve():
+            return preset
+    return None
+
+
+def rdna_features_path(rdna_ref: Optional[Path], features_arg: Optional[str] = None) -> Optional[Path]:
+    """Sub-feature TSV for the rDNA reference: ``--rdna-ref-features`` if
+    given, else the bundled one next to a bundled reference
+    (``<name>-features.tsv`` for ``<name>-ref.fa``), else None."""
+    if features_arg:
+        return Path(features_arg)
+    preset = _preset_for(rdna_ref)
+    if preset is None:
+        return None
+    path = RDNA_DATA_DIR / preset.fasta.replace("-ref.fa", "-features.tsv")
+    return path if path.exists() else None
+
+
+def rdna_period_bounds(rdna_ref: Optional[Path]) -> Tuple[int, int]:
+    """(min, max) rDNA repeat unit for a reference from
+    ``prepare_rdna_reference``: the preset's range for a bundled reference,
+    else the plant-sized default of rdna_consensus.py."""
+    from dnadis.detection.rdna_consensus import DEFAULT_PERIOD_BOUNDS
+    preset = _preset_for(rdna_ref)
+    if preset is not None:
+        return preset.min_period, preset.max_period
+    return DEFAULT_PERIOD_BOUNDS
+
+
+def prepare_rdna_reference(rdna_ref_arg: Optional[str | Path]) -> Optional[Path]:
+    """Resolve ``--rdna-ref`` to a FASTA path.
+
+    An existing file is used as given. Otherwise the value names a bundled
+    reference (``RDNA_REF_PRESETS``, any case); ``None`` or ``default`` is
+    ``DEFAULT_RDNA_PRESET``. Returns None, with a warning, when neither
+    applies.
     """
-    if rdna_ref_arg is None or rdna_ref_arg.lower() == "default":
-        # Search multiple locations for the default reference
-        search_paths = [
-            script_dir / "data" / "athal-45s-ref.fa",
-            script_dir.parent / "data" / "athal-45s-ref.fa",
-        ]
-        for default_path in search_paths:
-            if default_path.exists():
-                logger.info(f"Using default rDNA reference: {default_path}")
-                return default_path
+    arg = str(rdna_ref_arg) if rdna_ref_arg is not None else "default"
+    if Path(arg).is_file():
+        logger.info(f"Using user-provided rDNA reference: {arg}")
+        return Path(arg)
 
-        logger.warning(f"Default rDNA reference not found in: {[str(p) for p in search_paths]}")
+    preset = arg.lower()
+    if preset == "default":
+        preset = DEFAULT_RDNA_PRESET
+    if preset in RDNA_REF_PRESETS:
+        path = RDNA_DATA_DIR / RDNA_REF_PRESETS[preset].fasta
+        if path.exists():
+            logger.info(f"Using bundled {preset} rDNA reference: {path}")
+            return path
+        logger.warning(f"Bundled {preset} rDNA reference not found: {path}")
         return None
 
-    rdna_path = Path(rdna_ref_arg)
-    if rdna_path.exists():
-        logger.info(f"Using user-provided rDNA reference: {rdna_path}")
-        return rdna_path
-
-    logger.warning(f"rDNA reference not found: {rdna_ref_arg}")
+    logger.warning(f"rDNA reference not found: {arg} (not a file, and not one of the "
+                   f"bundled references: {', '.join(sorted(RDNA_REF_PRESETS))})")
     return None
 
 

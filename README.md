@@ -266,7 +266,7 @@ Gap-compressed identity (minimap2 `de`) is used because accessions differ by ins
 |----------|-------------|
 | `--chrC-ref` | Chloroplast reference FASTA; every sequence in it is used, replacing those found in `--ref` (default: organelle sequences in `--ref`, see [Organelle references](#organelle-references)) |
 | `--chrM-ref` | Mitochondrion reference FASTA; as `--chrC-ref` |
-| `--rdna-ref` | rDNA reference FASTA, or 'default' for bundled Arabidopsis 45S |
+| `--rdna-ref` | rDNA reference FASTA, or a bundled 45S unit: `arabidopsis` (default) or `human` (see [rDNA references](#rdna-references)) |
 | `--skip-rdna-consensus` | Skip building consensus 45S rDNA and annotating rDNA loci (enabled by default) |
 | `--centrifuger-idx` | Centrifuger index prefix for cobiont screening |
 
@@ -529,12 +529,23 @@ Reference preparation runs first: read reference genome, compute GC statistics, 
 By default, the tool builds a species-specific consensus 45S rDNA sequence from the query assembly and uses it to annotate ribosomal RNA genes with accurate sub-feature boundaries. This step runs automatically unless `--skip-rdna-consensus` is set.
 
 **Pipeline:**
-1. Extract rDNA array regions from the assembly using BLAST against a reference 45S sequence (hits are joined across hit-free stretches up to 25 kb, so an array including its IGS is one region)
-2. Detect the repeat period as the most common distance between recurrences of the same k-mer within array regions (5–25 kb)
+1. Extract rDNA array regions from the assembly using BLAST against a reference 45S sequence (hits are joined across hit-free stretches up to the largest expected repeat unit, so an array including its IGS is one region)
+2. Detect the repeat period as the most common distance between recurrences of the same k-mer within array regions, within the expected repeat unit range (5–25 kb; 30–60 kb with `--rdna-ref human`)
 3. Cluster individual copies and select a consensus representative
-4. Annotate rRNA sub-features (18S, 5.8S, 25S/28S) and internal transcribed spacers (ITS1, ITS2) using Infernal/cmscan with Rfam covariance models
-5. Write GFF3 file with hierarchical feature structure (rRNA_gene parent with rRNA and ITS children)
+4. Annotate rRNA sub-features (18S, 5.8S, 25S/28S) and internal transcribed spacers (ITS1, ITS2) using Infernal/cmscan with Rfam covariance models (or the reference's feature TSV, see below); the consensus is rotated to start at 18S, since a copy cut from the array at any point can split a gene across its ends
+5. Annotate every contig with the consensus; hits covering none of the transcribed region (18S to 25S/28S) are not loci, since the IGS of some species (Alu, L1 and other repeats in mammals) shares sequence with the rest of the genome. Write GFF3 file with hierarchical feature structure (rRNA_gene parent with rRNA and ITS children)
 6. Reclassify contigs that are mostly rDNA (array span ≥ `--rdna-min-cov` of the contig) as `rDNA`, including chromosome fragments; chromosome-length contigs with a reference assignment are not reclassified
+
+**rDNA references:** `--rdna-ref` takes a FASTA file or the name of a bundled 45S unit (`dnadis/data/rdna/`):
+
+| Name | Sequence | Expected repeat unit |
+|---|---|---|
+| `arabidopsis` (default) | *Arabidopsis thaliana* Col-0 45S, CP002686.1:14195483-14204860 (9.4 kb) | 5–25 kb |
+| `human` | human 45S transcribed region, 5′ETS to 3′ETS of KY962518.1 (13.3 kb, positions 1–13,332) | 30–60 kb |
+
+The human reference leaves out the intergenic spacer of KY962518.1 (about 31 kb), which carries Alu, L1 and other repeats found throughout the genome. The 45S region is conserved enough for the Arabidopsis unit to find rDNA in other plants; a reference from a closer species finds more of it. The expected repeat unit range bounds period detection and region joining in the consensus step; a FASTA file given by path uses the 5–25 kb range.
+
+The consensus step needs the positions of the rRNA genes on the consensus: hits that cover none of 18S to 25S/28S are not counted as rDNA loci. Infernal finds them when it is installed. Otherwise they are carried over from the reference's sub-feature TSV by aligning the reference to the consensus: the bundled TSV for a bundled reference, or `--rdna-ref-features` for your own (columns `feature`, `start`, `end`, 1-based inclusive). With neither, loci are not filtered and contigs are reclassified as `rDNA` from the seed BLAST hits only.
 
 **rDNA span coverage:** the probe often does not align across the IGS, so the matched bp underestimate how much of a contig is rDNA array. Coverage is instead the summed length of array spans: walking the contig from the first rDNA hit, a span extends to the next hit if the hit-free stretch between them is at most one repeat unit (the period from step 2) and splits otherwise, so unique sequence between separate arrays is not counted. With `--skip-rdna-consensus` (or if no consensus is built), chromosome fragments are still reclassified the same way using the seed BLAST hits, with the period detected from them.
 

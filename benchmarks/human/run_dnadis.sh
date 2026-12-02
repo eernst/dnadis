@@ -43,6 +43,7 @@ exec python "$dnadis" \
     -o "$out" \
     --synteny-mode nucleotide \
     --telomere-motif TTAGGG \
+    --rdna-ref human \
     --skip-compleasm \
     --skip-rdna-consensus \
     ${plot[@]+"${plot[@]}"} \

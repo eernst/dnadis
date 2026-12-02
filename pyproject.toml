@@ -15,3 +15,6 @@ dnadis = "dnadis.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["dnadis*"]
+
+[tool.setuptools.package-data]
+dnadis = ["data/rdna/*", "data/rfam/*"]
