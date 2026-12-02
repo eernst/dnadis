@@ -2309,7 +2309,7 @@ def classify_all_contigs(
 
     assign_ref_copies(classifications, ref_footprints)
     mark_fission_pieces(classifications, ev.macro_block_rows, ref_lengths or {},
-                        telomere_results)
+                        telomere_results, min_cover=chr_scale_threshold)
     demote_split_copies(classifications, ref_footprints)
 
     # Infer query subgenomes when multiple contigs map to same reference.

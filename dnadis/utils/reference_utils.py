@@ -374,6 +374,7 @@ def get_min_nuclear_chrom_length(ref_lengths: Dict[str, int]) -> int:
 def split_chrom_subgenome(
     ref_id: str,
     patterns: Optional[List[re.Pattern[str]]] = None,
+    dnadis_name: bool = False,
 ) -> tuple[str, str]:
     """Split reference ID into chromosome and subgenome components.
 
@@ -381,6 +382,10 @@ def split_chrom_subgenome(
         ref_id: Reference sequence ID (e.g., "chr1A", "Chr5", "chrM")
         patterns: Optional list of compiled regex patterns to use. If None,
                   uses get_ref_id_patterns() (global/default patterns).
+        dnadis_name: ``ref_id`` is a contig name dnadis gave (e.g. a
+                  ``chrs.fasta`` header), so a fission piece suffix
+                  (``_p<n>``) is stripped too.  Off for reference IDs,
+                  where a name like ``chr3_p1`` is its own sequence.
 
     Returns:
         Tuple of (chrom_id, subgenome). Subgenome is "NA" if not present.
@@ -403,9 +408,12 @@ def split_chrom_subgenome(
     # like chr6A_s2_f1, chr1A_c2 or chr1A_c2_p1 are recognized as belonging to
     # their base chromosome.
     # Naming scheme: chr<ref>(_s<set>)?((_c<copy>)?(_p<piece>)?|_f<frag>)
-    # Strip right-to-left: first _f1/_c2/_c2_p1/_p1, then _s1/_s2.  Single
-    # uppercase letters (_B, _C) are the set labels of earlier dnadis versions.
-    base_id = re.sub(r"(_c\d+)?_[fp]\d+$|_c\d+$", "", norm_id)
+    # Strip right-to-left: first _f1/_c2 (and with dnadis_name, _c2_p1/_p1),
+    # then _s1/_s2.  Single uppercase letters (_B, _C) are the set labels of
+    # earlier dnadis versions.
+    if dnadis_name:
+        norm_id = re.sub(r"_p\d+$", "", norm_id)
+    base_id = re.sub(r"_[fc]\d+$", "", norm_id)
     base_id = re.sub(r"_(s\d+|[A-Z])$", "", base_id)
 
     active_patterns = patterns if patterns is not None else get_ref_id_patterns()

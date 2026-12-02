@@ -1512,7 +1512,52 @@ def test_fission_piece_names():
 def test_piece_names_resolve_to_their_chromosome():
     from dnadis.utils.reference_utils import split_chrom_subgenome
     for name in ("chr1A_p1", "chr1A_c2_p2", "chr1A_s2_c1_p1", "chr1A_s1_f3", "chr1A_c2"):
-        assert split_chrom_subgenome(name) == ("chr1", "A"), name
+        assert split_chrom_subgenome(name, dnadis_name=True) == ("chr1", "A"), name
+
+
+def test_reference_ids_keep_a_piece_like_suffix():
+    """A reference sequence named like a piece is its own sequence, not a
+    piece of the chromosome; only dnadis contig names drop _p<n>."""
+    from dnadis.utils.reference_utils import split_chrom_subgenome
+    assert split_chrom_subgenome("chr3_p1") != ("chr3", "NA")
+    assert split_chrom_subgenome("chr3_p1", dnadis_name=True) == ("chr3", "NA")
+
+
+def test_fission_pieces_with_a_c_rich_motif_are_outward():
+    """Arrays point outward whichever strand of the repeat --telomere-motif
+    gives: C-rich runs at the 5' end, G-rich runs at the 3' end."""
+    from dnadis.detection.telomere import detect_telomeres_single
+    import random
+    rng = random.Random(2)
+    piece = ("CCCTAAA" * 300 + "".join(rng.choice("ACGT") for _ in range(30_000))
+             + "TTTAGGG" * 300)
+    for motif in ("TTTAGGG", "CCCTAAA"):
+        t = detect_telomeres_single(piece, motif=motif)
+        assert t.has_5p_telomere and t.has_3p_telomere, motif
+        assert t.telomere_5p_outward and t.telomere_3p_outward, motif
+    vert = "CCCTAA" * 300 + "ACGT" * 5_000 + "TTAGGG" * 300
+    for motif in ("TTAGGG", "CCCTAA"):
+        t = detect_telomeres_single(vert, motif=motif)
+        assert t.telomere_5p_outward and t.telomere_3p_outward, motif
+    # Inward arrays stay inward with either motif strand.
+    inward = "TTTAGGG" * 300 + "ACGT" * 5_000 + "CCCTAAA" * 300
+    for motif in ("TTTAGGG", "CCCTAAA"):
+        t = detect_telomeres_single(inward, motif=motif)
+        assert not t.telomere_5p_outward and not t.telomere_3p_outward, motif
+
+
+def test_fission_coverage_threshold_follows_the_option():
+    """mark_fission_pieces takes the coverage floor from the caller
+    (--chr-scale-ref-coverage in classify_all_contigs)."""
+    a, b = _chrom_clf("A", 12_000_000), _chrom_clf("B", 12_000_000)
+    rows = (_side("A", 12_000_000, "chr1", 0, 12_000_000, 0, 12_000_000)
+            + _side("B", 12_000_000, "chr1", 0, 12_000_000,
+                    12_000_000, 24_000_000, chain_id=10))   # 60% of chr1
+    from dnadis.classification.classifier import _build_ref_footprints, assign_ref_copies
+    from dnadis.detection.rearrangements import mark_fission_pieces
+    assign_ref_copies([a, b], _build_ref_footprints(rows))
+    assert mark_fission_pieces([a, b], rows, {"chr1": _CHR_LEN}) == []
+    assert len(mark_fission_pieces([a, b], rows, {"chr1": _CHR_LEN}, min_cover=0.5)) == 1
 
 
 def test_fission_copy_counts_once_as_a_subgenome_copy():

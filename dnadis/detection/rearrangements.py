@@ -1200,10 +1200,10 @@ _FISSION_MAX_OVERLAP = 0.2
 # footprints >= 0.5 of their reference.
 _FISSION_MIN_PIECE_FRAC = 0.1
 # The pieces' footprints together span at least this fraction of the
-# reference: the threshold at which one contig counts as chromosome-scale by
-# reference span (--chr-scale-ref-coverage default).  On the same runs 92% of
-# single two-telomere contigs spanned >= 0.86 of their reference, and 97%
-# >= 0.7.
+# reference by default; classify_all_contigs() passes --chr-scale-ref-coverage,
+# the fraction at which one contig counts as chromosome-scale by reference
+# span (default 0.70).  On the same runs 92% of single two-telomere contigs
+# spanned >= 0.86 of their reference, and 97% >= 0.7.
 _FISSION_MIN_COVER = 0.70
 
 
@@ -1259,6 +1259,7 @@ def mark_fission_pieces(
     macro_block_rows: List[Tuple],
     ref_lengths: Dict[str, int],
     telomere_results: Optional[Dict] = None,
+    min_cover: float = _FISSION_MIN_COVER,
 ) -> List[List]:
     """Find copies of a reference chromosome held by several complete
     chromosomes and set ``ref_piece`` on their pieces.
@@ -1270,7 +1271,7 @@ def mark_fission_pieces(
     footprints (:func:`end_to_end_footprints`) each span
     >= ``_FISSION_MIN_PIECE_FRAC`` of the reference, pairwise share at most
     ``_FISSION_MAX_OVERLAP`` of the shorter one, and together span
-    >= ``_FISSION_MIN_COVER`` of it.  Two-telomere contigs below the piece
+    >= ``min_cover`` of it.  Two-telomere contigs below the piece
     floor are not pieces; other pieces of the copy (telomere-less) are left
     as they are.  ``ref_piece`` numbers the pieces by footprint start
     (1 = leftmost); it is cleared on every other contig.
@@ -1315,7 +1316,7 @@ def mark_fission_pieces(
             for i, (a, _) in enumerate(pieces) for b, _ in pieces[i + 1:]
         )
         _, covered = merge_intervals([fp for fp, _ in pieces])
-        if not complementary or covered < _FISSION_MIN_COVER * ref_len:
+        if not complementary or covered < min_cover * ref_len:
             continue
         for i, (_, c) in enumerate(pieces, start=1):
             c.ref_piece = i

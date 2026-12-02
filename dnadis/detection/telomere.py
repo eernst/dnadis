@@ -84,6 +84,14 @@ def _stranded_telomere_runs(
     return out[0], out[1], out[2], out[3]
 
 
+def _g_rich_strand(motif: str) -> str:
+    """The G-rich strand of a telomere motif (the 3' overhang strand), given
+    either strand: the motif or its reverse complement, whichever has more G."""
+    motif = motif.upper()
+    rc = reverse_complement(motif)
+    return motif if motif.count("G") >= rc.count("G") else rc
+
+
 def telomere_arrays(
     sequence: str,
     motif: str = DEFAULT_TELOMERE_MOTIF,
@@ -154,15 +162,16 @@ def detect_telomeres_single(
     five_prime = sequence[:window]
     three_prime = sequence[-window:] if seq_len > window else sequence[window:]
 
-    # A chromosome's right end carries the motif (TTTAGGG...3'), its left end
-    # the reverse complement (5'...CCCTAAA), so runs pointing out of the
-    # contig are the reverse complement at the 5' end and the motif at the 3'
-    # end.  Both strands count towards the call; the orientation is recorded
-    # separately (an assembly break inside an interstitial array in
-    # head-to-tail orientation leaves one side ending in runs that point
-    # inward).
-    f5, c5f, r5, c5r = _stranded_telomere_runs(five_prime, motif, min_repeats)
-    f3, c3f, r3, c3r = _stranded_telomere_runs(three_prime, motif, min_repeats)
+    # A chromosome's right end carries the G-rich strand of the repeat
+    # (TTTAGGG...3'), its left end the C-rich one (5'...CCCTAAA), so runs
+    # pointing out of the contig are C-rich at the 5' end and G-rich at the
+    # 3' end, whichever strand ``motif`` was given as.  Both strands count
+    # towards the call; the orientation is recorded separately (an assembly
+    # break inside an interstitial array in head-to-tail orientation leaves
+    # one side ending in runs that point inward).
+    g_rich = _g_rich_strand(motif)
+    f5, c5f, r5, c5r = _stranded_telomere_runs(five_prime, g_rich, min_repeats)
+    f3, c3f, r3, c3r = _stranded_telomere_runs(three_prime, g_rich, min_repeats)
     bp_5p, count_5p = f5 + r5, max(c5f, c5r)
     bp_3p, count_3p = f3 + r3, max(c3f, c3r)
 
