@@ -394,14 +394,14 @@ A translocation run must cover ≥ 50 kb of the contig with ≥ 10 kb aligned (`
 - Otherwise it is `whole_arm_translocation` when it starts or ends within min(100 kb, 2% of the contig length) of one contig end, and no run to the same reference that passes the gates reaches the other end.
 - Any other translocation run is `translocation`.
 
-**Fusions.** A `fusion` is a contig that holds two nuclear chromosomes end to end. Organelles and unplaced scaffolds never count; nor do chromosome names that do not match a nuclear pattern (`--ref-id-pattern`). At most one fusion is called per contig.
+**Fusions.** A `fusion` is a contig that holds two nuclear chromosomes end to end. Organelles never count, nor do unplaced or unlocalized sequences: names such as `chrUn_*`, `*_random`, `scaffold_*`, contig or alternate-locus names, or, when the reference has chromosomes that match a nuclear pattern, sequences shorter than half the smallest of them. Other names count whether or not they match a nuclear pattern, so sex chromosomes (`chrX`, `chrZ`), Roman-numbered and linkage-group names do too. At most one fusion is called per contig.
 
 - Each chromosome's *side* is its runs that pass the translocation gates and are at least 10% of its largest run. On a repeat-rich genome one chromosome aligns as a few runs of tens of Mb.
 - A side's reference footprint must be at least a quarter of its contig span. An rDNA or other tandem array aligns Mb of contig to a few tens of kb of reference.
 - In protein mode each side needs ≥ 3 genes and ≥ 3 segments.
 - The partner is the largest other side that overlaps the assigned chromosome's side by ≤ 10% of the shorter one.
 - The two sides must span ≥ 2/3 of the contig together, so each reaches toward one contig end. The junction is midway between them.
-- Neither chromosome may have runs on the other's side of the junction amounting to > 10% of the other side. A segment inserted near a contig end, with the contig's own chromosome on both sides of it, is not a fusion.
+- Neither chromosome may have runs on the other's side of the junction amounting to > 10% of the other side; where the two sides overlap, the overlap does not count. A segment inserted near a contig end, with the contig's own chromosome on both sides of it, is not a fusion.
 - Runs of other nuclear chromosomes inside a side may cover ≤ 25% of the side. In protein mode runs to the side's homeologs do not count.
 - Each side must be *chromosome-scale* or *join at a chromosome end*:
   - chromosome-scale: the reference positions at its two ends lie ≥ half the chromosome apart;
@@ -409,6 +409,7 @@ A translocation run must cover ≥ 50 kb of the contig with ≥ 10 kb aligned (`
   - Each position is the weighted median over the blocks holding the 10% of the side's aligned bp nearest that end, since repeat copies inside a side align anywhere on the chromosome.
   - The reference distance between a side's two end positions may be at most five times its extent on the contig; scattered blocks whose ends lie far apart on the reference are not one segment. The ratio follows the chromosome-size ratio between reference and assembly (about 1 within a genus, 2–3 against a reference from another genus with chromosomes about twice as large).
   - A side that meets neither test joins the other inside its chromosome, as an exchange of segments does. The translocation calls report those.
+- Two chromosome-scale sides can still meet inside both chromosomes. When another contig, assigned to one of the two chromosomes, carries the rest of both (≥ 50 kb of its own chromosome, and a run of the other that passes the translocation gates, each lying on the reference beyond this contig's junction), the two contigs exchanged segments and no fusion is called; both report a reciprocal translocation. A run of the partner chromosome that lies inside this contig's own side (a shared repeat or a duplicated segment) does not count.
 - A fusion call replaces the contig's translocation calls to the partner whose run has at least half of its extent inside the partner's side, when the fusion is at least as confident. A more confident run (a `medium` call beside a `low` fusion) is kept, with `partner side of a low-confidence fusion` in `evidence`.
 
 **Confidence.** It comes from `span_bp`:

@@ -8,6 +8,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dnadis.detection.rearrangements import detect_rearrangements
@@ -285,7 +287,7 @@ def test_nucleotide_mode_skips_gene_and_segment_gates():
             14_500_000, 15_990_000, 1_490_000, 600_000,
             600_000, 600_000, "0.990000", 600_000.0,
             1, 0,  # one segment, zero genes
-            0, 1_490_000,
+            5_000_000, 6_490_000,  # inside chrB, so not a fusion
         ),
     ]
     calls = detect_rearrangements(
@@ -910,6 +912,8 @@ def test_small_two_piece_inversion_stays_whole():
     assert [(c.query_start, c.query_end, c.span_bp) for c in inv] == [
         (50_000_000, 50_160_000, 60_000),
     ]
+
+
 # ---------------------------------------------------------------------------
 # Fusions
 # ---------------------------------------------------------------------------
@@ -1177,3 +1181,100 @@ def test_side_stretched_by_a_larger_reference_is_kept():
     calls = _fusions(rows, "chr1", 20_000_000)
     assert len(calls) == 1
     assert calls[0].confidence == "high"
+
+
+def test_sex_chromosome_partner_is_a_fusion():
+    """chrX matches no nuclear pattern but is a chromosome."""
+    rows = (_side("ctg", 40_000_000, "chrX", 0, 20_000_000, 0, 20_000_000)
+            + _side("ctg", 40_000_000, "chr2", 20_000_000, 40_000_000,
+                    _CHR_LEN, 20_000_000, chain_id=20))
+    calls = _fusions(rows, "chr2", 40_000_000)
+    assert [(c.partner_ref_id, c.confidence) for c in calls] == [("chrX", "high")]
+
+
+def test_linkage_group_names_are_fusion_chromosomes():
+    """A reference with no nuclear-pattern names (LG1, LG2)."""
+    rows = (_side("ctg", 40_000_000, "LG1", 0, 20_000_000, 0, 20_000_000)
+            + _side("ctg", 40_000_000, "LG2", 20_000_000, 40_000_000,
+                    _CHR_LEN, 20_000_000, chain_id=20))
+    calls = _fusions(rows, "LG1", 40_000_000)
+    assert [c.partner_ref_id for c in calls] == ["LG2"]
+
+
+@pytest.mark.parametrize("partner, length", [
+    ("chrUn_scaffold_7", 4_000_000),   # unplaced by name
+    ("scaffold_12", 4_000_000),
+    ("000123F", 4_000_000),            # short beside nuclear-pattern chromosomes
+])
+def test_unplaced_partner_is_not_a_fusion(partner, length):
+    rows = (_side("ctg", 24_000_000, "chr1", 0, 20_000_000, 0, 20_000_000)
+            + _side("ctg", 24_000_000, partner, 20_000_000, 24_000_000,
+                    length, 0, chain_id=20))
+    assert _fusions(rows, "chr1", 24_000_000,
+                    ref_lengths={"chr1": _CHR_LEN, partner: length}) == []
+
+
+def test_reciprocal_exchange_is_not_a_fusion():
+    """Two contigs that exchanged chromosome segments, each side
+    chromosome-scale: A = chr1 0-24 Mb + chr2 16-40 Mb, B = chr2 0-16 Mb +
+    chr1 24-40 Mb.  B carries the rest of both chromosomes, so both report
+    a reciprocal translocation and neither a fusion."""
+    rows = (_side("A", 48_000_000, "chr1", 0, 24_000_000, 0, 24_000_000)
+            + _side("A", 48_000_000, "chr2", 24_000_000, 48_000_000,
+                    16_000_000, 40_000_000, chain_id=20)
+            + _side("B", 32_000_000, "chr2", 0, 16_000_000, 0, 16_000_000,
+                    chain_id=40)
+            + _side("B", 32_000_000, "chr1", 16_000_000, 32_000_000,
+                    24_000_000, 40_000_000, chain_id=60))
+    calls = detect_rearrangements(
+        macro_block_rows=rows, best_ref={"A": "chr1", "B": "chr2"},
+        ref_lengths={"chr1": _CHR_LEN, "chr2": _CHR_LEN},
+        query_lengths={"A": 48_000_000, "B": 32_000_000},
+        synteny_mode="nucleotide",
+    )
+    assert sorted((c.contig, c.rearrangement_type) for c in calls
+                  if c.rearrangement_type != "fission") == [
+        ("A", "reciprocal_translocation"), ("B", "reciprocal_translocation"),
+    ]
+
+
+def test_partner_run_inside_the_fused_side_keeps_the_fusion():
+    """A contig assigned to the partner carries a 200 kb chr1 run that lies
+    inside the fused contig's own chr1 side (a shared or duplicated
+    segment), not in the rest of chr1: the fusion stands."""
+    rows = (_side("A", 48_000_000, "chr1", 0, 24_000_000, 0, 24_000_000)
+            + _side("A", 48_000_000, "chr2", 24_000_000, 48_000_000,
+                    16_000_000, 40_000_000, chain_id=20)
+            + _side("B", 16_200_000, "chr2", 0, 16_000_000, 0, 16_000_000,
+                    chain_id=40)
+            + _side("B", 16_200_000, "chr1", 16_000_000, 16_200_000,
+                    5_000_000, 5_200_000, n_blocks=1, chain_id=60))
+    calls = detect_rearrangements(
+        macro_block_rows=rows, best_ref={"A": "chr1", "B": "chr2"},
+        ref_lengths={"chr1": _CHR_LEN, "chr2": _CHR_LEN},
+        query_lengths={"A": 48_000_000, "B": 16_200_000},
+        synteny_mode="nucleotide",
+    )
+    assert [(c.contig, c.partner_ref_id) for c in calls
+            if c.rearrangement_type == "fusion"] == [("A", "chr2")]
+
+
+def test_overlap_of_a_sparse_side_does_not_count_past_the_junction():
+    """The partner side overlaps the assigned side by 1.9 Mb (allowed) and
+    is sparse (40% aligned) beyond it.  The overlap is not a run past the
+    junction."""
+    L = 40_000_000
+    rows = _side("ctg", L, "chr1", 0, 21_500_000, 0, 21_500_000)
+    rows.append(_macro_row("ctg", L, "chr2", qstart=19_600_000,
+                           qend=21_500_000, chain_id=100, union_bp=1_900_000,
+                           n_segments=1, gene_count=0, strand="-",
+                           ref_start=L - 21_500_000, ref_end=L - 19_600_000))
+    for i in range(22):
+        q = 22_000_000 + i * 800_000
+        rows.append(_macro_row("ctg", L, "chr2", qstart=q, qend=q + 330_000,
+                               chain_id=101 + i, union_bp=330_000,
+                               n_segments=1, gene_count=0, strand="-",
+                               ref_start=L - q - 330_000, ref_end=L - q))
+    calls = _fusions(rows, "chr1", L,
+                     ref_lengths={"chr1": L, "chr2": 30_000_000})
+    assert [c.partner_ref_id for c in calls] == ["chr2"]
