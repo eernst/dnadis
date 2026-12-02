@@ -2,7 +2,7 @@
 """
 Rearrangement detection module for dnadis.
 
-Classifies structural variants (translocations, inversions, fusions, fissions)
+Classifies structural variants (translocations, inversions, fusions)
 per contig from macro_block alignment evidence.  All detection is pure Python
 analysis of existing macro_block data — no external tools are required.
 
@@ -179,10 +179,6 @@ _MISASSEMBLY_MIMICS = {
     "fusion": (
         "Scaffolding error joining two chromosomes end-to-end, especially if "
         "both lack telomeres at the join"
-    ),
-    "fission": (
-        "Assembly fragmentation (gap in coverage or uncrossable repeat) rather "
-        "than a biological structural variant"
     ),
 }
 
@@ -1176,79 +1172,6 @@ def _fold_into_fusion(
 
 
 # ---------------------------------------------------------------------------
-# Fission detection (cross-contig, per reference)
-# ---------------------------------------------------------------------------
-
-def _detect_fissions(
-    contigs_for_ref: Dict[str, List[Tuple[str, int, int, int]]],
-    ref_lengths: Dict[str, int],
-) -> List[RearrangementCall]:
-    """Detect fissions: one reference split across multiple contigs.
-
-    Args:
-        contigs_for_ref: {ref_id: [(contig, contig_len, ref_min, ref_max), ...]}
-        ref_lengths: Reference chromosome lengths.
-        best_ref: Contig → assigned ref mapping.
-    """
-    calls: List[RearrangementCall] = []
-
-    for ref_id, contig_ranges in contigs_for_ref.items():
-        if len(contig_ranges) < 2:
-            continue
-
-        ref_len = ref_lengths.get(ref_id, 0)
-        if ref_len == 0:
-            continue
-
-        # Sort by ref start
-        contig_ranges.sort(key=lambda x: x[2])
-
-        # Check that contigs cover complementary, non-overlapping ref ranges
-        # and together cover a substantial fraction of the reference
-        _, total_ref_covered = merge_intervals(
-            [(rmin, rmax) for _, _, rmin, rmax in contig_ranges]
-        )
-        ref_frac = total_ref_covered / ref_len if ref_len > 0 else 0
-        if ref_frac < 0.50:
-            continue
-
-        # Each individual contig must NOT cover the full ref on its own
-        max_single_frac = max(
-            (rmax - rmin) / ref_len for _, _, rmin, rmax in contig_ranges
-        )
-        if max_single_frac > 0.90:
-            # One contig already covers almost all — not a fission
-            continue
-
-        span_bp = total_ref_covered
-        confidence = _score_confidence(span_bp, collinear=(ref_frac > 0.80))
-        contig_names = [cr[0] for cr in contig_ranges]
-        evidence = (f"{len(contig_ranges)} contigs cover {ref_id} "
-                    f"({ref_frac:.0%} of ref): {', '.join(contig_names)}")
-
-        # Emit one call per contig in the fission group
-        for ctg, ctg_len, rmin, rmax in contig_ranges:
-            calls.append(RearrangementCall(
-                contig=ctg,
-                original_name=ctg,
-                assigned_ref_id=ref_id,
-                rearrangement_type="fission",
-                partner_ref_id=None,
-                query_start=0,
-                query_end=ctg_len,
-                ref_start=rmin,
-                ref_end=rmax,
-                span_bp=rmax - rmin,
-                strand="+",
-                confidence=confidence,
-                evidence=evidence,
-                misassembly_mimic=_MISASSEMBLY_MIMICS["fission"],
-            ))
-
-    return calls
-
-
-# ---------------------------------------------------------------------------
 # Main entry point
 # ---------------------------------------------------------------------------
 
@@ -1263,7 +1186,7 @@ def detect_rearrangements(
     """Detect structural rearrangements from macro_block evidence.
 
     Analyses contigs assigned to a reference chromosome (``chrom_assigned``)
-    for translocation, inversion, fusion, and fission signatures.
+    for translocation, inversion and fusion signatures.
 
     Args:
         macro_block_rows: Macro-block tuples from chain parsing.
@@ -1357,9 +1280,6 @@ def detect_rearrangements(
     all_calls: List[RearrangementCall] = []
     fusion_chromosomes = _fusion_chromosomes(ref_lengths)
 
-    # Also collect per-ref contig ranges for fission detection
-    contigs_for_ref: Dict[str, List[Tuple[str, int, int, int]]] = defaultdict(list)
-
     for contig, ref_blocks in contig_ref_blocks.items():
         assigned = best_ref.get(contig)
         if not assigned:
@@ -1368,13 +1288,6 @@ def detect_rearrangements(
         contig_len = query_lengths.get(contig, 0)
         if contig_len == 0:
             continue
-
-        # Collect ref coordinate range for fission detection
-        if assigned in ref_blocks:
-            on_blocks = ref_blocks[assigned]
-            r_min = min(b["ref_start"] for b in on_blocks)
-            r_max = max(b["ref_end"] for b in on_blocks)
-            contigs_for_ref[assigned].append((contig, contig_len, r_min, r_max))
 
         # Translocation detection
         translocations = _detect_translocations(
@@ -1412,9 +1325,6 @@ def detect_rearrangements(
                                                synteny_mode=synteny_mode)
             all_calls.append(fusion[0])
         all_calls.extend(translocations)
-
-    # Fission detection (cross-contig)
-    all_calls.extend(_detect_fissions(contigs_for_ref, ref_lengths))
 
     # ---- Map contig names (original → renamed) ----
     if orig_to_new:

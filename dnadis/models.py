@@ -255,8 +255,8 @@ class ContigClassification:
 class RearrangementCall:
     """Structural rearrangement detected from macro_block patterns.
 
-    Each instance represents one rearrangement event (translocation, inversion,
-    fusion, or fission) with coordinates on both the query contig and the
+    Each instance represents one rearrangement event (translocation, inversion
+    or fusion) with coordinates on both the query contig and the
     reference chromosome(s) involved.
 
     Attributes:
@@ -264,9 +264,9 @@ class RearrangementCall:
         original_name: Original contig name before renaming.
         assigned_ref_id: Contig's primary assigned reference chromosome.
         rearrangement_type: One of 'reciprocal_translocation', 'translocation',
-            'whole_arm_translocation', 'inversion', 'fusion', 'fission'.
+            'whole_arm_translocation', 'inversion', 'fusion'.
         partner_ref_id: Partner reference chromosome (translocations/fusions),
-            or None for inversions/fissions.
+            or None for inversions.
         query_start: Start position on query contig.
         query_end: End position on query contig.
         ref_start: Start position on relevant reference chromosome.

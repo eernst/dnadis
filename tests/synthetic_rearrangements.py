@@ -10,7 +10,6 @@ Operations supported:
 * reciprocal_translocation
 * whole_arm_translocation
 * fusion
-* fission
 """
 from __future__ import annotations
 
@@ -37,7 +36,7 @@ class Rearrangement:
     dnadis reports in its detected calls.
     """
     rearrangement_type: str  # 'inversion', 'reciprocal_translocation',
-                             # 'whole_arm_translocation', 'fusion', 'fission'
+                             # 'whole_arm_translocation', 'fusion'
     primary_ref: str
     partner_ref: Optional[str]
     ref_breakpoint: int
@@ -184,35 +183,6 @@ def apply_fusion(
     )
 
 
-def apply_fission(
-    genome: Dict[str, str], chrom: str, brk: int,
-    name_a: Optional[str] = None, name_b: Optional[str] = None,
-) -> Rearrangement:
-    """Split chrom at brk into two new chromosomes; original removed."""
-    seq = genome[chrom]
-    if brk <= 0 or brk >= len(seq):
-        raise ValueError("fission breakpoint must be interior")
-    a = name_a or f"fis_{chrom}_a"
-    b = name_b or f"fis_{chrom}_b"
-    seq_a, seq_b = seq[:brk], seq[brk:]
-    new_genome: Dict[str, str] = {}
-    for name, s in genome.items():
-        if name == chrom:
-            new_genome[a] = seq_a
-            new_genome[b] = seq_b
-        else:
-            new_genome[name] = s
-    genome.clear()
-    genome.update(new_genome)
-    return Rearrangement(
-        rearrangement_type="fission",
-        primary_ref=chrom, partner_ref=None,
-        ref_breakpoint=brk, partner_breakpoint=None,
-        span_bp=len(seq),
-        query_contigs=[a, b],
-    )
-
-
 # ---------------------------------------------------------------------------
 # Random generator
 # ---------------------------------------------------------------------------
@@ -222,7 +192,6 @@ OP_TYPES = (
     "reciprocal_translocation",
     "whole_arm_translocation",
     "fusion",
-    "fission",
 )
 
 
@@ -319,15 +288,6 @@ def generate_random_assembly(
             used.add(c1)
             used.add(c2)
             used.add(f"fus_{c1}_{c2}")
-
-        elif op == "fission":
-            chrom = rng.choice(live)
-            seq_len = len(genome[chrom])
-            brk = rng.randint(min_segment_length, seq_len - min_segment_length)
-            rearrangements.append(apply_fission(genome, chrom, brk))
-            used.add(chrom)
-            used.add(f"fis_{chrom}_a")
-            used.add(f"fis_{chrom}_b")
 
     write_genome(genome, output_path)
     return rearrangements

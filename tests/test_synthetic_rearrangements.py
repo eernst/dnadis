@@ -27,7 +27,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tests.synthetic_rearrangements import (  # noqa: E402
     Rearrangement,
-    apply_fission,
     apply_fusion,
     apply_inversion,
     apply_reciprocal_translocation,
@@ -149,18 +148,6 @@ def test_apply_fusion_preserves_chromosome_order():
     assert list(g.keys()) == ["chr1", "fus_chr2_chr3", "chr4"]
 
 
-def test_apply_fission_splits_chromosome():
-    g = {"chr1": "AAAAACCCCC", "chr2": "BBBBB"}
-    r = apply_fission(g, "chr1", 5)
-    assert "chr1" not in g
-    assert g["fis_chr1_a"] == "AAAAA"
-    assert g["fis_chr1_b"] == "CCCCC"
-    assert g["chr2"] == "BBBBB"
-    assert r.rearrangement_type == "fission"
-    assert r.ref_breakpoint == 5
-    assert r.span_bp == 10
-
-
 def test_generate_random_assembly_writes_valid_fasta(tmp_path):
     # Build a tiny reference; bypass min_chrom_length / min_segment_length
     # by passing small values.
@@ -263,8 +250,8 @@ def _norm_ref(name: str) -> str:
 #     the detector's labelling show up here.
 #   * BROAD  — any inter-chromosomal label satisfies any inter-chromosomal
 #     truth; tracks whether the underlying event was detected at all.
-#     Inversion and fission stay strict in BROAD too — their signatures
-#     are distinct and a label swap would indicate a real miss.
+#     Inversion stays strict in BROAD too — its signature
+#     is distinct and a label swap would indicate a real miss.
 INTER_CHROM_TYPES = frozenset({
     "fusion", "translocation",
     "reciprocal_translocation", "whole_arm_translocation",
@@ -341,7 +328,7 @@ def _matches_truth_strict(detected: dict, truth: Rearrangement,
 def _matches_truth_broad(detected: dict, truth: Rearrangement,
                          bp_tolerance: int = 500_000) -> bool:
     """As _matches_truth_strict, but treat all inter-chromosomal labels
-    as a single equivalence class.  Inversion and fission stay strict.
+    as a single equivalence class.  Inversion stays strict.
     """
     dt = detected.get("rearrangement_type", "")
     tt = truth.rearrangement_type
@@ -364,9 +351,6 @@ def _breakpoint_error(detected: dict, truth: Rearrangement):
       inversion / reciprocal_translocation / whole_arm_translocation:
         truth = {ref_breakpoint, ref_breakpoint + span_bp}
         det   = {ref_start, ref_end}
-      fission:
-        truth = {ref_breakpoint}  (the split point)
-        det   = {ref_start, ref_end}
     """
     tt = truth.rearrangement_type
     dt = detected.get("rearrangement_type", "")
@@ -380,11 +364,8 @@ def _breakpoint_error(detected: dict, truth: Rearrangement):
     if det_start == 0 and det_end == 0:
         return None
     det_bounds = [det_start, det_end]
-    if tt == "fission":
-        truth_bounds = [truth.ref_breakpoint]
-    else:
-        truth_bounds = [truth.ref_breakpoint,
-                        truth.ref_breakpoint + truth.span_bp]
+    truth_bounds = [truth.ref_breakpoint,
+                    truth.ref_breakpoint + truth.span_bp]
     return min(abs(d - t) for d in det_bounds for t in truth_bounds)
 
 
@@ -480,7 +461,8 @@ def _run_synthetic_rearr_case(
 
     # Compute strict and broad matches separately.  Use many-to-many
     # semantics under both: a single ground-truth event can match
-    # multiple sub-events (e.g. dnadis splits a fission into two pieces).
+    # multiple sub-events (e.g. a reciprocal translocation reported on
+    # both contigs).
     from collections import Counter, defaultdict
 
     matched_truth_strict: set = set()
