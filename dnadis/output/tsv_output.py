@@ -1147,11 +1147,31 @@ def write_rdna_annotations_gff3(
                 ]) + "\n")
 
 
+# Columns the multi-assembly misjoin check fills on fusion rows of
+# rearrangements.tsv (cli.py:_run_fusion_misjoin_check()); empty otherwise.
+REARRANGEMENT_MISJOIN_COLUMNS = [
+    "misjoin_call",
+    "misjoin_action",
+    "misjoin_confidence",
+    "misjoin_break_pos",
+    "misjoin_sister_units",
+    "misjoin_sister_carry",
+    "misjoin_sister_contradict",
+    "misjoin_reads_split",
+    "misjoin_reads_spanning",
+    "misjoin_flags",
+    "misjoin_evidence",
+]
+
+
 def write_rearrangements_tsv(
     output_path: Path,
     calls: List[RearrangementCall],
 ) -> None:
     """Write rearrangement calls to a TSV file.
+
+    Fusion rows carry ``junction_pos``.  The ``misjoin_*`` columns are written
+    empty; the multi-assembly misjoin check fills them on fusion rows.
 
     Args:
         output_path: Output TSV path.
@@ -1172,6 +1192,8 @@ def write_rearrangements_tsv(
         "confidence",
         "evidence",
         "misassembly_mimic",
+        "junction_pos",
+        *REARRANGEMENT_MISJOIN_COLUMNS,
     ]
     with output_path.open("w") as fh:
         fh.write("\t".join(header) + "\n")
@@ -1191,4 +1213,6 @@ def write_rearrangements_tsv(
                 c.confidence,
                 c.evidence,
                 c.misassembly_mimic,
+                c.junction_pos,
+                *([""] * len(REARRANGEMENT_MISJOIN_COLUMNS)),
             ]) + "\n")

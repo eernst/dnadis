@@ -276,6 +276,8 @@ class RearrangementCall:
         confidence: 'high', 'medium', or 'low'.
         evidence: Brief description of the supporting evidence.
         misassembly_mimic: Assembly artifact that could produce the same signature.
+        junction_pos: Contig position of a fusion's junction (midway between
+            its two sides); None for other types.
     """
     contig: str
     original_name: str
@@ -291,6 +293,7 @@ class RearrangementCall:
     confidence: str
     evidence: str
     misassembly_mimic: str = ""
+    junction_pos: Optional[int] = None
 
 
 @dataclass

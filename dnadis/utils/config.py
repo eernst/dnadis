@@ -184,6 +184,7 @@ CONFIG_SCHEMA: Dict[str, Dict[str, str]] = {
     "multi_assembly": {
         "fofn": "fofn",
         "assembly_dir": "assembly_dir",
+        "skip_fusion_misjoin_check": "skip_fusion_misjoin_check",
     },
     "sister_anchoring": {
         "sister_anchoring": "sister_anchoring",

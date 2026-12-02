@@ -677,8 +677,23 @@ def _run_alignments(
     threads: int,
     jobs: int,
     copies: bool,
+    executor=None,
+    cluster_config=None,
 ) -> Dict[str, Path]:
-    """Run (sister, query FASTA, PAF) alignments, *jobs* at a time."""
+    """Run (sister, query FASTA, PAF) alignments, *jobs* at a time.
+
+    With a SLURM executor (``cluster_config.enabled``), each alignment is a
+    job sized on the sister's chromosome FASTA.
+    """
+    if executor is not None and cluster_config is not None and cluster_config.enabled:
+        from dnadis.utils.resource_estimation import estimate_sister_alignment_resources
+
+        futs = {}
+        for name, query, paf in plan:
+            spec = estimate_sister_alignment_resources(sisters[name].chrs_fasta, cluster_config)
+            futs[name] = executor.submit(sis.align_sister, query, sisters[name].chrs_fasta,
+                                         paf, spec.cores, copies, resource_spec=spec)
+        return {name: futs[name].result() for name in sorted(futs)}
     per_job = max(1, threads // max(1, jobs))
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
         futs = {name: ex.submit(sis.align_sister, query, sisters[name].chrs_fasta, paf,
@@ -820,8 +835,18 @@ def identify(
     threads: int = 4,
     jobs: int = 1,
     use_sisters: bool = True,
+    contigs: Optional[Dict[str, Set[str]]] = None,
+    executor=None,
+    cluster_config=None,
 ) -> Dict[str, List[JunctionCall]]:
-    """Call every junction of every target assembly."""
+    """Call every junction of every target assembly.
+
+    *contigs* (assembly -> input contig names) limits the calls to those
+    contigs; every junction on a listed contig is still called, since short
+    inserts and nested runs are judged from a contig's neighbouring
+    junctions.  *executor*/*cluster_config* submit the sister alignments as
+    SLURM jobs (see ``_run_alignments``).
+    """
     junctions: Dict[str, List[Junction]] = {}
     partners: Dict[str, Dict[str, str]] = {}
     for name in sorted(inputs.targets):
@@ -829,6 +854,9 @@ def identify(
         _, chromosomes = read_reference_lengths(a.directory.parent)
         js = find_junctions(read_macro_blocks(a.macro_blocks, chromosomes),
                             params.min_block_bp, params.min_side_bp)
+        if contigs is not None:
+            keep = contigs.get(name, set())
+            js = [j for j in js if j.contig in keep]
         junctions[name] = js
         partners[name] = find_partners(js, params.partner_max_ref_dist)
         logger.info(f"{name}: {len(js)} reference-chromosome junctions in "
@@ -856,7 +884,8 @@ def identify(
         regions = sis.build_regions(junctions, sp.flank)
         plan = _query_files(sister_asms, regions, seqs, work_dir, "regions", inputs.derived)
         logger.info(f"Aligning {len(regions)} junction regions to {len(plan)} sister assemblies")
-        pafs = _run_alignments(plan, sister_asms, threads, jobs, copies=False)
+        pafs = _run_alignments(plan, sister_asms, threads, jobs, copies=False,
+                               executor=executor, cluster_config=cluster_config)
         by_name = {r.name: r for r in regions}
         hits = {name: sis.parse_sister_paf(paf, by_name) for name, paf in pafs.items()}
 
@@ -887,7 +916,8 @@ def identify(
         if probes:
             plan = _query_files(sister_asms, probes, seqs, work_dir, "probes", inputs.derived)
             logger.info(f"Counting sister copies around {len(probes)} breaks")
-            pafs = _run_alignments(plan, sister_asms, threads, jobs, copies=True)
+            pafs = _run_alignments(plan, sister_asms, threads, jobs, copies=True,
+                                   executor=executor, cluster_config=cluster_config)
             by_name = {r.name: r for r in probes}
             probe_hits = {name: sis.parse_sister_paf(paf, by_name) for name, paf in pafs.items()}
             for key, pname in probe_of.items():
