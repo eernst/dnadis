@@ -1006,6 +1006,7 @@ def _detect_fusions(
         confidence=confidence,
         evidence=evidence,
         misassembly_mimic=_MISASSEMBLY_MIMICS["fusion"],
+        junction_pos=junction,
     ), (partner.q_start, partner.q_end)
 
 

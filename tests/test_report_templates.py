@@ -104,6 +104,29 @@ cat("OK\\n")
     assert "OK" in proc.stdout
 
 
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_read_dnadis_tsv_binds_misjoin_columns_across_assemblies(tmp_path):
+    """A fusion with one break in one assembly and two in another: the
+    misjoin_* columns are character in both, so the comparison report can
+    bind every assembly's rearrangements.tsv."""
+    cols = "contig\trearrangement_type\tjunction_pos\tmisjoin_break_pos\tmisjoin_reads_split\n"
+    a = tmp_path / "a.rearrangements.tsv"
+    b = tmp_path / "b.rearrangements.tsv"
+    a.write_text(cols + "c1\tfusion\t13566053\t13190989\t2\n")
+    b.write_text(cols + "c2\tinversion\t\t\t\n" + "c3\tfusion\t3034215\t2700414;2707927\t1;NA\n")
+    script = f"""
+suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
+df <- dplyr::bind_rows(read_dnadis_tsv("{a}"), read_dnadis_tsv("{b}"))
+stopifnot(identical(df$misjoin_break_pos, c("13190989", NA, "2700414;2707927")),
+          is.double(df$junction_pos), identical(df$misjoin_reads_split, c("2", NA, "1;NA")))
+cat("OK\\n")
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert "OK" in proc.stdout
+
+
 def _contiguity_cases():
     """(ref_id, [(contig, ref_copy, has_5p, has_3p, n_gaps), ...]) for each state rule."""
     return [

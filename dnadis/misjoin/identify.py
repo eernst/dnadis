@@ -677,14 +677,46 @@ def _run_alignments(
     threads: int,
     jobs: int,
     copies: bool,
+    executor=None,
+    cluster_config=None,
 ) -> Dict[str, Path]:
-    """Run (sister, query FASTA, PAF) alignments, *jobs* at a time."""
+    """Run (sister, query FASTA, PAF) alignments, *jobs* at a time.
+
+    With a SLURM executor (``cluster_config.enabled``), each alignment is a
+    job sized on the sister's chromosome FASTA.  A sister whose alignment
+    fails is logged and left out of the result; when every alignment fails
+    (no minimap2, say), RuntimeError is raised, since calls without any
+    sister would read as no sister holding the chromosomes.
+    """
+    if executor is not None and cluster_config is not None and cluster_config.enabled:
+        from dnadis.utils.resource_estimation import estimate_sister_alignment_resources
+
+        futs = {}
+        for name, query, paf in plan:
+            spec = estimate_sister_alignment_resources(sisters[name].chrs_fasta, cluster_config)
+            futs[name] = executor.submit(sis.align_sister, query, sisters[name].chrs_fasta,
+                                         paf, spec.cores, copies, resource_spec=spec)
+        return _collect(futs)
     per_job = max(1, threads // max(1, jobs))
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
         futs = {name: ex.submit(sis.align_sister, query, sisters[name].chrs_fasta, paf,
                                 per_job, copies)
                 for name, query, paf in plan}
-        return {name: futs[name].result() for name in sorted(futs)}
+        return _collect(futs)
+
+
+def _collect(futs) -> Dict[str, Path]:
+    out: Dict[str, Path] = {}
+    errors = []
+    for name in sorted(futs):
+        try:
+            out[name] = futs[name].result()
+        except Exception as e:
+            logger.warning(f"Alignment to sister {name} failed; it is left out: {e}")
+            errors.append(e)
+    if futs and not out:
+        raise RuntimeError(f"every sister alignment failed (first error: {errors[0]})")
+    return out
 
 
 def _query_files(
@@ -820,8 +852,20 @@ def identify(
     threads: int = 4,
     jobs: int = 1,
     use_sisters: bool = True,
+    contigs: Optional[Dict[str, Set[str]]] = None,
+    executor=None,
+    cluster_config=None,
 ) -> Dict[str, List[JunctionCall]]:
-    """Call every junction of every target assembly."""
+    """Call every junction of every target assembly.
+
+    *contigs* (assembly -> input contig names) limits the calls to those
+    contigs and the contigs of their partner junctions (``find_partners``),
+    so a call on a listed contig is the one an unrestricted run makes: every
+    junction on a listed contig is kept, since short inserts and nested runs
+    are judged from a contig's neighbouring junctions, and a partner's
+    shared segment can set two breaks.  *executor*/*cluster_config* submit
+    the sister alignments as SLURM jobs (see ``_run_alignments``).
+    """
     junctions: Dict[str, List[Junction]] = {}
     partners: Dict[str, Dict[str, str]] = {}
     for name in sorted(inputs.targets):
@@ -829,6 +873,12 @@ def identify(
         _, chromosomes = read_reference_lengths(a.directory.parent)
         js = find_junctions(read_macro_blocks(a.macro_blocks, chromosomes),
                             params.min_block_bp, params.min_side_bp)
+        if contigs is not None:
+            keep = set(contigs.get(name, set()))
+            by_id = {j.junction_id: j for j in js}
+            keep |= {by_id[pid].contig for jid, pid in find_partners(
+                js, params.partner_max_ref_dist).items() if by_id[jid].contig in keep}
+            js = [j for j in js if j.contig in keep]
         junctions[name] = js
         partners[name] = find_partners(js, params.partner_max_ref_dist)
         logger.info(f"{name}: {len(js)} reference-chromosome junctions in "
@@ -856,7 +906,11 @@ def identify(
         regions = sis.build_regions(junctions, sp.flank)
         plan = _query_files(sister_asms, regions, seqs, work_dir, "regions", inputs.derived)
         logger.info(f"Aligning {len(regions)} junction regions to {len(plan)} sister assemblies")
-        pafs = _run_alignments(plan, sister_asms, threads, jobs, copies=False)
+        pafs = _run_alignments(plan, sister_asms, threads, jobs, copies=False,
+                               executor=executor, cluster_config=cluster_config)
+        # a sister whose alignment failed would count as absent everywhere
+        for failed in {n for n, _, _ in plan} - set(pafs):
+            sister_asms.pop(failed, None)
         by_name = {r.name: r for r in regions}
         hits = {name: sis.parse_sister_paf(paf, by_name) for name, paf in pafs.items()}
 
@@ -887,7 +941,8 @@ def identify(
         if probes:
             plan = _query_files(sister_asms, probes, seqs, work_dir, "probes", inputs.derived)
             logger.info(f"Counting sister copies around {len(probes)} breaks")
-            pafs = _run_alignments(plan, sister_asms, threads, jobs, copies=True)
+            pafs = _run_alignments(plan, sister_asms, threads, jobs, copies=True,
+                                   executor=executor, cluster_config=cluster_config)
             by_name = {r.name: r for r in probes}
             probe_hits = {name: sis.parse_sister_paf(paf, by_name) for name, paf in pafs.items()}
             for key, pname in probe_of.items():
@@ -906,7 +961,22 @@ def identify(
     for name, js in junctions.items():
         bam = None
         if name in inputs.bams:
-            bam = rd.open_alignments(inputs.bams[name], inputs.cram_reference)
+            try:
+                bam = rd.open_alignments(inputs.bams[name], inputs.cram_reference)
+            except Exception as e:
+                logger.warning(f"{name}: cannot open {inputs.bams[name]}; calls without "
+                               f"reads: {e}")
+        if bam is not None:
+            # reads aligned to another assembly can share contig names
+            # (hifiasm ptg000001l...); its lengths tell them apart
+            wrong = sorted({j.contig for j in js if j.contig in bam.references
+                            and bam.get_reference_length(j.contig) != j.contig_len})
+            if wrong:
+                logger.warning(f"{name}: {inputs.bams[name]} was not aligned to this "
+                               f"assembly ({', '.join(wrong[:3])}: other lengths); "
+                               f"calls without reads")
+                bam.close()
+                bam = None
         calls = []
         for j in js:
             key = (name, j.junction_id)
@@ -922,13 +992,17 @@ def identify(
             j = jc.junction
             if bam is not None:
                 evs = []
-                for b, bounds in zip(jc.breaks, _split_bounds(jc.breaks)):
-                    # a single break: reads through every point of its interval;
-                    # a repeat break: reads across the whole shared segment
-                    whole = b.kind != "single" and jc.core is not None
-                    span = (jc.core[1], jc.core[2]) if whole else (b.lo, b.hi)
-                    evs.append(rd.read_evidence(bam, j.contig, b.lo, b.hi, span[0], span[1],
-                                                params.reads, b.tandem, whole, bounds))
+                try:
+                    for b, bounds in zip(jc.breaks, _split_bounds(jc.breaks)):
+                        # a single break: reads through every point of its interval;
+                        # a repeat break: reads across the whole shared segment
+                        whole = b.kind != "single" and jc.core is not None
+                        span = (jc.core[1], jc.core[2]) if whole else (b.lo, b.hi)
+                        evs.append(rd.read_evidence(bam, j.contig, b.lo, b.hi, span[0], span[1],
+                                                    params.reads, b.tandem, whole, bounds))
+                except Exception as e:  # e.g. a contig missing from the alignment
+                    logger.warning(f"{name} {j.junction_id}: reads not used: {e}")
+                    continue
                 apply_reads(jc, evs, params.reads)
         if bam is not None:
             bam.close()

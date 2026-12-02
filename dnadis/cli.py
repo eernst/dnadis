@@ -1961,6 +1961,71 @@ def _run_sister_pass(
     return [replaced.get(r.assembly_name, r) for r in results]
 
 
+def _bam_indexed(bam: Path) -> bool:
+    """True when *bam* exists with a .bai or .csi index beside it."""
+    return bam.exists() and any(
+        Path(str(bam) + ext).exists() or bam.with_suffix(ext).exists() for ext in (".bai", ".csi"))
+
+
+def _run_fusion_misjoin_check(
+    args,
+    results: list,
+    assemblies: list,
+    output_dir: Path,
+    executor,
+    cluster_config,
+) -> None:
+    """Fill the ``misjoin_*`` columns of the fusion rows of each rearrangements.tsv.
+
+    Runs ``dnadis misjoin identify`` on the contigs with a fusion call, with
+    every other assembly of the run as a sister.  Reads are used where an
+    indexed alignment to the input contigs exists: reads given as an aligned
+    BAM, or the depth alignment kept with ``--keep-depth-bam`` when this
+    run's depth step made or validated it (``mean_chrom_depth`` set; with
+    ``--skip-depth`` or a failed depth step, a BAM on disk may be from an
+    earlier run).  A failure is logged and leaves the columns empty.
+    """
+    from dnadis.analysis.read_depth import ReadFormat, detect_read_format
+    from dnadis.misjoin import sisters as sis
+    from dnadis.misjoin.fusion_check import run_fusion_misjoin_check
+    from dnadis.utils.logging_config import clear_assembly_context, get_logger
+    logger = get_logger("cli")
+    clear_assembly_context()
+    logger.phase("Misjoin check of fusion calls (sister assemblies)")
+
+    inputs = {name: (Path(path), reads) for path, name, reads in assemblies}
+    outputs, rearr, fastas, bams = {}, {}, {}, {}
+    for r in results:
+        name = r.assembly_name
+        outputs[name] = sis.AssemblyOutputs(name, Path(r.outprefix).parent)
+        if r.rearrangements_tsv:
+            rearr[name] = Path(r.rearrangements_tsv)
+        if name in inputs:
+            fastas[name] = inputs[name][0]
+            reads = inputs[name][1]
+            depth_bam = (Path(r.outprefix).parent / f"{name}_classification"
+                         / "read_depth" / "aligned_reads.sorted.bam")
+            fmt = None
+            if reads:
+                try:
+                    fmt = detect_read_format(Path(reads))
+                except Exception:  # unreadable or unknown format: no reads
+                    fmt = None
+            if fmt == ReadFormat.ALIGNED_BAM and _bam_indexed(Path(reads)):
+                bams[name] = Path(reads)
+            elif (reads and args.keep_depth_bam and getattr(r, "mean_chrom_depth", None) is not None
+                  and _bam_indexed(depth_bam)):
+                bams[name] = depth_bam
+    try:
+        run_fusion_misjoin_check(
+            outputs, rearr, output_dir / "misjoin_work", fastas=fastas, bams=bams,
+            threads=args.threads, executor=executor, cluster_config=cluster_config,
+        )
+    except Exception as e:
+        logger.error(f"Misjoin check of fusion calls failed; misjoin_* columns left "
+                     f"empty: {e}\n{traceback.format_exc()}")
+
+
 # ---------------------------------------------------------------------------
 # main: argument parsing, validation, dispatch
 # ---------------------------------------------------------------------------
@@ -2011,6 +2076,12 @@ def main():
     multi.add_argument(
         "--assembly-dir", type=_validate_input_dir, default=None,
         help="Directory of FASTA files to process as multiple assemblies",
+    )
+    multi.add_argument(
+        "--skip-fusion-misjoin-check", action="store_true",
+        help="Skip the misjoin check of fusion calls against the other assemblies "
+             "(dnadis misjoin identify on contigs with a fusion call; fills the misjoin_* "
+             "columns of rearrangements.tsv). Runs by default in multi-assembly mode.",
     )
 
     sister = p.add_argument_group(
@@ -2931,6 +3002,14 @@ def main():
             results = _run_sister_pass(
                 args, ref_ctx, results, assemblies, output_dir,
                 executor, cluster_config,
+            )
+
+        # --- Misjoin check of fusion calls ---
+        # Needs every assembly's outputs as sisters; after sister anchoring,
+        # whose reruns rewrite rearrangements.tsv.
+        if not args.skip_fusion_misjoin_check and len(results) >= 2:
+            _run_fusion_misjoin_check(
+                args, results, assemblies, output_dir, executor, cluster_config,
             )
 
         # Sort `results` by AssemblyResult.weighted_identity (descending) when
