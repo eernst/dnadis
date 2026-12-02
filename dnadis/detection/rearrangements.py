@@ -100,8 +100,9 @@ _FUSION_REF_END_FRAC = 0.05
 # and unplaced or unlocalized sequences recognised by name (chrUn_*,
 # *_random, scaffold_*, contig/tig names, alternate loci) or, when the
 # reference has chromosomes matching a nuclear pattern, by length (shorter
-# than this fraction of the smallest of them).  Other names count, so sex
-# chromosomes (chrX, chrZ), Roman-numbered and linkage-group names do too.
+# than this fraction of the smallest autosome among them).  Other names
+# count, so Roman-numbered and linkage-group names do too; sex chromosomes
+# (chrX, chrZ) match a nuclear pattern.
 _UNPLACED_REF_RE = re.compile(
     r"(?:^|[_.|-])(?:chr)?(?:un|unknown|unk|unplaced|unlocalized|unloc|random|scaffold"
     r"|scaf|contig|ctg|tig|utg|ptg|alt|fix|decoy)(?:$|[_.|-]|\d)"

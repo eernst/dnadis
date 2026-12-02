@@ -12,7 +12,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from dnadis.detection.rearrangements import detect_rearrangements
+from dnadis.detection.rearrangements import (
+    _is_homeolog,
+    _partner_key,
+    detect_rearrangements,
+)
 
 
 def _macro_row(
@@ -743,6 +747,23 @@ def test_nucleotide_homeolog_run_not_capped():
     assert "homeolog" not in calls[0].evidence
 
 
+def test_protein_sex_chromosome_partner_is_not_a_homeolog():
+    """chrX is nuclear but no homeolog of chr5A (or of chrY): a run to it
+    keeps its tier in protein mode."""
+    calls = _ctg1_calls(_homeolog_rows("chrX", 50), "chrX", "protein")
+    assert len(calls) == 1
+    assert calls[0].rearrangement_type == "reciprocal_translocation"
+    assert calls[0].confidence != "low"
+    assert "homeolog" not in calls[0].evidence
+
+
+def test_x_and_y_are_not_homeologs():
+    assert not _is_homeolog("chrX", "chrY")
+    assert not _is_homeolog("chrZ", "chrW")
+    assert _partner_key("chrX", "protein") == "chrX"
+    assert _partner_key("chrY", "protein") == "chrY"
+
+
 def _interleaved_homeolog_rows() -> list:
     """ctg1 (chr3A) carries a chr12A segment made of five 300 kb pieces with
     chr12P hits filling the 200 kb between them; ctg2 (chr12A) carries a
@@ -1184,7 +1205,7 @@ def test_side_stretched_by_a_larger_reference_is_kept():
 
 
 def test_sex_chromosome_partner_is_a_fusion():
-    """chrX matches no nuclear pattern but is a chromosome."""
+    """chrX is a nuclear chromosome and a fusion partner."""
     rows = (_side("ctg", 40_000_000, "chrX", 0, 20_000_000, 0, 20_000_000)
             + _side("ctg", 40_000_000, "chr2", 20_000_000, 40_000_000,
                     _CHR_LEN, 20_000_000, chain_id=20))

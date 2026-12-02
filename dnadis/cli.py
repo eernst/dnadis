@@ -2093,7 +2093,7 @@ def main():
             "Regex for reference IDs with named group 'chrom' and optional 'sg'. "
             "May be provided multiple times; tried in order. "
             "Example: --ref-id-pattern '^(?P<chrom>chr\\d+)(?P<sg>[AB])$' for chr1A/chr1B style. "
-            "If unset, presets handle chrN[A-Z], chrN(At|Dt), and chrN patterns."
+            "If unset, presets handle chrN[A-Z], chrN(At|Dt), chrN, and chrX/Y/Z/W/U/V patterns."
         ),
     )
 

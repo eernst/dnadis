@@ -64,7 +64,11 @@ _REF_ID_PATTERNS = [
     re.compile(r"^(?P<chrom>chr\d+)(?P<sg>[A-Z])$", re.IGNORECASE),
     re.compile(r"^(?P<chrom>chr\d+)(?P<sg>At|Dt)$", re.IGNORECASE),
     re.compile(r"^(?P<chrom>chr\d+)$", re.IGNORECASE),
+    # Sex chromosomes (XY, ZW, UV systems).  The chr prefix is required: a
+    # bare X is Roman 10 in references numbered I, II, III...
+    re.compile(r"^(?P<chrom>chr[XYZWUV])$", re.IGNORECASE),
 ]
+_SEX_CHROM_RE = re.compile(r"^chr[XYZWUV]$", re.IGNORECASE)
 _ACTIVE_REF_ID_PATTERNS: Optional[List[re.Pattern[str]]] = None
 
 
@@ -279,7 +283,7 @@ def is_nuclear_chromosome(ref_id: str) -> bool:
     """Check if a reference ID matches a nuclear chromosome pattern.
 
     Returns True only for IDs that positively match chromosome patterns
-    (e.g., chr1, chr5A, Chr12Dt). Returns False for organelles, scaffolds,
+    (e.g., chr1, chr5A, Chr12Dt, chrX). Returns False for organelles, scaffolds,
     unplaced contigs, or any other non-chromosome sequences.
     """
     if normalize_organelle_id(ref_id) is not None:
@@ -292,18 +296,24 @@ def is_nuclear_chromosome(ref_id: str) -> bool:
     return False
 
 
+def is_sex_chromosome(ref_id: str) -> bool:
+    """True for chrX, chrY, chrZ, chrW, chrU and chrV (any case of the prefix)."""
+    return bool(ref_id) and bool(_SEX_CHROM_RE.match(normalize_ref_id(ref_id)))
+
+
 def get_min_nuclear_chrom_length(ref_lengths: Dict[str, int]) -> int:
-    """Return the length of the smallest nuclear chromosome.
+    """Return the length of the smallest nuclear autosome.
 
     Only considers reference sequences that positively match chromosome
     naming patterns (e.g., chr1, chr5A). Excludes organelles, scaffolds,
-    unplaced contigs, and other non-chromosome sequences.
+    unplaced contigs, other non-chromosome sequences, and sex chromosomes
+    (a Y or W chromosome can be much shorter than any autosome).
 
     Returns 0 if no nuclear chromosomes found.
     """
     nuclear_lengths = [
         length for ref_id, length in ref_lengths.items()
-        if is_nuclear_chromosome(ref_id)
+        if is_nuclear_chromosome(ref_id) and not is_sex_chromosome(ref_id)
     ]
     return min(nuclear_lengths) if nuclear_lengths else 0
 

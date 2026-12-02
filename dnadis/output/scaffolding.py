@@ -24,7 +24,11 @@ from typing import Dict, List, Optional, Set, Tuple
 from dnadis.models import ContigClassification
 from dnadis.utils.io_utils import have_exe, merge_intervals
 from dnadis.utils.logging_config import get_logger
-from dnadis.utils.reference_utils import is_nuclear_chromosome, split_chrom_subgenome
+from dnadis.utils.reference_utils import (
+    is_nuclear_chromosome,
+    is_sex_chromosome,
+    split_chrom_subgenome,
+)
 from dnadis.utils.sequence_utils import (
     read_fasta_sequences,
     reverse_complement,
@@ -393,15 +397,18 @@ def _off_target_bp(blocks_by_ref: Dict[str, List[_RefBlock]], ref_id: str) -> in
     Blocks on any subgenome of the same chromosome number count as on
     target: a fragment aligns to both homeologs over the same stretch, and to
     the homeolog alone where its own subgenome's reference is divergent or
-    lacks the segment.  Blocks on organelles and unplaced reference
-    sequences are not counted (plastid- and mitochondrion-derived insertions
-    in nuclear chromosomes).
+    lacks the segment.  For a sex chromosome, blocks on the other sex
+    chromosomes count as on target too (pseudoautosomal and other
+    gametologous stretches align to both).  Blocks on organelles and
+    unplaced reference sequences are not counted (plastid- and
+    mitochondrion-derived insertions in nuclear chromosomes).
     """
     chrom = split_chrom_subgenome(ref_id)[0]
+    sex = is_sex_chromosome(ref_id)
     own: List[Tuple[int, int]] = []
     other: List[Tuple[int, int]] = []
     for r, blocks in blocks_by_ref.items():
-        if split_chrom_subgenome(r)[0] == chrom:
+        if split_chrom_subgenome(r)[0] == chrom or (sex and is_sex_chromosome(r)):
             own.extend((b.qstart, b.qend) for b in blocks)
         elif is_nuclear_chromosome(r):
             other.extend((b.qstart, b.qend) for b in blocks)
