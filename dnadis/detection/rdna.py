@@ -66,15 +66,67 @@ def rdna_features_path(rdna_ref: Optional[Path], features_arg: Optional[str] = N
     return path if path.exists() else None
 
 
-def rdna_period_bounds(rdna_ref: Optional[Path]) -> Tuple[int, int]:
-    """(min, max) rDNA repeat unit for a reference from
-    ``prepare_rdna_reference``: the preset's range for a bundled reference,
-    else the plant-sized default of rdna_consensus.py."""
+def parse_unit_range(value: str) -> Tuple[int, int]:
+    """``MIN-MAX`` in bp (``30000-60000``) for ``--rdna-unit-range``."""
+    try:
+        lo, hi = (int(v.replace("_", "").replace(",", "")) for v in str(value).split("-"))
+    except ValueError:
+        raise ValueError(f"--rdna-unit-range {value!r}: expected MIN-MAX in bp, e.g. 30000-60000")
+    if not 0 < lo < hi:
+        raise ValueError(f"--rdna-unit-range {value!r}: need 0 < MIN < MAX")
+    return lo, hi
+
+
+def rdna_period_bounds(rdna_ref: Optional[Path],
+                       unit_range: Optional[str] = None) -> Tuple[int, int]:
+    """(min, max) rDNA repeat unit: ``--rdna-unit-range`` if given, else the
+    preset's range for a bundled reference, else the plant-sized default of
+    rdna_consensus.py."""
     from dnadis.detection.rdna_consensus import DEFAULT_PERIOD_BOUNDS
+    if unit_range:
+        return parse_unit_range(unit_range)
     preset = _preset_for(rdna_ref)
     if preset is not None:
         return preset.min_period, preset.max_period
     return DEFAULT_PERIOD_BOUNDS
+
+
+def rdna_setup_error(
+    rdna_ref_arg: Optional[str | Path],
+    rdna_ref: Optional[Path],
+    features_arg: Optional[str],
+    unit_range: Optional[str],
+    consensus: bool,
+) -> Optional[str]:
+    """Why the rDNA options cannot run, or None.
+
+    - an explicit ``--rdna-ref`` that is neither a file nor a bundled name;
+    - a ``--rdna-ref-features`` file that does not exist;
+    - a malformed ``--rdna-unit-range``;
+    - with the consensus step on, a ``--rdna-ref`` FASTA of your own with
+      no ``--rdna-ref-features`` and no Infernal: nothing could place the
+      rRNA genes on the consensus, and loci would then include
+      IGS-only hits.
+    """
+    explicit = rdna_ref_arg is not None and str(rdna_ref_arg).lower() != "default"
+    if explicit and rdna_ref is None:
+        return (f"--rdna-ref {rdna_ref_arg}: not a file and not a bundled reference "
+                f"({', '.join(sorted(RDNA_REF_PRESETS))})")
+    if features_arg and not Path(features_arg).is_file():
+        return f"--rdna-ref-features {features_arg}: file not found"
+    if unit_range:
+        try:
+            parse_unit_range(unit_range)
+        except ValueError as e:
+            return str(e)
+    if consensus and rdna_ref is not None and _preset_for(rdna_ref) is None and not features_arg:
+        from dnadis.utils.io_utils import have_exe
+        if not (have_exe("cmscan") and have_exe("cmpress")):
+            return (f"--rdna-ref {rdna_ref_arg} is your own FASTA: the rDNA consensus step "
+                    "needs Infernal (conda install -c bioconda infernal) to find the rRNA "
+                    "genes on it, or a --rdna-ref-features TSV for that FASTA; or skip the "
+                    "step with --skip-rdna-consensus")
+    return None
 
 
 def prepare_rdna_reference(rdna_ref_arg: Optional[str | Path]) -> Optional[Path]:

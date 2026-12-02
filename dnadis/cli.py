@@ -159,6 +159,7 @@ from dnadis.detection.organelle import (
 )
 from dnadis.detection.rdna import (
     prepare_rdna_reference,
+    rdna_setup_error,
     detect_rdna_contigs,
 )
 from dnadis.detection.debris import detect_chromosome_debris
@@ -358,6 +359,12 @@ def prepare_reference(args, ref_outprefix: Path) -> ReferenceContext:
     rdna_ref_path: Optional[Path] = None
     if not args.skip_rdna:
         rdna_ref_path = prepare_rdna_reference(args.rdna_ref)
+        problem = rdna_setup_error(
+            args.rdna_ref, rdna_ref_path, getattr(args, "rdna_ref_features", None),
+            getattr(args, "rdna_unit_range", None), not args.skip_rdna_consensus,
+        )
+        if problem:
+            sys.exit(f"[error] {problem}")
 
     logger.done("Reference preparation complete")
 
@@ -1419,7 +1426,7 @@ def run_assembly(
             threads=args.threads,
             rdna_ref_features_path=rdna_ref_features,
             classifications=clf_lookup,
-            period_bounds=rdna_period_bounds(rdna_ref),
+            period_bounds=rdna_period_bounds(rdna_ref, getattr(args, "rdna_unit_range", None)),
         )
 
         if rdna_consensus_obj:
@@ -1531,7 +1538,7 @@ def run_assembly(
         if frag_intervals:
             rdna_period = detect_rdna_repeat_period(
                 qry, rdna_hit_intervals, qry_lengths, work_dir / "rdna_period",
-                period_bounds=rdna_period_bounds(ref_ctx.rdna_ref),
+                period_bounds=rdna_period_bounds(ref_ctx.rdna_ref, getattr(args, "rdna_unit_range", None)),
             )
             seed_cov = rdna_span_coverage(frag_intervals, qry_lengths, rdna_period)
             n_reclassified = 0
@@ -2461,6 +2468,13 @@ def main():
         help="Sub-feature coordinate TSV for the rDNA reference (columns: feature, start, end; "
         "1-based inclusive). Used to place the rRNA genes on the rDNA consensus when Infernal "
         "is unavailable. Default: the bundled TSV of a bundled --rdna-ref.",
+    )
+    rdna_thresh.add_argument(
+        "--rdna-unit-range", type=str, default=None, metavar="MIN-MAX",
+        help="Length range of the species' whole rDNA repeat unit (transcribed region + IGS) "
+        "in bp, e.g. 30000-60000; bounds repeat period detection and array joining. "
+        "Default: the bundled reference's range (arabidopsis 5000-25000, human 30000-60000), "
+        "5000-25000 for a FASTA.",
     )
 
     # =========================================================================

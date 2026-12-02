@@ -266,7 +266,8 @@ Gap-compressed identity (minimap2 `de`) is used because accessions differ by ins
 |----------|-------------|
 | `--chrC-ref` | Chloroplast reference FASTA; every sequence in it is used, replacing those found in `--ref` (default: organelle sequences in `--ref`, see [Organelle references](#organelle-references)) |
 | `--chrM-ref` | Mitochondrion reference FASTA; as `--chrC-ref` |
-| `--rdna-ref` | rDNA reference FASTA, or a bundled 45S unit: `arabidopsis` (default) or `human` (see [rDNA references](#rdna-references)) |
+| `--rdna-ref` | rDNA reference FASTA, or a bundled 45S unit: `arabidopsis` (default) or `human` (see [rDNA references](#rdna-references)); a FASTA needs Infernal or `--rdna-ref-features` unless `--skip-rdna-consensus` |
+| `--rdna-unit-range` | Length range of the whole rDNA repeat unit in bp, `MIN-MAX` (default: the bundled reference's, 5000-25000 for a FASTA) |
 | `--skip-rdna-consensus` | Skip building consensus 45S rDNA and annotating rDNA loci (enabled by default) |
 | `--centrifuger-idx` | Centrifuger index prefix for cobiont screening |
 
@@ -543,9 +544,9 @@ By default, the tool builds a species-specific consensus 45S rDNA sequence from 
 | `arabidopsis` (default) | *Arabidopsis thaliana* Col-0 45S, CP002686.1:14195483-14204860 (9.4 kb) | 5–25 kb |
 | `human` | human 45S transcribed region, 5′ETS to 3′ETS of KY962518.1 (13.3 kb, positions 1–13,332) | 30–60 kb |
 
-The human reference leaves out the intergenic spacer of KY962518.1 (about 31 kb), which carries Alu, L1 and other repeats found throughout the genome. The 45S region is conserved enough for the Arabidopsis unit to find rDNA in other plants; a reference from a closer species finds more of it. The expected repeat unit range bounds period detection and region joining in the consensus step; a FASTA file given by path uses the 5–25 kb range.
+The human reference leaves out the intergenic spacer of KY962518.1 (about 31 kb), which carries Alu, L1 and other repeats found throughout the genome. The 45S region is conserved enough for the Arabidopsis unit to find rDNA in other plants; a reference from a closer species finds more of it. The expected repeat unit range bounds period detection and region joining in the consensus step; a FASTA file given by path uses the 5–25 kb range unless `--rdna-unit-range` sets another (e.g. `30000-60000` for a mammalian unit).
 
-The consensus step needs the positions of the rRNA genes on the consensus: hits that cover none of 18S to 25S/28S are not counted as rDNA loci. Infernal finds them when it is installed. Otherwise they are carried over from the reference's sub-feature TSV by aligning the reference to the consensus: the bundled TSV for a bundled reference, or `--rdna-ref-features` for your own (columns `feature`, `start`, `end`, 1-based inclusive). With neither, loci are not filtered and contigs are reclassified as `rDNA` from the seed BLAST hits only.
+The consensus step needs the positions of the rRNA genes on the consensus: hits that cover none of 18S to 25S/28S are not counted as rDNA loci. Infernal finds them when it is installed. Otherwise they are carried over from the reference's sub-feature TSV by aligning the reference to the consensus: the bundled TSV for a bundled reference, or `--rdna-ref-features` for your own (columns `feature`, `start`, `end`, 1-based inclusive, for the first sequence of the FASTA; a header row is skipped). A FASTA of your own with neither Infernal nor `--rdna-ref-features` stops the run at startup unless `--skip-rdna-consensus` is set. A mistyped `--rdna-ref` stops it too.
 
 **rDNA span coverage:** the probe often does not align across the IGS, so the matched bp underestimate how much of a contig is rDNA array. Coverage is instead the summed length of array spans: walking the contig from the first rDNA hit, a span extends to the next hit if the hit-free stretch between them is at most one repeat unit (the period from step 2) and splits otherwise, so unique sequence between separate arrays is not counted. With `--skip-rdna-consensus` (or if no consensus is built), chromosome fragments are still reclassified the same way using the seed BLAST hits, with the period detected from them.
 

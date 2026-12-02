@@ -36,7 +36,7 @@ from dnadis.detection.blast import (
     run_makeblastdb,
 )
 from dnadis.models import RdnaArray, RdnaConsensus, RdnaLocus, RdnaSubFeature, RdnaSubFeatureLocus
-from dnadis.utils.io_utils import file_exists_and_valid, have_exe, merge_intervals
+from dnadis.utils.io_utils import file_exists_and_valid, have_exe, merge_intervals, open_maybe_gzip
 from dnadis.utils.logging_config import get_logger
 from dnadis.utils.sequence_utils import (
     read_fasta_sequences,
@@ -766,15 +766,20 @@ def annotate_sub_features_infernal(
     rrna_by_name = {f.name: f for f in result}
     its_features: List[RdnaSubFeature] = []
 
+    # ITS1/ITS2 are a few hundred bp in plants and about 1 kb in mammals.  A
+    # longer "gap" means a gene is split across the consensus ends and the
+    # pieces were paired across the IGS.
+    max_its = 5000
+
     if "18S" in rrna_by_name and "5.8S" in rrna_by_name:
         f18s = rrna_by_name["18S"]
         f58s = rrna_by_name["5.8S"]
-        if f18s.end < f58s.start:
+        if f18s.end < f58s.start and f58s.start - f18s.end <= max_its:
             its_features.append(RdnaSubFeature(
                 name="ITS1", start=f18s.end, end=f58s.start,
             ))
             logger.info(f"  ITS1 : {f18s.end}-{f58s.start} ({f58s.start - f18s.end} bp, derived)")
-        elif f58s.end < f18s.start:
+        elif f58s.end < f18s.start and f18s.start - f58s.end <= max_its:
             # Reverse order on consensus
             its_features.append(RdnaSubFeature(
                 name="ITS1", start=f58s.end, end=f18s.start,
@@ -784,12 +789,12 @@ def annotate_sub_features_infernal(
     if "5.8S" in rrna_by_name and "25S" in rrna_by_name:
         f58s = rrna_by_name["5.8S"]
         f25s = rrna_by_name["25S"]
-        if f58s.end < f25s.start:
+        if f58s.end < f25s.start and f25s.start - f58s.end <= max_its:
             its_features.append(RdnaSubFeature(
                 name="ITS2", start=f58s.end, end=f25s.start,
             ))
             logger.info(f"  ITS2 : {f58s.end}-{f25s.start} ({f25s.start - f58s.end} bp, derived)")
-        elif f25s.end < f58s.start:
+        elif f25s.end < f58s.start and f58s.start - f25s.end <= max_its:
             its_features.append(RdnaSubFeature(
                 name="ITS2", start=f25s.end, end=f58s.start,
             ))
@@ -812,8 +817,10 @@ def _gene_start_offset(sub_features: List[RdnaSubFeature], length: int,
 
     18S is the most conserved rRNA gene, so it is the one feature both
     Infernal and a transferred feature table place whole.  The genes run
-    18S, 5.8S, 25S/28S; when 5.8S (else ITS1) lies before 18S the consensus
-    holds them on the reverse strand, and the rotation ends the sequence at
+    18S, 5.8S, 25S/28S around the circular unit; the strand is the one on
+    which the next gene found (5.8S, else ITS1, else 25S/28S) follows 18S
+    more closely, measured around the circle, since the cut can fall
+    between them.  On the reverse strand the rotation ends the sequence at
     the 5' end of 18S instead.  Returns 0 when there is no 18S, the
     consensus already starts (or ends) there, or it is not one period long
     (only a single tandem period can be rotated without changing it).
@@ -824,10 +831,28 @@ def _gene_start_offset(sub_features: List[RdnaSubFeature], length: int,
     ssu = by_name.get("18S")
     if ssu is None:
         return 0
-    nxt = by_name.get("5.8S") or by_name.get("ITS1")
-    reverse = nxt is not None and nxt.start < ssu.start
+    nxt = next((by_name[n] for n in ("5.8S", "ITS1", "25S", "28S") if n in by_name), None)
+    reverse = False
+    if nxt is not None:
+        ahead = (nxt.start - ssu.end) % length    # 18S then nxt, forward strand
+        behind = (ssu.start - nxt.end) % length   # nxt then 18S: reverse strand
+        reverse = behind < ahead
     offset = ssu.end if reverse else ssu.start
     return offset % length
+
+
+def _shift_features(sub_features: List[RdnaSubFeature], offset: int,
+                    length: int) -> List[RdnaSubFeature]:
+    """Features of a consensus rotated left by ``offset``; a feature that
+    the rotation would split keeps its larger piece."""
+    out = []
+    for f in sub_features:
+        s, e = (f.start - offset) % length, (f.end - offset) % length or length
+        if e <= s:  # split by the new ends
+            s, e = (s, length) if length - s >= e else (0, e)
+        out.append(RdnaSubFeature(name=f.name, start=s, end=e))
+    out.sort(key=lambda f: f.start)
+    return out
 
 
 def read_rdna_features(path: Path) -> List[RdnaSubFeature]:
@@ -836,13 +861,29 @@ def read_rdna_features(path: Path) -> List[RdnaSubFeature]:
     RdnaSubFeatures.  ETS rows are left out: the transcribed region used
     downstream runs from 18S to 25S/28S, as Infernal annotates it."""
     out: List[RdnaSubFeature] = []
-    for line in path.read_text().splitlines():
+    try:
+        lines = path.read_text().splitlines()
+    except OSError as e:
+        logger.warning(f"Cannot read rDNA sub-feature TSV {path}: {e}")
+        return out
+    for i, line in enumerate(lines, 1):
         if not line.strip() or line.startswith("#"):
             continue
-        name, start, end = line.split("\t")[:3]
+        fields = line.split("\t")
+        try:
+            name, start, end = fields[0].strip(), int(fields[1]), int(fields[2])
+        except (IndexError, ValueError):
+            if i == next(j for j, ln in enumerate(lines, 1)
+                         if ln.strip() and not ln.startswith("#")):
+                continue  # header row
+            logger.warning(f"{path}:{i}: not 'feature<TAB>start<TAB>end'; row skipped")
+            continue
         if "ETS" in name.upper():
             continue
-        out.append(RdnaSubFeature(name=name, start=int(start) - 1, end=int(end)))
+        if not 1 <= start <= end:
+            logger.warning(f"{path}:{i}: start/end out of order; row skipped")
+            continue
+        out.append(RdnaSubFeature(name=name, start=start - 1, end=end))
     return out
 
 
@@ -854,12 +895,15 @@ def transfer_reference_features(
 ) -> List[RdnaSubFeature]:
     """Place the seed reference's sub-features on the consensus.
 
-    Megablasts the seed reference against the consensus and maps each
-    feature through the HSP of the best strand that covers most of it,
-    clipped to that HSP (gaps inside an HSP are ignored, so ends can be off
-    by a few bp).  One HSP per feature: a consensus is one copy read from
-    any point of the repeat, so a feature can be split across its two ends,
-    and ends taken from two HSPs would span the whole consensus.  Features
+    Megablasts the seed reference (its first sequence: a feature table
+    describes one sequence) against the consensus and maps each feature
+    through the HSP of the best strand that covers most of it (gaps inside
+    an HSP are ignored, so ends can be off by a few bp).  One HSP per
+    feature: a consensus is one copy read from any point of the repeat, so
+    a feature can be split across its two ends, and ends taken from two
+    HSPs would span the whole consensus.  A feature only partly inside that
+    HSP (a divergent stretch that does not align) is extended to its full
+    length along the HSP's diagonal, clamped to the consensus.  Features
     with less than ``min(50, half their length)`` bp in any HSP are left
     out.  Returns features in consensus coordinates (0-based half-open),
     sorted by start.
@@ -872,10 +916,16 @@ def transfer_reference_features(
     out = work_dir / "seed_vs_consensus.tsv"
     run_blastn_megablast(query_fasta=seed_ref_path, db_paths=[str(db)], output_path=out,
                          threads=1, max_hsps=100, err_path=work_dir / "blastn.err")
+    first_id = None
+    with open_maybe_gzip(Path(seed_ref_path), "rt") as fh:
+        for line in fh:
+            if line.startswith(">"):
+                first_id = line[1:].split()[0]
+                break
     hsps = []
     for line in out.read_text().splitlines() if out.exists() else []:
         f = line.split("\t")
-        if len(f) < 12:
+        if len(f) < 12 or f[0] != first_id:
             continue
         qs, qe, ss, se, bits = int(f[6]), int(f[7]), int(f[8]), int(f[9]), float(f[11])
         hsps.append((bits, qs, qe, ss, se))
@@ -898,11 +948,13 @@ def transfer_reference_features(
         if best is None or best[0][0] < min(50, (fe - fs + 1) // 2):
             continue
         _, qs, qe, ss = best
-        a, b = max(fs, qs), min(fe, qe)
         if plus:
-            lo, hi = ss + (a - qs), ss + (b - qs)
+            lo, hi = ss + (fs - qs), ss + (fe - qs)
         else:
-            lo, hi = ss - (b - qs), ss - (a - qs)
+            lo, hi = ss - (fe - qs), ss - (fs - qs)
+        lo, hi = max(lo, 1), min(hi, len(consensus_seq))
+        if hi < lo:
+            continue
         placed.append(RdnaSubFeature(name=feat.name, start=lo - 1, end=hi))
     placed.sort(key=lambda f: f.start)
     return placed
@@ -1588,7 +1640,12 @@ def build_rdna_consensus(
     if offset:
         consensus_seq = consensus_seq[offset:] + consensus_seq[:offset]
         logger.info(f"Rotated the rDNA consensus by {offset} bp to start at the rRNA genes")
-        sub_features = annotate(consensus_seq, "_rotated")
+        rotated = annotate(consensus_seq, "_rotated")
+        if not rotated:
+            logger.warning("Sub-feature annotation of the rotated rDNA consensus failed; "
+                           "shifting the earlier annotation instead")
+            rotated = _shift_features(sub_features, offset, len(consensus_seq))
+        sub_features = rotated
 
     if not sub_features:
         logger.warning(
