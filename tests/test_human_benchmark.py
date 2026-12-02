@@ -56,7 +56,7 @@ def results(tmp_path: Path) -> Path:
          1_000_000, 1_200_000, 200_000, "+", "medium"),
     ])
     _write(res / "qb" / "qb.contig_summary.tsv", CS_HEADER, [("chr1", "chr1", "chrom_assigned", "chr1")])
-    _write(res / "chromosome_completeness.tsv", CC_HEADER,
+    _write(res / "comparison_chromosome_completeness.tsv", CC_HEADER,
            [(f"chr{i}", "qb", 1, "T2T") for i in range(1, 23)]
            + [("chrX", "qb", 1, "T2T"), ("chrY", "qb", 0, "absent"),
               ("chr1", "qa", 2, "gapped")])

@@ -6,7 +6,7 @@ expected_differences.tsv.
 
 RESULTS_DIR is the ``-o`` directory of run_dnadis.sh: one subdirectory per
 query (``<name>/<name>.contig_summary.tsv``, ``<name>.rearrangements.tsv``
-when there are calls) and ``chromosome_completeness.tsv``.
+when there are calls) and ``comparison_chromosome_completeness.tsv``.
 
 Each inventory row names one expectation (``expected``):
 
@@ -22,7 +22,7 @@ Each inventory row names one expectation (``expected``):
     No ``medium``/``high`` rearrangement call overlaps the interval (any
     call anywhere in the query when ``chrom`` is ``*``).
 ``state:<STATE>`` / ``copies:<N>``
-    ``chromosome_completeness.tsv`` state / n_copies of reference ``chrom``
+    ``comparison_chromosome_completeness.tsv`` state / n_copies of reference ``chrom``
     (``|`` separates accepted values: ``state:single|gapped``). ``chrom``
     may be ``autosomes`` (chr1-chr22) or a comma-separated list.
 ``class:<CLASS>`` / ``not_class:<CLASS>``
@@ -114,8 +114,9 @@ def read_inventory(path: Path = INVENTORY) -> List[Expectation]:
 
 
 def read_results(results_dir: Path, queries: Iterable[str]) -> Dict[str, QueryResults]:
-    completeness_path = results_dir / "chromosome_completeness.tsv"
-    completeness = _read_tsv(completeness_path) if completeness_path.exists() else []
+    # Named <comparison>_chromosome_completeness.tsv (``comparison_`` by default).
+    found_paths = sorted(results_dir.glob("*chromosome_completeness.tsv"))
+    completeness = _read_tsv(found_paths[0]) if found_paths else []
     out: Dict[str, QueryResults] = {}
     for q in sorted(set(queries)):
         qr = QueryResults()
@@ -184,7 +185,7 @@ def _calls_overlapping(qr: QueryResults, exp: Expectation, min_frac: float,
 def _describe(calls: List[Dict[str, str]]) -> str:
     return "; ".join(
         f"{c['rearrangement_type']}:{c['original_name']}:{c['query_start']}-{c['query_end']}"
-        f"->{c['assigned_ref_id']}:{c['ref_start']}-{c['ref_end']}({c['confidence']})"
+        f"->{c.get('partner_ref_id') or c['assigned_ref_id']}:{c['ref_start']}-{c['ref_end']}({c['confidence']})"
         for c in calls[:5]
     ) + (f"; +{len(calls) - 5} more" if len(calls) > 5 else "")
 
@@ -326,7 +327,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         for q, c in extra:
             fh.write(q + "\t" + "\t".join(c.get(k, "") for k in cols) + "\n")
     print(summarize(outcomes))
-    print(f"{len(extra)} medium/high calls overlap no inventory row (unmatched_calls.tsv)")
+    print(f"{len(extra)} medium/high calls match no expected inversion (unmatched_calls.tsv)")
     return 1 if any(o.status == "fail" and o.exp.check == "hard" for o in outcomes) else 0
 
 
