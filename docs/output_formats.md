@@ -360,7 +360,7 @@ Aggregated synteny chains (macro-blocks). Each row represents one collinear chai
 
 ## rearrangements.tsv
 
-Candidate structural rearrangements found in phase 12 from `macro_blocks.tsv`, for every contig with an assigned reference. The file is written only when there is at least one call. Each row is one call. A contig can have several rows for the same partner reference: one for each separate run of blocks to that reference. A reference chromosome assembled in several contigs is not a call: `chromosome_completeness.tsv` reports it as `split`.
+Candidate structural rearrangements found in phase 12 from `macro_blocks.tsv`, for every contig with an assigned reference. The file is written only when there is at least one call. Each row is one call. A contig can have several rows for the same partner reference: one for each separate run of blocks to that reference. A reference chromosome assembled in several contigs is not a call. The assembly report's contiguity summary shows it, as does the `state` column of `chromosome_completeness.tsv` in multi-assembly runs: `split` when a copy is in two or more `chrom_assigned` contigs, `fragments_only` when only `chrom_fragment` contigs hold it. `chrom_fragment` pieces beside a one-contig copy leave that copy `single`.
 
 | Column | Type | Description |
 |--------|------|-------------|
