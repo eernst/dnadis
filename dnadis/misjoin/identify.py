@@ -36,7 +36,8 @@ Calls (``call`` column) and the default ``action``:
     (built from the same reads, or one derived from another's contigs), but
     when all of them agree the join may be a structural variant of that
     genotype; when one of them contradicts it, it is called on the
-    contradicting units as usual.
+    contradicting units as usual.  The primary and haplotype contigs of one
+    hifiasm run are not sisters of each other (``derived``).
 ``unresolved`` (review)
     Sisters neither carry nor contradict the join often enough.
 ``reference_only`` (review)
@@ -47,15 +48,23 @@ Calls (``call`` column) and the default ``action``:
 A telomere repeat array of ``telomere_min_bp`` or more near the break whose
 chromosome end faces the break (``telomere_side``) means a chromosome end
 lies inside the contig.  It moves a single break to the array's outer edge,
-raises a ``misjoin`` or ``repeat_misjoin`` call to high confidence and is
-flagged ``interstitial_telomere``; other calls keep their action (a
-sister-supported join of chromosome ends is a fusion shared with sisters).
+raises a ``misjoin`` or ``repeat_misjoin`` call with action ``break`` to
+high confidence and is flagged ``interstitial_telomere``; other calls keep
+their action (a sister-supported join of chromosome ends is a fusion shared
+with sisters).
+
+Units are counted once per source: the units of assemblies derived from one
+another (``derived``) that share a status count as one.
 
 A short run of another chromosome (contig extent under ``max_insert_bp``)
 between two runs of one chromosome gives two junctions; a break at either
 would cut that chromosome, so a ``misjoin`` call there becomes
 ``insertion`` (review, flag ``short_insert``), unless the break is at a
-scaffold gap.  ``high`` confidence needs
+scaffold gap.  A run within the other side's extent on the contig (flag
+``nested_runs``: a macro block of the outer chromosome reaches across it)
+is an insertion in that block; its junction, and the junction at its other
+edge where the outer chromosome resumes, are not broken without reads.
+``high`` confidence needs
 units that ``end`` at the junction to be at most a tenth of the units with
 evidence.  When both sides' runs are sparse (aligned over less than
 ``min_side_density`` of their extent on the contig: scattered repeat hits
@@ -168,6 +177,11 @@ def _status(units: Sequence[sis.UnitEvidence], status: str) -> List[sis.UnitEvid
     return [u for u in units if u.status == status]
 
 
+def _votes(units: Sequence[sis.UnitEvidence]) -> int:
+    """Units counted once per source (assemblies derived from one another)."""
+    return len({u.source or u.unit for u in units})
+
+
 def locate_breaks(
     j: Junction, units: Sequence[sis.UnitEvidence], shared_min_bp: int,
 ) -> Tuple[List[Break], Optional[Tuple[str, int, int]]]:
@@ -177,22 +191,24 @@ def locate_breaks(
     (its chain end) and where the right side's begins.  A sister's chain
     stops early where it is divergent, never past the join unless the
     sequence there belongs to both sides, so the furthest left chain end and
-    the earliest right chain start bound the break.  Falls back to the reference junction interval without sister chains.
+    the earliest right chain start bound the break.  Falls back to the
+    reference junction interval (``switch_interval``) without sister chains.
     Returns (breaks, core) where core is the segment between (``gap``) or
     shared by (``shared``) the two sides' chains.
     """
     informative = [u for u in units if u.status in ("contradicts", "ends")]
     xl_all = sorted(u.x_left for u in informative if u.x_left is not None)
     xr_all = sorted(u.x_right for u in informative if u.x_right is not None)
+    start, end = sis.switch_interval(j)
     if not xl_all and not xr_all:
-        mid = (j.start + j.end) // 2
-        return [Break(mid, j.start, j.end, "single")], None
+        mid = (start + end) // 2
+        return [Break(mid, start, end, "single")], None
     if not xr_all:
         xl = xl_all[-1]
-        return [Break(xl, min(xl, j.end), max(xl, j.end), "single")], None
+        return [Break(xl, min(xl, end), max(xl, end), "single")], None
     if not xl_all:
         xr = xr_all[0]
-        return [Break(xr, min(j.start, xr), max(j.start, xr), "single")], None
+        return [Break(xr, min(start, xr), max(start, xr), "single")], None
     xl, xr = xl_all[-1], xr_all[0]
     if xr < xl and xl - xr >= shared_min_bp:
         return [
@@ -287,26 +303,27 @@ def decide(
 
     if carry:
         call, action = "sister_supported", "keep"
-        confidence = "high" if len(carry) >= 2 else "medium"
-    elif len(same_carry) >= p.min_genotype_carriers and not same_contra:
+        confidence = "high" if _votes(carry) >= 2 else "medium"
+    elif _votes(same_carry) >= p.min_genotype_carriers and not same_contra:
         call, action, confidence = "genotype_specific", "review", "low"
     elif not present:
         call, action, confidence = "reference_only", "review", "low"
-    elif spans and len(spans) >= len(contra):
+    elif spans and _votes(spans) >= _votes(contra):
         call, action, confidence = "insertion", "review", "low"
-    elif len(contra) >= p.min_contradict:
+    elif _votes(contra) >= p.min_contradict:
         call = "repeat_misjoin" if len(breaks) == 2 else "misjoin"
         action = "break"
         both_sides = any(u.left_continues for u in contra) and any(u.right_continues for u in contra)
-        few_ends = 10 * len(ends) <= len(present)
-        confidence = "high" if len(contra) >= 3 and both_sides and not spans and few_ends else "medium"
+        few_ends = 10 * _votes(ends) <= _votes(present)
+        confidence = ("high" if _votes(contra) >= 3 and both_sides and not spans and few_ends
+                      else "medium")
     else:
         call, action, confidence = "unresolved", "review", "low"
     jc = JunctionCall(asm, j, call, action, confidence, breaks, units, core, copies)
     if is_homeolog_switch(j):
         jc.flags.append("homeolog_switch")
-    if j.right.qend <= j.left.qend or j.left.qstart >= j.right.qstart:
-        jc.flags.append("nested_runs")
+    if sis.nested(j):
+        _mark_nested(jc)
     if core and core[0] == "scaffold_gap":
         jc.flags.append("scaffold_gap")
     if _side_density(j.left) < p.min_side_density and _side_density(j.right) < p.min_side_density:
@@ -317,6 +334,31 @@ def decide(
         if action == "break":
             jc.action, jc.confidence = "review", "low"
     return jc
+
+
+def _mark_nested(jc: JunctionCall) -> None:
+    """The outer chromosome's macro block reaches across the inner run: an
+    insertion in it, broken only on read evidence."""
+    if "nested_runs" not in jc.flags:
+        jc.flags.append("nested_runs")
+    if jc.action == "break":
+        jc.action, jc.confidence = "review", "low"
+
+
+def mark_nested_edges(calls: Sequence[JunctionCall]) -> None:
+    """Mark the other edge of a nested run (*calls*: the junctions in contig
+    order): the junction between the inner run and the outer chromosome's
+    next run, which lies inside the macro block that reaches across."""
+    for a, b in zip(calls, calls[1:]):
+        ja, jb = a.junction, b.junction
+        if ja.contig != jb.contig or jb.index != ja.index + 1:
+            continue
+        # right run nested in the left one; the left chromosome resumes after it
+        if ja.right.qend <= ja.left.qend and jb.right.ref_id == ja.left.ref_id:
+            _mark_nested(b)
+        # left run nested in the right one; the right chromosome precedes it
+        if jb.left.qstart >= jb.right.qstart and ja.left.ref_id == jb.right.ref_id:
+            _mark_nested(a)
 
 
 def _side_density(s) -> float:
@@ -395,7 +437,7 @@ def mark_telomere(jc: JunctionCall, seq: Optional[str], p: IdentifyParams) -> No
         b = jc.breaks[0]
         if b.lo <= edge <= b.hi:
             b.pos = edge
-    if jc.call in ("misjoin", "repeat_misjoin"):
+    if jc.call in ("misjoin", "repeat_misjoin") and jc.action == "break":
         jc.confidence = "high"
 
 
@@ -752,8 +794,10 @@ def _sister_units(
     derived: Optional[Dict[str, Set[str]]] = None,
 ) -> List[sis.UnitEvidence]:
     """Evidence of every eligible sister unit (``SisterAssembly.covers``);
-    assemblies derived from the target's contigs, or it from theirs, are skipped."""
+    assemblies derived from the target's contigs, or it from theirs, are
+    skipped, and units of assemblies derived from one another share a source."""
     skip = {name} | (derived or {}).get(name, set())
+    source = sis.sources(sister_asms, derived or {})
     sides = [(j.left.ref_id, j.left.subgenome), (j.right.ref_id, j.right.subgenome)]
     units = []
     for sname in sorted(sister_asms):
@@ -763,7 +807,9 @@ def _sister_units(
         h = region_hits.get(sname, [])
         for label, contigs in sorted(s.units(j.subgenomes).items()):
             if s.covers(label, sides, p.min_chrom_frac):
-                units.append(sis.evaluate_unit(j, h, label, contigs, p))
+                ev = sis.evaluate_unit(j, h, label, contigs, p)
+                ev.source = source[sname] + label[len(sname):]
+                units.append(ev)
     return units
 
 
@@ -791,7 +837,7 @@ def identify(
     sister_asms: Dict[str, sis.SisterAssembly] = {}
     if use_sisters:
         for name in sorted(inputs.sisters):
-            s = sis.load_sister(inputs.sisters[name])
+            s = sis.load_sister(inputs.sisters[name], params.min_block_bp)
             if s is not None:
                 sister_asms[name] = s
     has_sisters = any(set(sister_asms) - {t} for t in junctions)
@@ -871,6 +917,7 @@ def identify(
             mark_telomere(jc, seqs.get((name, j.contig)), params)
             calls.append(jc)
         mark_short_inserts(calls, params.max_insert_bp)
+        mark_nested_edges(calls)
         for jc in calls:
             j = jc.junction
             if bam is not None:
