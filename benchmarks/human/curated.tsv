@@ -1,0 +1,33 @@
+# Hand-written rows of expected_differences.tsv. build_inventory.py adds the
+# rows derived from the truth files in sources.tsv. Columns: see README.md.
+id	query	chrom	coord_system	start	end	type	size_bp	expected	check	verified	source	notes
+v10_no_calls	chm13v1.0	*	ref			negative_control		no_call	hard	yes	Nurk et al. 2022 Science doi:10.1126/science.abj6987	Same genome as the reference: v1.1 filled the five rDNA array gaps with model sequence and polished telomeres; v2.0 added chrY
+v10_autosomes_t2t	chm13v1.0	chr1,chr2,chr3,chr4,chr5,chr6,chr7,chr8,chr9,chr10,chr11,chr12,chr16,chr17,chr18,chr19,chr20	ref			chromosome		state:T2T	hard	yes	Nurk et al. 2022	Gapless, telomere to telomere
+v10_acrocentrics_gapped	chm13v1.0	chr13,chr14,chr15,chr21,chr22	ref			gap		state:gapped	hard	yes	Nurk et al. 2022; CHM13 v1.0->v1.1 rDNA patch	One N run per rDNA array in v1.0 (11.5 Mb in all); telomere to telomere otherwise
+v10_autosomes_copies	chm13v1.0	autosomes	ref			chromosome		copies:1	hard	yes	Nurk et al. 2022	Haploid (hydatidiform mole)
+v10_chrX_t2t	chm13v1.0	chrX	ref			chromosome		state:T2T	hard	yes	Nurk et al. 2022	Needs chrX treated as a nuclear chromosome
+v10_chrY_absent	chm13v1.0	chrY	ref			absent_chromosome		state:absent	hard	yes	Rhie et al. 2023 Nature doi:10.1038/s41586-023-06457-y	CHM13 is 46,XX; chrY of v2.0 is from HG002
+v10_chrM	chm13v1.0	chrM	query			organelle		class:organelle_complete	hard	yes	Nurk et al. 2022	Same mitogenome as the reference
+noY_no_calls	chm13v2.0_noY	*	ref			negative_control		no_call	hard	yes	CHM13 analysis_set README	Identical to the reference without chrY
+noY_autosomes_t2t	chm13v2.0_noY	autosomes	ref			chromosome		state:T2T	hard	yes	CHM13 analysis_set README
+noY_autosomes_copies	chm13v2.0_noY	autosomes	ref			chromosome		copies:1	hard	yes	CHM13 analysis_set README
+noY_chrX_t2t	chm13v2.0_noY	chrX	ref			chromosome		state:T2T	hard	yes	CHM13 analysis_set README	Needs chrX treated as a nuclear chromosome
+noY_chrY_absent	chm13v2.0_noY	chrY	ref			absent_chromosome		state:absent	hard	yes	CHM13 analysis_set README
+noY_chrM	chm13v2.0_noY	chrM	query			organelle		class:organelle_complete	hard	yes	CHM13 analysis_set README
+hg002_autosomes_copies	hg002v1.1	autosomes	ref			chromosome		copies:2	hard	yes	Hansen et al. 2026 Cell doi:10.1016/j.cell.2026.06.016	Diploid: chrN_MATERNAL and chrN_PATERNAL
+hg002_chrX_copies	hg002v1.1	chrX	ref			chromosome		copies:1	hard	yes	Hansen et al. 2026	46,XY: chrX_MATERNAL
+hg002_chrY_copies	hg002v1.1	chrY	ref			chromosome		copies:1	hard	yes	Rhie et al. 2023	chrY_PATERNAL; the reference chrY is HG002 T2T-Y v2.7
+hg002_autosomes_t2t	hg002v1.1	chr1,chr2,chr3,chr4,chr5,chr6,chr7,chr8,chr9,chr10,chr11,chr12,chr16,chr17,chr18,chr19,chr20	ref			chromosome		state:T2T	hard	yes	Hansen et al. 2026	Both haplotypes gapless, telomere to telomere
+hg002_acrocentrics_gapped	hg002v1.1	chr13,chr14,chr15,chr21,chr22	ref			gap		state:gapped	hard	yes	marbl/hg002 README	N runs in nine of the ten rDNA arrays (all but chr13_PATERNAL; 31 Mb in all); the state reports the least contiguous copy
+hg002_sex_t2t	hg002v1.1	chrX,chrY	ref			chromosome		state:T2T	hard	yes	Hansen et al. 2026; Rhie et al. 2023	Needs chrX/chrY treated as nuclear chromosomes
+hg002_chrM	hg002v1.1	chrM	query			organelle		class:organelle_complete	hard	yes	Hansen et al. 2026
+hg002_chr9_hsat3	hg002v1.1	chr9	ref			satellite		none	info	no	sequence lengths (chm13v2.0 vs hg002v1.1 .fai)	chr9_PATERNAL about 19 Mb shorter than CHM13 chr9 (9q12 HSat3 array size); arrays are not seeded with -f1
+grch38_autosomes_state	grch38	autosomes	ref			chromosome		state:single|gapped	hard	yes	GRC; Nurk et al. 2022	Gapped scaffolds; chromosome ends are N runs, so telomeres are mostly not found
+grch38_autosomes_copies	grch38	autosomes	ref			chromosome		copies:1	hard	yes	GRC
+grch38_chrX_state	grch38	chrX	ref			chromosome		state:single|gapped	hard	yes	GRC	Needs chrX treated as a nuclear chromosome
+grch38_chrY_assigned	grch38	chrY	ref			chromosome		copies:1	scored	yes	GRC; Rhie et al. 2023	GRCh38 chrY (mostly RP11 BAC clones) against HG002 T2T-Y; PARs hard-masked in the analysis set
+grch38_chrM	grch38	chrM	query			organelle		class:organelle_complete	hard	yes	NCBI analysis set README	rCRS; 16,569 bp like the CHM13 mitogenome
+grch38_random_not_chrom	grch38	chr*_random	query			unplaced		not_class:chrom_assigned	hard	yes	GRC	Unlocalized scaffolds are shorter than chr_like_minlen
+grch38_chrUn_not_chrom	grch38	chrUn_*	query			unplaced		not_class:chrom_assigned	hard	yes	GRC
+grch38_chrEBV_not_chrom	grch38	chrEBV	query			extra_sequence		not_class:chrom_assigned	hard	yes	NCBI analysis set README	Epstein-Barr virus decoy (171 kb)
+grch38_acro_short_arms	grch38	chr13,chr14,chr15,chr21,chr22	ref			new_sequence		none	info	yes	Nurk et al. 2022	Short arms (10-17 Mb each) are N or partly modelled in GRCh38; their reference footprint is short of the CHM13 chromosome
