@@ -343,6 +343,18 @@ def test_homeolog_alignments_are_on_target():
     assert set(placed) == {"f"} and unplaced == {}
 
 
+def test_sex_chromosome_blocks():
+    """chrX is a nuclear chromosome: off target for an autosome fragment.
+    For a chrY fragment, stretches aligned to chrX (pseudoautosomal or
+    gametologous) are on target."""
+    x = [_RefBlock(0, 200_000, "+", 1_000_000, 1_200_000, 200_000)]
+    y = [_RefBlock(200_000, 300_000, "+", 5_000_000, 5_100_000, 100_000)]
+    assert _off_target_bp({"chr1": y, "chrX": x}, "chr1") == 200_000
+    assert _off_target_bp({"chrY": y, "chrX": x}, "chrY") == 0
+    assert _off_target_bp({"chrX": x, "chrY": y}, "chrX") == 0
+    assert _off_target_bp({"chrY": y, "chr2": x}, "chrY") == 200_000
+
+
 def test_organelle_and_unplaced_reference_blocks_are_not_off_target():
     # A plastid-derived insertion and a stretch aligned to an unplaced
     # reference scaffold, each above the limit.

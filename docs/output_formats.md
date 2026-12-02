@@ -427,6 +427,7 @@ A translocation run must cover ≥ 50 kb of the contig with ≥ 10 kb aligned (`
 **Confidence.** It comes from `span_bp`:
 - Reciprocal, whole-arm and inversion calls are `high` above 1 Mb and `medium` from 50 kb to 1 Mb; runs under 50 kb are not called.
 - Other translocations are `medium` above 1 Mb and `low` otherwise. In protein mode, translocations and fusions with a homeolog partner are `low` (see *Protein mode*).
+- A translocation between the two sex chromosomes (chrX and chrY, chrZ and chrW) is `low` in either mode, with `other sex chromosome` in `evidence`: pseudoautosomal and other gametologous sequence aligns to either of them.
 - Fusions are `high` when both sides span > 1 Mb of the contig, and `low` otherwise. A sub-Mb piece of another chromosome's end at a contig end can also be a small terminal translocation, or subtelomeric sequence that several chromosome ends share. In protein mode a homeolog partner is `low`, as for translocations.
 - Fissions (one reference split across contigs that together cover ≥ 50% of it, none covering > 90%) are scored like reciprocal calls when the contigs cover > 80% of the reference, and like other translocations otherwise.
 
@@ -442,9 +443,9 @@ Lengths of every sequence in the reference FASTA, with its chromosome ID, subgen
 | `chrom_id` | string | Chromosome number without subgenome |
 | `subgenome` | string | Subgenome identifier or `NA` |
 | `ref_len` | integer | Sequence length in base pairs |
-| `kind` | string | `nuclear` (matches a nuclear-chromosome pattern: the built-in presets or `--ref-id-pattern`), `organelle` (a chrC/chrM alias), or `other` (unplaced scaffolds, unlocalized contigs and any other sequence) |
+| `kind` | string | `nuclear` (matches a nuclear-chromosome pattern: the built-in presets, which include chrX/Y/Z/W (and chrU/V when both are present), or `--ref-id-pattern`), `organelle` (a chrC/chrM alias), or `other` (unplaced scaffolds, unlocalized contigs and any other sequence) |
 
-Reports drop `other` sequences from the per-chromosome plots, and the per-chromosome states and `chromosome_completeness.tsv` cover `nuclear` sequences only. Alignments still run against the whole reference, so blocks on `other` sequences stay in `segments.tsv`, `macro_blocks.tsv` and the off-target blocks of the Chromosome Assignments plot. A `ref_lengths.tsv` written before this column existed is reused as is (the reports then skip the `kind` filter); delete it to regenerate.
+Reports drop `other` sequences from the per-chromosome plots, and the per-chromosome states and `chromosome_completeness.tsv` cover `nuclear` sequences only. Alignments still run against the whole reference, so blocks on `other` sequences stay in `segments.tsv`, `macro_blocks.tsv` and the off-target blocks of the Chromosome Assignments plot. `ref_lengths.tsv` is rewritten on every run (and kept when unchanged), so `kind` follows the current patterns.
 
 ---
 

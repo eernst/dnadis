@@ -108,7 +108,7 @@ def _positive_int(value: str) -> int:
         raise argparse.ArgumentTypeError(f"Value must be positive, got {value}")
     return ivalue
 
-from dnadis.utils.io_utils import file_exists_and_valid, output_is_current
+from dnadis.utils.io_utils import file_exists_and_valid, output_is_current, replace_if_changed
 from dnadis.utils.sequence_utils import (
     calculate_gc_content_fasta,
     calculate_gc_stats,
@@ -124,12 +124,14 @@ from dnadis.utils.sequence_utils import (
     write_ref_gc_tsv,
 )
 from dnadis.utils.reference_utils import (
+    build_ref_id_maps,
     compile_ref_id_patterns,
+    configure_sex_chromosomes,
     filter_gff3_by_ref,
     get_min_nuclear_chrom_length,
     is_nuclear_chromosome,
+    normalize_ref_lengths,
     parse_gff3_transcript_coords,
-    read_fasta_lengths_with_map,
     set_ref_id_patterns,
     split_chrom_subgenome,
     write_ref_lengths_tsv,
@@ -255,8 +257,14 @@ def prepare_reference(args, ref_outprefix: Path) -> ReferenceContext:
             sys.exit(f"[error] Failed to create output directory {out_dir}: {e}")
 
     # Read reference FASTA
-    ref_lengths_norm, ref_orig_to_norm, ref_norm_to_orig = read_fasta_lengths_with_map(ref)
-    ref_ids_raw = set(read_fasta_lengths(ref).keys())
+    ref_lengths_raw = read_fasta_lengths(ref)
+    # Before any reference ID is normalized: which names are sex chromosomes
+    # depends on the reference's naming (chrV is chromosome 5 in Roman-numbered
+    # references).
+    configure_sex_chromosomes(ref_lengths_raw)
+    ref_orig_to_norm, ref_norm_to_orig = build_ref_id_maps(ref_lengths_raw.keys())
+    ref_lengths_norm = normalize_ref_lengths(ref_lengths_raw, ref_orig_to_norm)
+    ref_ids_raw = set(ref_lengths_raw)
 
     # Compute reference GC content (cached across reruns)
     ref_gc_tsv = Path(str(ref_outprefix) + ".ref_gc.tsv")
@@ -280,12 +288,15 @@ def prepare_reference(args, ref_outprefix: Path) -> ReferenceContext:
         logger.warning("Could not compute reference GC baseline (no nuclear chromosomes found)")
 
     # Write reference lengths TSV
+    # Rewritten every run (cheap; lengths are in hand) so its kind column
+    # follows the current nuclear-chromosome patterns; kept when unchanged.
     ref_lengths_tsv = Path(str(ref_outprefix) + ".ref_lengths.tsv")
-    if not file_exists_and_valid(ref_lengths_tsv):
-        logger.info(f"Writing reference lengths: {ref_lengths_tsv}")
-        write_ref_lengths_tsv(ref_lengths_tsv, ref)
+    ref_lengths_tmp = Path(str(ref_lengths_tsv) + ".tmp")
+    write_ref_lengths_tsv(ref_lengths_tmp, ref, lengths=ref_lengths_raw)
+    if replace_if_changed(ref_lengths_tmp, ref_lengths_tsv):
+        logger.info(f"Wrote reference lengths: {ref_lengths_tsv}")
     else:
-        logger.info(f"Reference lengths TSV exists, reusing: {ref_lengths_tsv}")
+        logger.info(f"Reference lengths TSV unchanged: {ref_lengths_tsv}")
 
     # --- GFF3 processing and protein extraction ---
     ref_gff3 = None
@@ -2164,7 +2175,7 @@ def main():
             "Regex for reference IDs with named group 'chrom' and optional 'sg'. "
             "May be provided multiple times; tried in order. "
             "Example: --ref-id-pattern '^(?P<chrom>chr\\d+)(?P<sg>[AB])$' for chr1A/chr1B style. "
-            "If unset, presets handle chrN[A-Z], chrN(At|Dt), and chrN patterns."
+            "If unset, presets handle chrN[A-Z], chrN(At|Dt), chrN, and chrX/Y/Z/W patterns (chrU/V when both are present; none in chrI, chrII... references)."
         ),
     )
 

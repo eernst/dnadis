@@ -12,7 +12,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from dnadis.detection.rearrangements import detect_rearrangements
+from dnadis.detection.rearrangements import (
+    _is_gametolog,
+    _is_homeolog,
+    _partner_key,
+    detect_rearrangements,
+)
 
 
 def _macro_row(
@@ -677,32 +682,32 @@ def test_small_hit_at_far_end_does_not_cancel_whole_arm():
 # Protein mode: homeolog partners
 # ---------------------------------------------------------------------------
 
-def _homeolog_rows(partner: str, genes: int) -> list:
-    """ctg1 assigned to chr5A with a 2 Mb run of ``genes`` genes to
-    ``partner``, and ctg2 assigned to ``partner`` with a run back to chr5A
+def _homeolog_rows(partner: str, genes: int, own: str = "chr5A") -> list:
+    """ctg1 assigned to ``own`` with a 2 Mb run of ``genes`` genes to
+    ``partner``, and ctg2 assigned to ``partner`` with a run back to ``own``
     (reciprocity)."""
     return [
-        _macro_row("ctg1", 30_000_000, "chr5A", qstart=0, qend=10_000_000,
+        _macro_row("ctg1", 30_000_000, own, qstart=0, qend=10_000_000,
                    union_bp=3_000_000, n_segments=500, gene_count=500),
         _macro_row("ctg1", 30_000_000, partner, qstart=10_000_000,
                    qend=12_000_000, chain_id=2, union_bp=400_000,
                    n_segments=genes, gene_count=genes),
-        _macro_row("ctg1", 30_000_000, "chr5A", qstart=12_000_000,
+        _macro_row("ctg1", 30_000_000, own, qstart=12_000_000,
                    qend=30_000_000, chain_id=3, union_bp=5_000_000,
                    n_segments=900, gene_count=900),
         _macro_row("ctg2", 30_000_000, partner, qstart=0, qend=30_000_000,
                    union_bp=8_000_000, n_segments=1400, gene_count=1400),
-        _macro_row("ctg2", 30_000_000, "chr5A", qstart=14_000_000,
+        _macro_row("ctg2", 30_000_000, own, qstart=14_000_000,
                    qend=14_300_000, chain_id=2, union_bp=60_000,
                    n_segments=10, gene_count=10),
     ]
 
 
-def _ctg1_calls(rows: list, partner: str, mode: str) -> list:
+def _ctg1_calls(rows: list, partner: str, mode: str, own: str = "chr5A") -> list:
     calls = detect_rearrangements(
         macro_block_rows=rows,
-        best_ref={"ctg1": "chr5A", "ctg2": partner},
-        ref_lengths={"chr5A": 30_000_000, partner: 30_000_000},
+        best_ref={"ctg1": own, "ctg2": partner},
+        ref_lengths={own: 30_000_000, partner: 30_000_000},
         query_lengths={"ctg1": 30_000_000, "ctg2": 30_000_000},
         synteny_mode=mode,
     )
@@ -741,6 +746,53 @@ def test_nucleotide_homeolog_run_not_capped():
     assert len(calls) == 1
     assert calls[0].confidence == "high"
     assert "homeolog" not in calls[0].evidence
+
+
+def test_protein_sex_chromosome_partner_is_not_a_homeolog():
+    """chrX is nuclear but no homeolog of chr5A (or of chrY): a run to it
+    keeps its tier in protein mode."""
+    calls = _ctg1_calls(_homeolog_rows("chrX", 50), "chrX", "protein")
+    assert len(calls) == 1
+    assert calls[0].rearrangement_type == "reciprocal_translocation"
+    assert calls[0].confidence != "low"
+    assert "homeolog" not in calls[0].evidence
+
+
+@pytest.mark.parametrize("mode", ["nucleotide", "protein"])
+@pytest.mark.parametrize("own,partner", [("chrX", "chrY"), ("chrY", "chrX"),
+                                         ("chrZ", "chrW")])
+def test_sex_chromosome_partner_run_is_low(own, partner, mode):
+    """A run between the two sex chromosomes (pseudoautosomal or other
+    shared sequence) is reported but stays low in both modes."""
+    calls = _ctg1_calls(_homeolog_rows(partner, 50, own=own), partner, mode,
+                        own=own)
+    assert len(calls) == 1
+    assert calls[0].rearrangement_type == "reciprocal_translocation"
+    assert calls[0].confidence == "low"
+    assert "other sex chromosome" in calls[0].evidence
+
+
+def test_sex_chromosome_to_autosome_run_not_capped():
+    calls = _ctg1_calls(_homeolog_rows("chr5A", 0, own="chrX"), "chr5A",
+                        "nucleotide", own="chrX")
+    assert len(calls) == 1
+    assert calls[0].confidence == "high"
+    assert "sex chromosome" not in calls[0].evidence
+
+
+def test_gametolog_pairs():
+    assert _is_gametolog("chrX", "chrY")
+    assert _is_gametolog("chrW", "chrZ")
+    assert not _is_gametolog("chrX", "chrX")
+    assert not _is_gametolog("chrX", "chr5A")
+    assert not _is_gametolog("chr5A", "chr5B")
+
+
+def test_x_and_y_are_not_homeologs():
+    assert not _is_homeolog("chrX", "chrY")
+    assert not _is_homeolog("chrZ", "chrW")
+    assert _partner_key("chrX", "protein") == "chrX"
+    assert _partner_key("chrY", "protein") == "chrY"
 
 
 def _interleaved_homeolog_rows() -> list:
@@ -1184,7 +1236,7 @@ def test_side_stretched_by_a_larger_reference_is_kept():
 
 
 def test_sex_chromosome_partner_is_a_fusion():
-    """chrX matches no nuclear pattern but is a chromosome."""
+    """chrX is a nuclear chromosome and a fusion partner."""
     rows = (_side("ctg", 40_000_000, "chrX", 0, 20_000_000, 0, 20_000_000)
             + _side("ctg", 40_000_000, "chr2", 20_000_000, 40_000_000,
                     _CHR_LEN, 20_000_000, chain_id=20))

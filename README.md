@@ -645,6 +645,18 @@ Each contig is assigned a confidence level (`high`, `medium`, or `low`) indicati
 
 All gate criteria must be satisfied for chromosome assignment (AND logic). The segment count threshold differs: protein mode requires ≥5 segments (configurable), while nucleotide mode requires ≥1 segment (hardcoded) because perfect full-length alignments produce fewer segments.
 
+### Nuclear chromosome names
+
+Reference sequences count as nuclear chromosomes when their IDs (any case of the `chr` prefix) match one of:
+
+| Form | Examples |
+|------|----------|
+| Numbered chromosome | `chr1`, `Chr12` |
+| Numbered chromosome with a subgenome or species suffix | `chr1A`, `chr5P`, `Chr12Dt` |
+| Sex chromosome | `chrX`, `chrY`, `chrZ`, `chrW`; `chrU` and `chrV` when the reference has both |
+
+`--ref-id-pattern` replaces these presets. Other sequences (unplaced scaffolds such as `chrUn_*` or `*_random`, unlocalized contigs) are `other` in `ref_lengths.tsv` and are left out of chromosome assignment, completeness and contiguity. Sex chromosomes take no subgenome suffix and are not homeologs of each other. The chromosome-size default for `--chr-like-minlen` (25% of the smallest nuclear chromosome) uses autosomes only, so a short Y or W does not lower it. Sex chromosome names need the `chr` prefix: in a reference numbered `I, II, III…`, a bare `X` is chromosome 10. A reference with `chr`-prefixed Roman numerals (`chrI`, `chrII`, … `chrXVI`) has no sex-chromosome preset, since `chrV` and `chrX` are chromosome numbers there; use `--ref-id-pattern` for such references.
+
 ### Organelle references
 
 Every organelle sequence in the reference FASTA is used as an organelle reference, recognised by its ID (any case):

@@ -24,6 +24,7 @@ from dnadis.utils.io_utils import merge_intervals
 from dnadis.utils.reference_utils import (
     get_min_nuclear_chrom_length,
     is_nuclear_chromosome,
+    is_sex_chromosome,
     normalize_organelle_id,
     split_chrom_subgenome,
 )
@@ -100,8 +101,9 @@ _FUSION_REF_END_FRAC = 0.05
 # and unplaced or unlocalized sequences recognised by name (chrUn_*,
 # *_random, scaffold_*, contig/tig names, alternate loci) or, when the
 # reference has chromosomes matching a nuclear pattern, by length (shorter
-# than this fraction of the smallest of them).  Other names count, so sex
-# chromosomes (chrX, chrZ), Roman-numbered and linkage-group names do too.
+# than this fraction of the smallest autosome among them).  Other names
+# count, so Roman-numbered and linkage-group names do too; sex chromosomes
+# (chrX, chrZ) match a nuclear pattern.
 _UNPLACED_REF_RE = re.compile(
     r"(?:^|[_.|-])(?:chr)?(?:un|unknown|unk|unplaced|unlocalized|unloc|random|scaffold"
     r"|scaf|contig|ctg|tig|utg|ptg|alt|fix|decoy)(?:$|[_.|-]|\d)"
@@ -426,6 +428,14 @@ def _is_homeolog(ref_a: str, ref_b: str) -> bool:
     )
 
 
+def _is_gametolog(ref_a: str, ref_b: str) -> bool:
+    """True for two different sex chromosomes (chrX / chrY, chrZ / chrW).
+    Their pseudoautosomal regions are one sequence, and other gametologous
+    stretches (on chrY, those transposed from chrX) are nearly identical,
+    so a contig of either aligns to both there."""
+    return ref_a != ref_b and is_sex_chromosome(ref_a) and is_sex_chromosome(ref_b)
+
+
 def _partner_key(ref_id: str, synteny_mode: str) -> str:
     """Key under which off-target blocks are grouped into runs.
 
@@ -532,7 +542,10 @@ def _detect_translocations(
     - generic translocation otherwise
 
     In protein mode, a run to a homeolog of the assigned chromosome (same
-    chromosome number, other subgenome) is at most ``low``.
+    chromosome number, other subgenome) is at most ``low``.  In either mode,
+    so is a run from one sex chromosome to the other (``_is_gametolog``):
+    sequence the two share aligns to either, and which one it lands on says
+    nothing about an exchange.
     """
     calls: List[RearrangementCall] = []
 
@@ -617,6 +630,10 @@ def _detect_translocations(
                 confidence = "low"
                 evidence += ("; homeolog partner; protein mode does not "
                              "separate homeologs")
+            elif _is_gametolog(assigned_ref, ref_id):
+                confidence = "low"
+                evidence += ("; other sex chromosome; pseudoautosomal and "
+                             "gametologous sequence aligns to either")
 
             calls.append(RearrangementCall(
                 contig=contig,
