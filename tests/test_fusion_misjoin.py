@@ -143,28 +143,100 @@ def test_fusion_check_end_to_end(tmp_path):
     assert "ptgX" in queries and "ptgY" not in queries
 
 
-def test_cli_pass_uses_bam_reads_and_kept_depth_alignments(tmp_path, monkeypatch):
+def test_cli_pass_uses_aligned_bams_and_current_depth_alignments(tmp_path, monkeypatch):
+    import dnadis.analysis.read_depth as rdepth
     import dnadis.misjoin.fusion_check as mod
     from dnadis import cli
 
     seen = {}
     monkeypatch.setattr(mod, "run_fusion_misjoin_check",
                         lambda outputs, rearr, work, **kw: seen.update(kw, outputs=outputs))
+    monkeypatch.setattr(rdepth, "detect_read_format", lambda p: (
+        rdepth.ReadFormat.ALIGNED_BAM if p.name.startswith("aligned")
+        else rdepth.ReadFormat.UNALIGNED_BAM if p.suffix == ".bam"
+        else rdepth.ReadFormat.FASTQ_GZ))
+    (tmp_path / "aligned.bam").touch()
+    (tmp_path / "aligned.bam.bai").touch()
+    (tmp_path / "aligned_noindex.bam").touch()
     results, assemblies = [], []
-    for name, reads in (("a", "reads.bam"), ("b", "reads.fq.gz"), ("c", None)):
+    # (name, reads, depth computed this run)
+    for name, reads, depth in (
+        ("a", tmp_path / "aligned.bam", 30.0),        # aligned, indexed: used
+        ("b", tmp_path / "reads.fq.gz", 30.0),        # depth BAM of this run
+        ("c", tmp_path / "hifi_reads.bam", 30.0),     # unaligned BAM: depth BAM
+        ("d", tmp_path / "reads.fq.gz", None),        # --skip-depth: BAM on disk not used
+        ("e", tmp_path / "aligned_noindex.bam", None),  # no index: not used
+        ("f", None, None),
+    ):
         d = tmp_path / name
-        (d / f"{name}_classification" / "read_depth").mkdir(parents=True)
-        (d / f"{name}_classification" / "read_depth" / "aligned_reads.sorted.bam").touch()
+        rd_dir = d / f"{name}_classification" / "read_depth"
+        rd_dir.mkdir(parents=True)
+        (rd_dir / "aligned_reads.sorted.bam").touch()
+        (rd_dir / "aligned_reads.sorted.bam.bai").touch()
         results.append(SimpleNamespace(assembly_name=name, outprefix=d / name,
-                                       rearrangements_tsv=d / f"{name}.rearrangements.tsv"))
+                                       rearrangements_tsv=d / f"{name}.rearrangements.tsv",
+                                       mean_chrom_depth=depth))
         assemblies.append((tmp_path / f"{name}.fa", name, reads))
     args = SimpleNamespace(keep_depth_bam=True, threads=2)
     cli._run_fusion_misjoin_check(args, results, assemblies, tmp_path, None, None)
-    assert seen["bams"] == {
-        "a": Path("reads.bam"),
-        "b": tmp_path / "b" / "b_classification" / "read_depth" / "aligned_reads.sorted.bam",
-    }
-    assert set(seen["outputs"]) == {"a", "b", "c"}
+    depth_bam = lambda n: tmp_path / n / f"{n}_classification" / "read_depth" / "aligned_reads.sorted.bam"  # noqa: E731
+    assert seen["bams"] == {"a": tmp_path / "aligned.bam", "b": depth_bam("b"),
+                            "c": depth_bam("c")}
+    assert set(seen["outputs"]) == {"a", "b", "c", "d", "e", "f"}
     args.keep_depth_bam = False
     cli._run_fusion_misjoin_check(args, results, assemblies, tmp_path, None, None)
-    assert seen["bams"] == {"a": Path("reads.bam")}
+    assert seen["bams"] == {"a": tmp_path / "aligned.bam"}
+
+
+def test_two_break_fields_are_semicolon_lists():
+    from dnadis.misjoin import reads as rd
+
+    jc = _call("c", 1, "chr1A", "chr2A", (0, 2_000_000), (2_010_000, 5_000_000),
+               call="repeat_misjoin")
+    jc.breaks = [idf.Break(2_700_414, 2_700_414, 2_700_414, "shared_left_edge"),
+                 idf.Break(2_707_927, 2_707_927, 2_707_927, "shared_right_edge")]
+    jc.reads = [rd.ReadEvidence(split_reads=3, spanning=12), None]
+    f = fc.verdict_fields(jc)
+    assert f["misjoin_break_pos"] == "2700414;2707927"
+    assert (f["misjoin_reads_split"], f["misjoin_reads_spanning"]) == ("3;NA", "12;NA")
+
+
+def test_failed_sister_alignment_is_left_out(tmp_path, monkeypatch):
+    def align(query, target, paf, threads, copies):
+        if "bad" in str(target):
+            raise RuntimeError("minimap2 failed")
+        return paf
+
+    monkeypatch.setattr(sis, "align_sister", align)
+    sisters = {n: SimpleNamespace(chrs_fasta=tmp_path / f"{n}.fa") for n in ("good", "bad")}
+    plan = [(n, tmp_path / "q.fa", tmp_path / f"{n}.paf.gz") for n in sisters]
+    assert idf._run_alignments(plan, sisters, 2, 1, copies=False) == {
+        "good": tmp_path / "good.paf.gz"}
+
+
+def test_contigs_filter_keeps_partner_junctions_and_unreadable_bam(tmp_path):
+    rng = random.Random(3)
+    root = tmp_path / "out"
+    # ptgX: chr1A then chr2A; ptgY: chr2A then chr1A at nearby reference
+    # positions (the other product of an exchange); ptgZ: an unrelated junction
+    blocks = [
+        blk("ptgX", "chr1A", "+", 0, 190_000, 0, 190_000, length=400_000),
+        blk("ptgX", "chr2A", "+", 210_000, 400_000, 210_000, 400_000, length=400_000),
+        blk("ptgY", "chr2A", "+", 0, 190_000, 20_000, 210_000, length=400_000),
+        blk("ptgY", "chr1A", "+", 210_000, 400_000, 190_000, 380_000, length=400_000),
+        blk("ptgZ", "chr3A", "+", 0, 190_000, 0, 190_000, length=400_000),
+        blk("ptgZ", "chr4A", "+", 210_000, 400_000, 0, 190_000, length=400_000),
+    ]
+    names = {"ptgX": "chr1A_f1", "ptgY": "chr2A_f1", "ptgZ": "chr3A_f1"}
+    _write_assembly(root, "tgt", {new: _rand(400_000, rng) for new in names.values()}, [
+        {"contig": new, "original_name": orig, "classification": "chrom_assigned",
+         "assigned_subgenome": "A", "length": 400_000, "reversed": "no"}
+        for orig, new in names.items()], blocks)
+    inputs = idf.IdentifyInputs(targets=sis.discover_assemblies(root), sisters={},
+                                bams={"tgt": tmp_path / "missing.bam"})
+    calls = idf.identify(inputs, tmp_path / "work", idf.IdentifyParams(), threads=1,
+                         use_sisters=False, contigs={"tgt": {"ptgX"}})
+    by_contig = {jc.junction.contig: jc for jc in calls["tgt"]}
+    assert set(by_contig) == {"ptgX", "ptgY"}
+    assert by_contig["ptgX"].partner == by_contig["ptgY"].junction.junction_id
+    assert by_contig["ptgX"].call == "reference_only"

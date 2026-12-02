@@ -1950,6 +1950,12 @@ def _run_sister_pass(
     return [replaced.get(r.assembly_name, r) for r in results]
 
 
+def _bam_indexed(bam: Path) -> bool:
+    """True when *bam* exists with a .bai or .csi index beside it."""
+    return bam.exists() and any(
+        Path(str(bam) + ext).exists() or bam.with_suffix(ext).exists() for ext in (".bai", ".csi"))
+
+
 def _run_fusion_misjoin_check(
     args,
     results: list,
@@ -1962,10 +1968,13 @@ def _run_fusion_misjoin_check(
 
     Runs ``dnadis misjoin identify`` on the contigs with a fusion call, with
     every other assembly of the run as a sister.  Reads are used where an
-    alignment to the input contigs exists: reads given as a BAM, or the
-    depth alignment kept with ``--keep-depth-bam``.  A failure is logged and
-    leaves the columns empty.
+    indexed alignment to the input contigs exists: reads given as an aligned
+    BAM, or the depth alignment kept with ``--keep-depth-bam`` when this
+    run's depth step made or validated it (``mean_chrom_depth`` set; with
+    ``--skip-depth`` or a failed depth step, a BAM on disk may be from an
+    earlier run).  A failure is logged and leaves the columns empty.
     """
+    from dnadis.analysis.read_depth import ReadFormat, detect_read_format
     from dnadis.misjoin import sisters as sis
     from dnadis.misjoin.fusion_check import run_fusion_misjoin_check
     from dnadis.utils.logging_config import clear_assembly_context, get_logger
@@ -1985,9 +1994,16 @@ def _run_fusion_misjoin_check(
             reads = inputs[name][1]
             depth_bam = (Path(r.outprefix).parent / f"{name}_classification"
                          / "read_depth" / "aligned_reads.sorted.bam")
-            if reads and str(reads).endswith(".bam"):
+            fmt = None
+            if reads:
+                try:
+                    fmt = detect_read_format(Path(reads))
+                except Exception:  # unreadable or unknown format: no reads
+                    fmt = None
+            if fmt == ReadFormat.ALIGNED_BAM and _bam_indexed(Path(reads)):
                 bams[name] = Path(reads)
-            elif reads and args.keep_depth_bam and depth_bam.exists():
+            elif (reads and args.keep_depth_bam and getattr(r, "mean_chrom_depth", None) is not None
+                  and _bam_indexed(depth_bam)):
                 bams[name] = depth_bam
     try:
         run_fusion_misjoin_check(

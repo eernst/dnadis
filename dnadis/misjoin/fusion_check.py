@@ -94,8 +94,10 @@ def verdict_fields(jc: Optional[idf.JunctionCall]) -> Dict[str, str]:
     first = rows[0]
 
     def joined(key: str) -> str:
+        # one entry per break (repeat_misjoin: two); ';' keeps readers from
+        # taking "2715824,2757591" for one number with grouping marks
         vals = [r[key] for r in rows]
-        return ",".join(vals) if any(vals) else ""
+        return ";".join(v or "NA" for v in vals) if any(vals) else ""
 
     carry = sum(int(first[k] or 0) for k in ("n_carry", "n_nearby"))
     return {
@@ -182,7 +184,7 @@ def run_fusion_misjoin_check(
     )
     n_calls = sum(len(c) for c in contigs.values())
     logger.info(f"Fusion misjoin check: {n_calls} fusion contigs in {len(contigs)} "
-                f"assemblies, {len(assemblies) - 1} sisters each"
+                f"assemblies, the other assemblies as sisters"
                 + (f"; reads for {', '.join(sorted(set(inputs.bams) & set(contigs)))}"
                    if set(inputs.bams) & set(contigs) else ""))
     calls = idf.identify(inputs, work_dir, params or idf.IdentifyParams(), threads=threads,
