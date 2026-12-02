@@ -36,7 +36,7 @@ from dnadis.detection.blast import (
     run_makeblastdb,
 )
 from dnadis.models import RdnaArray, RdnaConsensus, RdnaLocus, RdnaSubFeature, RdnaSubFeatureLocus
-from dnadis.utils.io_utils import file_exists_and_valid, have_exe, merge_intervals
+from dnadis.utils.io_utils import file_exists_and_valid, have_exe, merge_intervals, open_maybe_gzip
 from dnadis.utils.logging_config import get_logger
 from dnadis.utils.sequence_utils import (
     read_fasta_sequences,
@@ -45,10 +45,13 @@ from dnadis.utils.sequence_utils import (
 
 logger = get_logger("rdna_consensus")
 
-# Bounds on the 45S repeat unit (bp); also the largest hit-free stretch
-# joined when extracting array regions.
+# Bounds on the 45S repeat unit (bp); the upper one is also the largest
+# hit-free stretch joined when extracting array regions.  These suit plant
+# units (about 10 kb); a bundled reference can set its own
+# (rdna.py:RDNA_REF_PRESETS, e.g. about 45 kb in mammals).
 MIN_REPEAT_PERIOD = 5000
 MAX_REPEAT_PERIOD = 25000
+DEFAULT_PERIOD_BOUNDS: Tuple[int, int] = (MIN_REPEAT_PERIOD, MAX_REPEAT_PERIOD)
 
 # Bump when region extraction or period detection changes, so cached
 # intermediates in an existing work directory are rebuilt.
@@ -59,12 +62,13 @@ def _reset_stale_work_dir(
     work_dir: Path,
     query_fasta: Path,
     rdna_hit_intervals: Dict[str, List[Tuple[int, int]]],
+    period_bounds: Tuple[int, int] = DEFAULT_PERIOD_BOUNDS,
 ) -> None:
     """Clear ``work_dir`` if it was built from different inputs or code.
 
     Intermediates in the consensus work directory are reused when present,
-    so they must be discarded when the seed hits, the query, or the
-    extraction logic change.
+    so they must be discarded when the seed hits, the query, the repeat
+    unit bounds, or the extraction logic change.
     """
     try:
         qsize = query_fasta.stat().st_size
@@ -75,6 +79,7 @@ def _reset_stale_work_dir(
         "query": str(query_fasta),
         "query_size": qsize,
         "hits": {c: sorted(map(list, v)) for c, v in sorted(rdna_hit_intervals.items())},
+        "period_bounds": list(period_bounds),
     }, sort_keys=True)
     key = hashlib.sha1(payload.encode()).hexdigest()
     key_file = work_dir / "cache_key.txt"
@@ -209,8 +214,9 @@ def _detect_repeat_period(
         max_bp: Stop after scanning this much sequence
 
     Returns:
-        Detected repeat period in bp, or 10000 if no recurrence is found
-        (e.g. no region holds two consecutive copies)
+        Detected repeat period in bp; if no recurrence is found (e.g. no
+        region holds two consecutive copies), 10000, or the middle of the
+        bounds when 10000 lies outside them
     """
     distances: List[int] = []
     scanned = 0
@@ -230,8 +236,9 @@ def _detect_repeat_period(
             last_seen[kmer] = i
 
     if not distances:
-        logger.info("No repeat period detected from k-mer recurrence; using default 10000")
-        return 10000
+        fallback = 10000 if min_period <= 10000 <= max_period else (min_period + max_period) // 2
+        logger.info(f"No repeat period detected from k-mer recurrence; using default {fallback}")
+        return fallback
 
     counter = Counter(d // bin_size for d in distances)
     mode_bin, _ = counter.most_common(1)[0]
@@ -250,19 +257,22 @@ def detect_rdna_repeat_period(
     rdna_hit_intervals: Dict[str, List[Tuple[int, int]]],
     query_lengths: Dict[str, int],
     work_dir: Path,
+    period_bounds: Tuple[int, int] = DEFAULT_PERIOD_BOUNDS,
 ) -> Optional[int]:
-    """Extract rDNA array regions from hit intervals and detect the period."""
-    _reset_stale_work_dir(work_dir, query_fasta, rdna_hit_intervals)
+    """Extract rDNA array regions from hit intervals and detect the period
+    within ``period_bounds`` (min, max repeat unit in bp)."""
+    _reset_stale_work_dir(work_dir, query_fasta, rdna_hit_intervals, period_bounds)
     regions_fasta = work_dir / "rdna_regions.fa"
     region_map = _extract_rdna_regions(
         query_fasta=query_fasta,
         rdna_hit_intervals=rdna_hit_intervals,
         query_lengths=query_lengths,
         output_fasta=regions_fasta,
+        merge_gap=period_bounds[1],
     )
     if not region_map:
         return None
-    return _detect_repeat_period(regions_fasta)
+    return _detect_repeat_period(regions_fasta, *period_bounds)
 
 
 def _extract_individual_copies(
@@ -756,15 +766,20 @@ def annotate_sub_features_infernal(
     rrna_by_name = {f.name: f for f in result}
     its_features: List[RdnaSubFeature] = []
 
+    # ITS1/ITS2 are a few hundred bp in plants and about 1 kb in mammals.  A
+    # longer "gap" means a gene is split across the consensus ends and the
+    # pieces were paired across the IGS.
+    max_its = 5000
+
     if "18S" in rrna_by_name and "5.8S" in rrna_by_name:
         f18s = rrna_by_name["18S"]
         f58s = rrna_by_name["5.8S"]
-        if f18s.end < f58s.start:
+        if f18s.end < f58s.start and f58s.start - f18s.end <= max_its:
             its_features.append(RdnaSubFeature(
                 name="ITS1", start=f18s.end, end=f58s.start,
             ))
             logger.info(f"  ITS1 : {f18s.end}-{f58s.start} ({f58s.start - f18s.end} bp, derived)")
-        elif f58s.end < f18s.start:
+        elif f58s.end < f18s.start and f18s.start - f58s.end <= max_its:
             # Reverse order on consensus
             its_features.append(RdnaSubFeature(
                 name="ITS1", start=f58s.end, end=f18s.start,
@@ -774,12 +789,12 @@ def annotate_sub_features_infernal(
     if "5.8S" in rrna_by_name and "25S" in rrna_by_name:
         f58s = rrna_by_name["5.8S"]
         f25s = rrna_by_name["25S"]
-        if f58s.end < f25s.start:
+        if f58s.end < f25s.start and f25s.start - f58s.end <= max_its:
             its_features.append(RdnaSubFeature(
                 name="ITS2", start=f58s.end, end=f25s.start,
             ))
             logger.info(f"  ITS2 : {f58s.end}-{f25s.start} ({f25s.start - f58s.end} bp, derived)")
-        elif f25s.end < f58s.start:
+        elif f25s.end < f58s.start and f58s.start - f25s.end <= max_its:
             its_features.append(RdnaSubFeature(
                 name="ITS2", start=f25s.end, end=f58s.start,
             ))
@@ -795,6 +810,155 @@ def annotate_sub_features_infernal(
 # ---------------------------------------------------------------------------
 # Step 4: Re-annotation of all contigs with the consensus probe
 # ---------------------------------------------------------------------------
+
+def _gene_start_offset(sub_features: List[RdnaSubFeature], length: int,
+                       repeat_period: Optional[int]) -> int:
+    """Rotation that starts a one-period consensus at the 5' end of 18S.
+
+    18S is the most conserved rRNA gene, so it is the one feature both
+    Infernal and a transferred feature table place whole.  The genes run
+    18S, 5.8S, 25S/28S around the circular unit; the strand is the one on
+    which the next gene found (5.8S, else ITS1, else 25S/28S) follows 18S
+    more closely, measured around the circle, since the cut can fall
+    between them.  On the reverse strand the rotation ends the sequence at
+    the 5' end of 18S instead.  Returns 0 when there is no 18S, the
+    consensus already starts (or ends) there, or it is not one period long
+    (only a single tandem period can be rotated without changing it).
+    """
+    if not repeat_period or abs(length - repeat_period) > 0.05 * repeat_period:
+        return 0
+    by_name = {f.name: f for f in sub_features}
+    ssu = by_name.get("18S")
+    if ssu is None:
+        return 0
+    nxt = next((by_name[n] for n in ("5.8S", "ITS1", "25S", "28S") if n in by_name), None)
+    reverse = False
+    if nxt is not None:
+        ahead = (nxt.start - ssu.end) % length    # 18S then nxt, forward strand
+        behind = (ssu.start - nxt.end) % length   # nxt then 18S: reverse strand
+        reverse = behind < ahead
+    offset = ssu.end if reverse else ssu.start
+    return offset % length
+
+
+def _shift_features(sub_features: List[RdnaSubFeature], offset: int,
+                    length: int) -> List[RdnaSubFeature]:
+    """Features of a consensus rotated left by ``offset``; a feature that
+    the rotation would split keeps its larger piece."""
+    out = []
+    for f in sub_features:
+        s, e = (f.start - offset) % length, (f.end - offset) % length or length
+        if e <= s:  # split by the new ends
+            s, e = (s, length) if length - s >= e else (0, e)
+        out.append(RdnaSubFeature(name=f.name, start=s, end=e))
+    out.sort(key=lambda f: f.start)
+    return out
+
+
+def read_rdna_features(path: Path) -> List[RdnaSubFeature]:
+    """Sub-features of an rDNA reference from a TSV (feature, start, end;
+    1-based inclusive; ``#`` comments) as 0-based half-open
+    RdnaSubFeatures.  ETS rows are left out: the transcribed region used
+    downstream runs from 18S to 25S/28S, as Infernal annotates it."""
+    out: List[RdnaSubFeature] = []
+    try:
+        lines = path.read_text().splitlines()
+    except OSError as e:
+        logger.warning(f"Cannot read rDNA sub-feature TSV {path}: {e}")
+        return out
+    for i, line in enumerate(lines, 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        try:
+            name, start, end = fields[0].strip(), int(fields[1]), int(fields[2])
+        except (IndexError, ValueError):
+            if i == next(j for j, ln in enumerate(lines, 1)
+                         if ln.strip() and not ln.startswith("#")):
+                continue  # header row
+            logger.warning(f"{path}:{i}: not 'feature<TAB>start<TAB>end'; row skipped")
+            continue
+        if "ETS" in name.upper():
+            continue
+        if not 1 <= start <= end:
+            logger.warning(f"{path}:{i}: start/end out of order; row skipped")
+            continue
+        out.append(RdnaSubFeature(name=name, start=start - 1, end=end))
+    return out
+
+
+def transfer_reference_features(
+    seed_ref_path: Path,
+    features: List[RdnaSubFeature],
+    consensus_seq: str,
+    work_dir: Path,
+) -> List[RdnaSubFeature]:
+    """Place the seed reference's sub-features on the consensus.
+
+    Megablasts the seed reference (its first sequence: a feature table
+    describes one sequence) against the consensus and maps each feature
+    through the HSP of the best strand that covers most of it (gaps inside
+    an HSP are ignored, so ends can be off by a few bp).  One HSP per
+    feature: a consensus is one copy read from any point of the repeat, so
+    a feature can be split across its two ends, and ends taken from two
+    HSPs would span the whole consensus.  A feature only partly inside that
+    HSP (a divergent stretch that does not align) is extended to its full
+    length along the HSP's diagonal, clamped to the consensus.  Features
+    with less than ``min(50, half their length)`` bp in any HSP are left
+    out.  Returns features in consensus coordinates (0-based half-open),
+    sorted by start.
+    """
+    work_dir.mkdir(parents=True, exist_ok=True)
+    cons_fa = work_dir / "consensus.fa"
+    write_fasta({"rdna_consensus": consensus_seq}, cons_fa)
+    db = work_dir / "consensus_db"
+    run_makeblastdb(cons_fa, db, err_path=work_dir / "makeblastdb.err")
+    out = work_dir / "seed_vs_consensus.tsv"
+    run_blastn_megablast(query_fasta=seed_ref_path, db_paths=[str(db)], output_path=out,
+                         threads=1, max_hsps=100, err_path=work_dir / "blastn.err")
+    first_id = None
+    with open_maybe_gzip(Path(seed_ref_path), "rt") as fh:
+        for line in fh:
+            if line.startswith(">"):
+                first_id = line[1:].split()[0]
+                break
+    hsps = []
+    for line in out.read_text().splitlines() if out.exists() else []:
+        f = line.split("\t")
+        if len(f) < 12 or f[0] != first_id:
+            continue
+        qs, qe, ss, se, bits = int(f[6]), int(f[7]), int(f[8]), int(f[9]), float(f[11])
+        hsps.append((bits, qs, qe, ss, se))
+    if not hsps:
+        return []
+    strand_bits: Dict[bool, float] = defaultdict(float)
+    for bits, _, _, ss, se in hsps:
+        strand_bits[ss <= se] += bits
+    plus = max(strand_bits, key=strand_bits.get)
+    hsps = sorted((h for h in hsps if (h[3] <= h[4]) == plus), reverse=True)
+
+    placed: List[RdnaSubFeature] = []
+    for feat in features:
+        fs, fe = feat.start + 1, feat.end          # 1-based inclusive
+        best = None
+        for bits, qs, qe, ss, se in hsps:
+            ov = min(fe, qe) - max(fs, qs) + 1
+            if ov > 0 and (best is None or (ov, bits) > best[0]):
+                best = ((ov, bits), qs, qe, ss)
+        if best is None or best[0][0] < min(50, (fe - fs + 1) // 2):
+            continue
+        _, qs, qe, ss = best
+        if plus:
+            lo, hi = ss + (fs - qs), ss + (fe - qs)
+        else:
+            lo, hi = ss - (fe - qs), ss - (fs - qs)
+        lo, hi = max(lo, 1), min(hi, len(consensus_seq))
+        if hi < lo:
+            continue
+        placed.append(RdnaSubFeature(name=feat.name, start=lo - 1, end=hi))
+    placed.sort(key=lambda f: f.start)
+    return placed
+
 
 def annotate_contigs_with_consensus(
     query_fasta: Path,
@@ -943,6 +1107,10 @@ def _merge_hits_into_loci(
     repeats within a copy), or the nearest copy within ``merge_gap``. Hits
     near no copy are merged by contig proximity into fragment loci.
 
+    With ``sub_features``, loci that cover none of the transcribed region
+    (first to last sub-feature) are dropped: IGS-only hits are not rDNA
+    evidence where the IGS carries repeats found across the genome.
+
     Args:
         hits: Sorted list of BLAST hit dicts
         consensus_length: Length of the consensus sequence
@@ -1080,6 +1248,12 @@ def _merge_hits_into_loci(
                 tx_coverage = consensus_coverage
         else:
             tx_coverage = consensus_coverage
+
+        # A locus with no transcribed-region sequence (IGS only) is not
+        # counted as rDNA: the IGS of some species (Alu, L1 and other
+        # elements in mammals) shares sequence with the rest of the genome.
+        if sub_features and tx_coverage == 0:
+            continue
 
         if tx_coverage >= 0.90:
             copy_type = "full"
@@ -1362,6 +1536,7 @@ def build_rdna_consensus(
     rdna_ref_features_path: Optional[Path] = None,
     classifications: Optional[Dict[str, str]] = None,
     min_tandem_copies: int = 3,
+    period_bounds: Tuple[int, int] = DEFAULT_PERIOD_BOUNDS,
 ) -> Tuple[Optional[RdnaConsensus], List[RdnaLocus], List[RdnaArray]]:
     """Build consensus 45S rDNA and annotate all contigs.
 
@@ -1377,6 +1552,8 @@ def build_rdna_consensus(
         rdna_ref_features_path: Optional path to sub-feature TSV for seed reference
         classifications: Optional dict of contig_name -> classification
         min_tandem_copies: Minimum tandem copies for array detection [3]
+        period_bounds: (min, max) repeat unit length in bp; the max is also
+            the largest hit-free stretch joined into one array region
 
     Returns:
         Tuple of (RdnaConsensus or None, list of RdnaLocus annotations, list of RdnaArray objects)
@@ -1387,7 +1564,7 @@ def build_rdna_consensus(
         logger.warning("No rDNA hit intervals available; skipping consensus building")
         return None, [], []
 
-    _reset_stale_work_dir(work_dir, query_fasta, rdna_hit_intervals)
+    _reset_stale_work_dir(work_dir, query_fasta, rdna_hit_intervals, period_bounds)
 
     # Step 1a: Extract rDNA array regions
     regions_fasta = work_dir / "rdna_regions.fa"
@@ -1396,6 +1573,7 @@ def build_rdna_consensus(
         rdna_hit_intervals=rdna_hit_intervals,
         query_lengths=query_lengths,
         output_fasta=regions_fasta,
+        merge_gap=period_bounds[1],
     )
 
     if not region_map:
@@ -1403,7 +1581,7 @@ def build_rdna_consensus(
         return None, [], []
 
     # Step 1b: Detect repeat period from k-mer recurrence within arrays
-    repeat_period = _detect_repeat_period(regions_fasta)
+    repeat_period = _detect_repeat_period(regions_fasta, *period_bounds)
 
     if not repeat_period:
         logger.warning("Could not determine repeat period; skipping consensus building")
@@ -1438,17 +1616,44 @@ def build_rdna_consensus(
                 f"{n_copies} copies extracted, {n_clustered} in cluster")
 
     # Step 3: Sub-feature annotation using Infernal/Rfam
-    logger.phase("rDNA consensus: Step 3 - Annotate sub-features (Infernal)")
-    sub_features = annotate_sub_features_infernal(
-        consensus_seq=consensus_seq,
-        work_dir=work_dir / "annotation",
-        threads=threads,
-    )
+    logger.phase("rDNA consensus: Step 3 - Annotate sub-features")
+
+    def annotate(seq: str, tag: str) -> List[RdnaSubFeature]:
+        feats = annotate_sub_features_infernal(
+            consensus_seq=seq, work_dir=work_dir / f"annotation{tag}", threads=threads,
+        )
+        if not feats and rdna_ref_features_path is not None:
+            feats = transfer_reference_features(
+                seed_ref_path, read_rdna_features(rdna_ref_features_path),
+                seq, work_dir / f"feature_transfer{tag}",
+            )
+            if feats:
+                logger.info(f"Sub-features placed on the consensus from {rdna_ref_features_path}: "
+                            + ", ".join(f"{f.name} {f.start + 1}-{f.end}" for f in feats))
+        return feats
+
+    sub_features = annotate(consensus_seq, "")
+    # The consensus is one repeat period read from any point of the array,
+    # so a gene can be split across its two ends and the 18S-25S span would
+    # then cover most of the unit.  Start it at the genes instead.
+    offset = _gene_start_offset(sub_features, len(consensus_seq), repeat_period)
+    if offset:
+        consensus_seq = consensus_seq[offset:] + consensus_seq[:offset]
+        logger.info(f"Rotated the rDNA consensus by {offset} bp to start at the rRNA genes")
+        rotated = annotate(consensus_seq, "_rotated")
+        if not rotated:
+            logger.warning("Sub-feature annotation of the rotated rDNA consensus failed; "
+                           "shifting the earlier annotation instead")
+            rotated = _shift_features(sub_features, offset, len(consensus_seq))
+        sub_features = rotated
 
     if not sub_features:
         logger.warning(
-            "Sub-feature annotation unavailable (requires Infernal: "
-            "conda install -c bioconda infernal)"
+            "No rRNA gene positions on the rDNA consensus (Infernal unavailable and no "
+            "sub-feature TSV for the rDNA reference: install Infernal, "
+            "conda install -c bioconda infernal, or pass --rdna-ref-features). "
+            "Loci are not limited to those with rRNA gene sequence, and contigs are "
+            "not reclassified as rDNA from them."
         )
 
     # Build RdnaConsensus object

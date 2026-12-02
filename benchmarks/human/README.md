@@ -31,8 +31,9 @@ sbatch -c 4 --mem 128G -t 2-0 --wrap "benchmarks/human/run_dnadis.sh DATA_DIR OU
 ```
 
 `run_dnadis.sh` runs nucleotide mode with the vertebrate telomere motif
-(`TTAGGG`) and skips compleasm, rDNA consensus and the HTML report. Extra
-arguments go to dnadis. Each query is a whole-genome alignment of 3–6 Gb,
+(`TTAGGG`) and the bundled human 45S rDNA unit (`--rdna-ref human`), and
+skips compleasm, rDNA consensus and the HTML report. Extra arguments go to
+dnadis. Each query is a whole-genome alignment of 3–6 Gb,
 so do not run it on a login node.
 
 ```bash
@@ -117,5 +118,8 @@ chromosome, and are compared on it.
   duplicated within its own chromosome (the GRCh38 chr21 false duplications)
   is not called.
 - **Inversions under 50 kb** are below the inversion gate.
-- **rDNA detection** uses the bundled plant 45S reference, so human rDNA is
-  not classified as such.
+- **rDNA arrays inside chromosomes.** The rDNA arrays of CHM13 and HG002 lie
+  in assembled acrocentric chromosomes, which stay `chrom_assigned`; the
+  GRCh38 unplaced scaffolds that carry rDNA units (`chrUn_GL000220v1`,
+  `chr22_KI270733v1_random`) are mostly other sequence and stay
+  `chrom_debris`. No row tests the `rDNA` class.

@@ -127,6 +127,7 @@ CONFIG_SCHEMA: Dict[str, Dict[str, str]] = {
         "rdna_min_cov": "rdna_min_cov",
         "skip_rdna_consensus": "skip_rdna_consensus",
         "rdna_ref_features": "rdna_ref_features",
+        "rdna_unit_range": "rdna_unit_range",
     },
     "thresholds_chromosome_debris": {
         "chr_debris_min_cov": "chr_debris_min_cov",

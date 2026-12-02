@@ -1,0 +1,12 @@
+# Sub-feature coordinates for the human 45S rDNA reference (human-45s-ref.fa)
+# Reference: KY962518.1:1-13332 (13332 bp; 5' ETS to 3' ETS of one rDNA unit)
+# Coordinates are 1-based, inclusive, from the KY962518.1 GenBank record
+# (Kim et al. 2018 Nucleic Acids Res, PMID 29788454)
+#feature	start	end
+5'ETS	1	3657
+18S	3658	5526
+ITS1	5527	6596
+5.8S	6597	6753
+ITS2	6754	7920
+28S	7921	12971
+3'ETS	12972	13332

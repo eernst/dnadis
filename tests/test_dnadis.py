@@ -3351,6 +3351,31 @@ def test_merge_hits_into_loci_splits_tandem_copies():
     assert loci[3]["end"] - loci[3]["start"] < 1000
 
 
+def test_merge_hits_into_loci_drops_igs_only_loci():
+    """With sub-features, a locus covering none of the transcribed region
+    (IGS-only hits, e.g. genome-wide repeats in a mammalian IGS) is
+    dropped; without them every locus is kept."""
+    from dnadis.detection.rdna_consensus import _merge_hits_into_loci
+    from dnadis.models import RdnaSubFeature
+
+    clen = 45000
+    subs = [RdnaSubFeature("18S", 3600, 5500), RdnaSubFeature("28S", 7900, 13000)]
+
+    def hit(s, qs, qe):
+        return dict(pident=99.0, aln_length=qe - qs, qstart=qs, qend=qe,
+                    sstart=s, send=s + (qe - qs), strand="+")
+
+    hits = [
+        hit(1000, 1, 44000),         # whole unit
+        hit(100000, 20000, 20300),   # Alu-like piece of the IGS
+        hit(200000, 4000, 4500),     # 18S fragment
+    ]
+    with_subs = _merge_hits_into_loci(hits, clen, subs)
+    assert [l["start"] for l in with_subs] == [1000, 200000]
+    assert [l["copy_type"] for l in with_subs] == ["full", "fragment"]
+    assert len(_merge_hits_into_loci(hits, clen, [])) == 3
+
+
 def test_scaffold_names_carry_query_set_suffix(tmp_path):
     """Scaffolds of a reference split into query sets are named _s1/_s2;
     an unsplit reference keeps the bare name."""
