@@ -360,7 +360,7 @@ Aggregated synteny chains (macro-blocks). Each row represents one collinear chai
 
 ## rearrangements.tsv
 
-Candidate structural rearrangements found in phase 12 from `macro_blocks.tsv`, for every contig with an assigned reference. The file is written only when there is at least one call. Each row is one call; the last eight columns are filled for `fusion` rows only. A contig can have several rows for the same partner reference: one for each separate run of blocks to that reference.
+Candidate structural rearrangements found in phase 13 from `macro_blocks.tsv`, for every contig with an assigned reference. The file is written only when there is at least one call. Each row is one call; the last eight columns are filled for `fusion` rows only. A contig can have several rows for the same partner reference: one for each separate run of blocks to that reference.
 
 | Column | Type | Description |
 |--------|------|-------------|
