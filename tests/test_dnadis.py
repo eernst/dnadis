@@ -75,7 +75,8 @@ def test_set_ref_id_patterns_and_reset():
 
         # Reset to defaults
         dnadis.set_ref_id_patterns(None)
-        assert dnadis.get_ref_id_patterns() == _REF_ID_PATTERNS
+        assert dnadis.get_ref_id_patterns()[:len(_REF_ID_PATTERNS)] == _REF_ID_PATTERNS
+        assert dnadis.get_ref_id_patterns() == original_patterns
 
         # Verify default patterns work again
         assert dnadis.split_chrom_subgenome("chr1A") == ("chr1", "A")

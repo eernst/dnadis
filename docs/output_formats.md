@@ -430,9 +430,9 @@ Lengths of every sequence in the reference FASTA, with its chromosome ID, subgen
 | `chrom_id` | string | Chromosome number without subgenome |
 | `subgenome` | string | Subgenome identifier or `NA` |
 | `ref_len` | integer | Sequence length in base pairs |
-| `kind` | string | `nuclear` (matches a nuclear-chromosome pattern: the built-in presets, which include chrX/Y/Z/W/U/V, or `--ref-id-pattern`), `organelle` (a chrC/chrM alias), or `other` (unplaced scaffolds, unlocalized contigs and any other sequence) |
+| `kind` | string | `nuclear` (matches a nuclear-chromosome pattern: the built-in presets, which include chrX/Y/Z/W (and chrU/V when both are present), or `--ref-id-pattern`), `organelle` (a chrC/chrM alias), or `other` (unplaced scaffolds, unlocalized contigs and any other sequence) |
 
-Reports drop `other` sequences from the per-chromosome plots, and the per-chromosome states and `chromosome_completeness.tsv` cover `nuclear` sequences only. Alignments still run against the whole reference, so blocks on `other` sequences stay in `segments.tsv`, `macro_blocks.tsv` and the off-target blocks of the Chromosome Assignments plot. A `ref_lengths.tsv` written before this column existed is reused as is (the reports then skip the `kind` filter); delete it to regenerate.
+Reports drop `other` sequences from the per-chromosome plots, and the per-chromosome states and `chromosome_completeness.tsv` cover `nuclear` sequences only. Alignments still run against the whole reference, so blocks on `other` sequences stay in `segments.tsv`, `macro_blocks.tsv` and the off-target blocks of the Chromosome Assignments plot. `ref_lengths.tsv` is rewritten on every run (and kept when unchanged), so `kind` follows the current patterns.
 
 ---
 

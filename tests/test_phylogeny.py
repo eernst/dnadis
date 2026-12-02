@@ -814,3 +814,43 @@ def test_run_iqtree_reuses_tree_only_for_same_supermatrix_and_settings(tmp_path,
     os.utime(sm, ns=(tree_ns + 10**9, tree_ns + 10**9))   # newer, despite coarse mtimes
     assert external_tools.run_iqtree(sm, prefix, outgroup="b")
     assert n_runs() == 3
+
+
+def test_sex_chromosome_contigs_join_no_subgenome_leaf(tmp_path):
+    """Against chr*A/chr*P plus chrX, an X contig forms no bare leaf."""
+    ft = _write_full_table(
+        tmp_path / "full_table.tsv",
+        [
+            ("g1", "Complete", "ctg1A", 1, 100, "+", 90.0, 99),
+            ("g2", "Complete", "ctg1P", 1, 100, "+", 90.0, 99),
+            ("g3", "Complete", "ctgX", 1, 100, "+", 90.0, 99),
+        ],
+    )
+    classifications = [
+        _mk_classification("ctg1A", "chr1A"),
+        _mk_classification("ctg1P", "chr1P"),
+        _mk_classification("ctgX", "chrX"),
+    ]
+    leaves = build_assembly_leaves("asm1", classifications, _mk_compleasm(ft))
+    assert {lb.leaf.label for lb in leaves} == {"asm1_A", "asm1_P"}
+    ref_ft = _write_full_table(
+        tmp_path / "ref_full_table.tsv",
+        [
+            ("g1", "Complete", "chr1A", 1, 100, "+", 90.0, 99),
+            ("g2", "Complete", "chr1P", 1, 100, "+", 90.0, 99),
+            ("g3", "Complete", "chrX", 1, 100, "+", 90.0, 99),
+        ],
+    )
+    ref = build_reference_leaves("ref", _mk_compleasm(ref_ft))
+    assert {lb.leaf.label for lb in ref} == {"ref_A", "ref_P"}
+
+
+def test_monoploid_sex_chromosome_contigs_stay_in_the_leaf(tmp_path):
+    ft = _write_full_table(
+        tmp_path / "full_table.tsv",
+        [("g1", "Complete", "ctg1", 1, 100, "+", 90.0, 99),
+         ("g3", "Complete", "ctgX", 1, 100, "+", 90.0, 99)],
+    )
+    classifications = [_mk_classification("ctg1", "chr1"), _mk_classification("ctgX", "chrX")]
+    [leaf] = build_assembly_leaves("asm1", classifications, _mk_compleasm(ft))
+    assert leaf.leaf.label == "asm1" and set(leaf.hits_by_busco) == {"g1", "g3"}

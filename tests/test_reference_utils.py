@@ -5,6 +5,7 @@ import pytest
 
 from dnadis.utils.reference_utils import (
     bare_organelle_names_allowed,
+    configure_sex_chromosomes,
     find_organelle_sequences,
     get_min_nuclear_chrom_length,
     is_nuclear_chromosome,
@@ -13,6 +14,13 @@ from dnadis.utils.reference_utils import (
     reference_species_tags,
     split_chrom_subgenome,
 )
+
+
+@pytest.fixture(autouse=True)
+def _default_sex_chromosomes():
+    configure_sex_chromosomes(None)
+    yield
+    configure_sex_chromosomes(None)
 
 
 @pytest.mark.parametrize("ref_id", ["chrX", "chrY", "chrZ", "chrW", "chrU", "chrV",
@@ -54,3 +62,27 @@ def test_min_nuclear_length_ignores_sex_chromosomes():
                "chrY": 20_000_000, "chrM": 16_569, "chrUn_1": 100_000}
     assert get_min_nuclear_chrom_length(lengths) == 50_000_000
     assert get_min_nuclear_chrom_length({"chrX": 10, "chrY": 5}) == 0
+
+
+def test_roman_reference_has_no_sex_chromosomes():
+    """chrV and chrX are chromosomes 5 and 10 in chrI..chrXVI references."""
+    configure_sex_chromosomes([f"chr{r}" for r in ("I", "II", "III", "IV", "V", "X", "XVI")] + ["chrM"])
+    assert not is_sex_chromosome("chrX") and not is_sex_chromosome("chrV")
+    assert not is_nuclear_chromosome("chrV") and not is_nuclear_chromosome("chrIV")
+    assert get_min_nuclear_chrom_length({"chrV": 10, "chrX": 20}) == 0
+
+
+def test_lone_chrU_is_not_a_sex_chromosome():
+    configure_sex_chromosomes(["chr2L", "chr2R", "chrX", "chrY", "chrU", "chrUextra"])
+    assert is_sex_chromosome("chrX") and is_nuclear_chromosome("chrY")
+    assert not is_sex_chromosome("chrU") and not is_nuclear_chromosome("chrU")
+
+
+def test_uv_pair_is_sex_chromosomes():
+    configure_sex_chromosomes(["chr1", "chr2", "chrU", "chrV"])
+    assert is_sex_chromosome("chrU") and is_nuclear_chromosome("chrV")
+
+
+def test_human_reference_keeps_x_and_y():
+    configure_sex_chromosomes([f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY", "chrM"])
+    assert is_nuclear_chromosome("chrX") and is_sex_chromosome("chrY")

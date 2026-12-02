@@ -6,9 +6,10 @@ Contains functions for reference ID normalization, GFF3 parsing, and PAF helpers
 """
 from __future__ import annotations
 
+import functools
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from dnadis.utils.io_utils import open_maybe_gzip
 from dnadis.utils.logging_config import get_logger
@@ -64,11 +65,16 @@ _REF_ID_PATTERNS = [
     re.compile(r"^(?P<chrom>chr\d+)(?P<sg>[A-Z])$", re.IGNORECASE),
     re.compile(r"^(?P<chrom>chr\d+)(?P<sg>At|Dt)$", re.IGNORECASE),
     re.compile(r"^(?P<chrom>chr\d+)$", re.IGNORECASE),
-    # Sex chromosomes (XY, ZW, UV systems).  The chr prefix is required: a
-    # bare X is Roman 10 in references numbered I, II, III...
-    re.compile(r"^(?P<chrom>chr[XYZWUV])$", re.IGNORECASE),
 ]
-_SEX_CHROM_RE = re.compile(r"^chr[XYZWUV]$", re.IGNORECASE)
+# Sex chromosomes (XY, ZW, UV systems), appended to the presets above.  The
+# chr prefix is required: a bare X is Roman 10 in references numbered
+# I, II, III...  configure_sex_chromosomes() narrows the letters to the
+# reference at hand.
+_SEX_CHROM_LETTERS_ALL = "XYZWUV"
+_sex_chrom_letters = _SEX_CHROM_LETTERS_ALL
+# chr-prefixed Roman numerals of two or more letters (chrII, chrIV, chrXVI):
+# their presence marks a Roman-numbered reference.
+_CHR_ROMAN_MULTI_RE = re.compile(r"^chr[IVXLC]{2,}$", re.IGNORECASE)
 _ACTIVE_REF_ID_PATTERNS: Optional[List[re.Pattern[str]]] = None
 
 
@@ -201,9 +207,54 @@ def organelle_ref_name(organelle: str, tag: Optional[str]) -> str:
     return f"{organelle}_{tag}" if tag else organelle
 
 
+@functools.lru_cache(maxsize=None)
+def _compile_sex_chrom_re(letters: str) -> Optional[re.Pattern[str]]:
+    if not letters:
+        return None
+    return re.compile(rf"^(?P<chrom>chr[{letters}])$", re.IGNORECASE)
+
+
+def _sex_chrom_re() -> Optional[re.Pattern[str]]:
+    return _compile_sex_chrom_re(_sex_chrom_letters)
+
+
+def configure_sex_chromosomes(ref_ids: Optional[Iterable[str]]) -> None:
+    """Fit the sex-chromosome preset to the reference's sequence names.
+
+    - A Roman-numbered reference with a chr prefix (chrI, chrII, ... as in
+      yeast or nematode references): no sex-chromosome preset, since chrV
+      and chrX are chromosome numbers there.
+    - chrU and chrV count only when both are present (UV systems); a lone
+      chrU is often an unplaced bin.
+    - Otherwise chrX, chrY, chrZ and chrW.
+
+    None restores the default (all six letters).  Called once per run from
+    prepare_reference(), before reference IDs are normalized.
+    """
+    global _sex_chrom_letters
+    if ref_ids is None:
+        _sex_chrom_letters = _SEX_CHROM_LETTERS_ALL
+        return
+    names = {normalize_ref_id(r).lower() for r in ref_ids if r}
+    if any(_CHR_ROMAN_MULTI_RE.match(n) for n in names):
+        _sex_chrom_letters = ""
+    elif "chru" in names and "chrv" in names:
+        _sex_chrom_letters = _SEX_CHROM_LETTERS_ALL
+    else:
+        _sex_chrom_letters = "XYZW"
+
+
 def get_ref_id_patterns() -> List[re.Pattern[str]]:
     """Return active reference ID patterns (custom if set, else defaults)."""
-    return _ACTIVE_REF_ID_PATTERNS if _ACTIVE_REF_ID_PATTERNS else _REF_ID_PATTERNS
+    if _ACTIVE_REF_ID_PATTERNS:
+        return _ACTIVE_REF_ID_PATTERNS
+    return _preset_patterns(_sex_chrom_letters)
+
+
+@functools.lru_cache(maxsize=None)
+def _preset_patterns(letters: str) -> List[re.Pattern[str]]:
+    sex = _compile_sex_chrom_re(letters)
+    return _REF_ID_PATTERNS + [sex] if sex else _REF_ID_PATTERNS
 
 
 def set_ref_id_patterns(patterns: Optional[List[re.Pattern[str]]]) -> None:
@@ -297,8 +348,10 @@ def is_nuclear_chromosome(ref_id: str) -> bool:
 
 
 def is_sex_chromosome(ref_id: str) -> bool:
-    """True for chrX, chrY, chrZ, chrW, chrU and chrV (any case of the prefix)."""
-    return bool(ref_id) and bool(_SEX_CHROM_RE.match(normalize_ref_id(ref_id)))
+    """True for chrX, chrY, chrZ, chrW, chrU and chrV (any case of the prefix),
+    as narrowed by configure_sex_chromosomes()."""
+    sex = _sex_chrom_re()
+    return bool(ref_id) and sex is not None and bool(sex.match(normalize_ref_id(ref_id)))
 
 
 def get_min_nuclear_chrom_length(ref_lengths: Dict[str, int]) -> int:
@@ -420,8 +473,12 @@ def ref_seq_kind(ref_id: str) -> str:
     return "nuclear" if is_nuclear_chromosome(ref_id) else "other"
 
 
-def write_ref_lengths_tsv(ref_lengths_path: Path, ref_fasta: Path) -> None:
-    lengths = read_fasta_lengths(ref_fasta)
+def write_ref_lengths_tsv(
+    ref_lengths_path: Path, ref_fasta: Path, lengths: Optional[Dict[str, int]] = None
+) -> None:
+    """Write ref_lengths.tsv; *lengths* (raw IDs) saves re-reading *ref_fasta*."""
+    if lengths is None:
+        lengths = read_fasta_lengths(ref_fasta)
     with ref_lengths_path.open("w") as out:
         out.write("ref_id\tchrom_id\tsubgenome\tref_len\tkind\n")
         for ref_id, L in sorted(lengths.items()):

@@ -204,7 +204,15 @@ def build_assembly_leaves(
         return []
 
     contig_to_leaf: Dict[str, LeafId] = {}
+    classifications = list(classifications)
     set_labels = _query_set_labels(classifications)
+    # Against a reference with subgenome suffixes, contigs on unsuffixed
+    # chromosomes (sex chromosomes) belong to no subgenome leaf.
+    polyploid_ref = any(
+        split_chrom_subgenome(clf.assigned_ref_id)[1] != "NA"
+        for clf in classifications
+        if clf.assigned_ref_id and clf.classification in ("chrom_assigned", "chrom_fragment")
+    )
     for clf in classifications:
         if clf.classification not in ("chrom_assigned", "chrom_fragment"):
             continue
@@ -215,6 +223,8 @@ def build_assembly_leaves(
         if clf.assigned_ref_id:
             _, ref_sg = split_chrom_subgenome(clf.assigned_ref_id)
             if ref_sg == "NA":
+                if polyploid_ref:
+                    continue
                 ref_sg = None
         leaf = LeafId(
             assembly=assembly_name,
@@ -272,16 +282,19 @@ def build_reference_leaves(
         return []
 
     leaves_by_id: Dict[LeafId, LeafBuscos] = {}
-    for h in parse_full_table(compleasm_result.full_table_path):
-        if h.status not in _INCLUDE_STATUSES:
-            continue
-        if h.contig is None:
-            continue
+    hits = [h for h in parse_full_table(compleasm_result.full_table_path)
+            if h.status in _INCLUDE_STATUSES and h.contig is not None]
+    # In a reference with subgenome suffixes, unsuffixed sequences (sex
+    # chromosomes, unplaced scaffolds) belong to no subgenome leaf.
+    polyploid_ref = any(split_chrom_subgenome(h.contig)[1] != "NA" for h in hits)
+    for h in hits:
         _, ref_sg = split_chrom_subgenome(h.contig)
         # split_chrom_subgenome returns "NA" (string) for monoploid refs;
         # normalise that to None so the leaf label stays bare "reference_name"
         # rather than "reference_name_NA".
         if ref_sg == "NA":
+            if polyploid_ref:
+                continue
             ref_sg = None
         leaf_id = LeafId(assembly=reference_name, ref_subgenome=ref_sg)
         lb = leaves_by_id.setdefault(
