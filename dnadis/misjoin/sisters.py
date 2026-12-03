@@ -388,19 +388,39 @@ def junction_flanks(j: Junction, flank: int) -> Tuple[Tuple[int, int], Tuple[int
 
 def closest_stops(
     units: Sequence["UnitEvidence"], attr: str, close_delta: float,
+    min_sources: int = 0,
 ) -> List["UnitEvidence"]:
     """Units that stop at the junction (``contradicts``/``ends``) with a chain
     end *attr* (``x_left``/``x_right``), from the sisters closest to the
-    contig: chain identity within *close_delta* of the highest.  A sister's
-    chain stops where it stops matching the contig; a divergent sister's can
-    stop early, or run on past the switch along the other homeolog or a
-    repeat copy, so the closest sister bounds the switch."""
-    use = [u for u in units
-           if u.status in ("contradicts", "ends") and getattr(u, attr) is not None]
-    if not use:
+    contig.
+
+    A sister's chain stops where it stops matching the contig; a divergent
+    sister's can stop early, or run on past the switch along the other
+    homeolog or a repeat copy, so the closest sister bounds the switch.
+    Closeness is ranked once over all stopping units (chain identity within
+    *close_delta* of the highest), so a sister with only one chain side does
+    not leave the other side to divergent ones.  Same-genotype units are left
+    out of the ranking unless there are no others: assemblies of the target's
+    own line are always the closest, and where they stop is where their own
+    contigs break, as at the target's join.  With fewer than *min_sources*
+    sources, the next closest are added.
+    """
+    stops = [u for u in units if u.status in ("contradicts", "ends")]
+    ranked = [u for u in stops if not u.same_genotype] or stops
+    if not ranked:
         return []
-    best = max(u.identity or 0.0 for u in use)
-    return [u for u in use if (u.identity or 0.0) >= best - close_delta]
+    best = max(u.identity or 0.0 for u in ranked)
+    use = [u for u in ranked if getattr(u, attr) is not None]
+    close = [u for u in use if (u.identity or 0.0) >= best - close_delta]
+    rest = sorted((u for u in use if (u.identity or 0.0) < best - close_delta),
+                  key=lambda u: -(u.identity or 0.0))
+    sources = {u.source or u.unit for u in close}
+    for u in rest:
+        if len(sources) >= min_sources:
+            break
+        close.append(u)
+        sources.add(u.source or u.unit)
+    return close
 
 
 def _robust(values: Dict[str, int], largest: bool) -> Optional[int]:
@@ -414,7 +434,7 @@ def _robust(values: Dict[str, int], largest: bool) -> Optional[int]:
 
 def refined_flanks(
     j: Junction, units: Sequence["UnitEvidence"], flank: int, min_bp: int,
-    close_delta: float = 0.005,
+    close_delta: Optional[float] = None,
 ) -> Optional[Tuple[Tuple[int, int], Tuple[int, int]]]:
     """Flanks on each side of the switch the stopping units show, when the
     reference junction puts other-side sequence into a flank.
@@ -435,16 +455,20 @@ def refined_flanks(
     end and the earliest right chain start, so a repeat array between the two
     (in which chains scatter) lies in neither.  Each bound comes from the
     sources whose chains are within *close_delta* identity of the closest
-    one: the closest sister bounds the switch, while a divergent sister's
-    chain can run on past it along the other homeolog or a repeat copy.
-    Among those, the most extreme source is dropped (``_robust``).  Flanks stay
+    one (``closest_stops``), at least two sources: the closest sister bounds
+    the switch, while a divergent sister's chain can run on past it along the
+    other homeolog or a repeat copy.  Among those, the most extreme source is
+    dropped (``_robust``), so one stray anchor cannot set a bound.  Flanks stay
     within the junction's region (the flanks from ``junction_flanks``, which
     is all that is aligned to the sisters).  Returns None when no refinement
     applies or a refined flank would hold less than *min_bp*.
     """
+    if close_delta is None:
+        close_delta = SisterParams.close_identity_delta
+
     def per_source(attr: str, largest: bool) -> Dict[str, int]:
         vals: Dict[str, int] = {}
-        for u in closest_stops(units, attr, close_delta):
+        for u in closest_stops(units, attr, close_delta, min_sources=2):
             x = getattr(u, attr)
             k = u.source or u.unit
             vals[k] = x if k not in vals else (max if largest else min)(vals[k], x)

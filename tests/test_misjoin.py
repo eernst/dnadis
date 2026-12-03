@@ -287,6 +287,28 @@ def test_break_bounded_by_the_closest_sisters():
     assert core == ("gap", 2_940_000, 2_960_000)
 
 
+def _ue(unit, status, xl, xr, ident, same=False):
+    return sis.UnitEvidence(unit, status, "a", "b", x_left=xl, x_right=xr,
+                            identity=ident, same_genotype=same, source=unit)
+
+
+def test_closest_stops_rank_once_without_same_genotype_units():
+    units = [_ue("own", "ends", 2_940_000, 2_945_000, 1.0, same=True),
+             _ue("close", "contradicts", None, 2_949_000, 0.999),   # right chain only
+             _ue("far", "contradicts", 2_990_000, 2_960_000, 0.95)]
+    # the same-genotype unit is not the closest; the closest has no left
+    # chain, which does not make the divergent one the closest on the left
+    assert [u.unit for u in sis.closest_stops(units, "x_right", 0.005)] == ["close"]
+    assert sis.closest_stops(units, "x_left", 0.005) == []
+    assert [u.unit for u in sis.closest_stops(units, "x_left", 0.005, min_sources=2)] == ["far"]
+    # only same-genotype units: they are used
+    assert [u.unit for u in sis.closest_stops(units[:1], "x_left", 0.005)] == ["own"]
+    breaks, core = idf.locate_breaks(_junction(), units, shared_min_bp=1_000)
+    # the divergent left chain runs past the closest sister's switch: dropped,
+    # and the same-genotype unit's stop counts like any other
+    assert core == ("gap", 2_940_000, 2_945_000)
+
+
 def test_no_sister_chain_falls_back_to_reference_interval():
     j = _junction()
     breaks, core = idf.locate_breaks(j, [], shared_min_bp=1_000)
@@ -595,6 +617,18 @@ def test_refined_flanks_bounded_by_the_closest_sisters():
                                                              (3_000_000, 3_300_000))
     assert sis.refined_flanks(j, units, 300_000, 10_000, close_delta=0.05) == (
         (2_300_000, 2_500_000), (3_000_000, 3_300_000))
+
+
+def test_refined_flanks_need_a_second_source_for_one_closest_sister():
+    j = _junction()
+    # the one closest sister's right chain is anchored on a repeat copy at
+    # 2.35 Mb; the next closest starts at the switch, 2.5 Mb
+    units = [sis.UnitEvidence("a", "contradicts", x_left=2_420_000, x_right=2_350_000,
+                              identity=0.995, source="a"),
+             sis.UnitEvidence("b", "contradicts", x_left=2_410_000, x_right=2_500_000,
+                              identity=0.98, source="b")]
+    assert sis.refined_flanks(j, units, 300_000, 10_000) == ((2_300_000, 2_410_000),
+                                                             (3_000_000, 3_300_000))
 
 
 def test_unit_losing_a_side_on_refined_flanks_keeps_its_first_status(tmp_path):
