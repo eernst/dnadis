@@ -447,7 +447,9 @@ def build_outgroup_only_leaves(
             continue
         if h.contig is None:
             continue
-        _, query_sg = split_chrom_subgenome(h.contig)
+        # The outgroup may be a dnadis chrs.fasta, whose fission pieces
+        # (chr1A_p1) belong to their chromosome's subgenome.
+        _, query_sg = split_chrom_subgenome(h.contig, dnadis_name=True)
         # "NA" (string) means no subgenome suffix; normalise to None so the
         # leaf label stays bare "assembly_name" rather than "assembly_name_NA".
         if query_sg == "NA":
