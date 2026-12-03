@@ -265,6 +265,28 @@ def test_gap_gives_one_break_between_the_chains():
     assert core == ("gap", 2_941_000, 2_959_000)
 
 
+def test_break_bounded_by_the_closest_sisters():
+    j = _junction()
+    # the closest sister switches at 2.949-2.952 Mb; a divergent one's left
+    # chain runs on along the other homeolog to 2.99 Mb
+    units = [sis.UnitEvidence("close", "contradicts", "a", "b", x_left=2_952_000,
+                              x_right=2_949_000, identity=0.999),
+             sis.UnitEvidence("far", "contradicts", "a", "b", x_left=2_990_000,
+                              x_right=2_960_000, identity=0.95)]
+    breaks, core = idf.locate_breaks(j, units, shared_min_bp=1_000)
+    assert core == ("shared", 2_949_000, 2_952_000)
+    breaks, core = idf.locate_breaks(j, units, shared_min_bp=1_000, close_delta=0.1)
+    assert core == ("shared", 2_949_000, 2_990_000)
+    # a divergent sister's chain that stops short of the closest sisters'
+    # switch still narrows the break
+    units = [sis.UnitEvidence("close", "contradicts", "a", "b", x_left=2_900_000,
+                              x_right=2_990_000, identity=0.999),
+             sis.UnitEvidence("far", "contradicts", "a", "b", x_left=2_940_000,
+                              x_right=2_960_000, identity=0.95)]
+    breaks, core = idf.locate_breaks(j, units, shared_min_bp=1_000)
+    assert core == ("gap", 2_940_000, 2_960_000)
+
+
 def test_no_sister_chain_falls_back_to_reference_interval():
     j = _junction()
     breaks, core = idf.locate_breaks(j, [], shared_min_bp=1_000)

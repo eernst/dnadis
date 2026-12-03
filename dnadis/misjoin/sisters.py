@@ -386,6 +386,23 @@ def junction_flanks(j: Junction, flank: int) -> Tuple[Tuple[int, int], Tuple[int
             (max(right.qstart, left.qend), min(right.qend, j.end + flank)))
 
 
+def closest_stops(
+    units: Sequence["UnitEvidence"], attr: str, close_delta: float,
+) -> List["UnitEvidence"]:
+    """Units that stop at the junction (``contradicts``/``ends``) with a chain
+    end *attr* (``x_left``/``x_right``), from the sisters closest to the
+    contig: chain identity within *close_delta* of the highest.  A sister's
+    chain stops where it stops matching the contig; a divergent sister's can
+    stop early, or run on past the switch along the other homeolog or a
+    repeat copy, so the closest sister bounds the switch."""
+    use = [u for u in units
+           if u.status in ("contradicts", "ends") and getattr(u, attr) is not None]
+    if not use:
+        return []
+    best = max(u.identity or 0.0 for u in use)
+    return [u for u in use if (u.identity or 0.0) >= best - close_delta]
+
+
 def _robust(values: Dict[str, int], largest: bool) -> Optional[int]:
     """The extreme of per-source values after dropping the most extreme
     source: one stray anchor (a repeat hit at a flank's far end) cannot set it."""
@@ -426,21 +443,12 @@ def refined_flanks(
     applies or a refined flank would hold less than *min_bp*.
     """
     def per_source(attr: str, largest: bool) -> Dict[str, int]:
-        # chain ends of the sources closest to the contig: a divergent
-        # sister's chain can run on along the other homeolog or a repeat copy
         vals: Dict[str, int] = {}
-        ident: Dict[str, float] = {}
-        for u in units:
+        for u in closest_stops(units, attr, close_delta):
             x = getattr(u, attr)
-            if u.status not in ("contradicts", "ends") or x is None:
-                continue
             k = u.source or u.unit
             vals[k] = x if k not in vals else (max if largest else min)(vals[k], x)
-            ident[k] = max(ident.get(k, 0.0), u.identity or 0.0)
-        if not ident:
-            return vals
-        best = max(ident.values())
-        return {k: v for k, v in vals.items() if ident[k] >= best - close_delta}
+        return vals
 
     xl = _robust(per_source("x_left", True), largest=True)
     xr = _robust(per_source("x_right", False), largest=False)

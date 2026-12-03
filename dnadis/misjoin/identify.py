@@ -184,21 +184,34 @@ def _votes(units: Sequence[sis.UnitEvidence]) -> int:
 
 def locate_breaks(
     j: Junction, units: Sequence[sis.UnitEvidence], shared_min_bp: int,
+    close_delta: float = sis.SisterParams.close_identity_delta,
 ) -> Tuple[List[Break], Optional[Tuple[str, int, int]]]:
     """Break position(s) from the sister chain ends of non-carrying units.
 
     Each non-carrying sister shows how far the left side's chromosome runs
-    (its chain end) and where the right side's begins.  A sister's chain
-    stops early where it is divergent, never past the join unless the
-    sequence there belongs to both sides, so the furthest left chain end and
-    the earliest right chain start bound the break.  Falls back to the
-    reference junction interval (``switch_interval``) without sister chains.
-    Returns (breaks, core) where core is the segment between (``gap``) or
-    shared by (``shared``) the two sides' chains.
+    (its chain end) and where the right side's begins; the furthest left
+    chain end and the earliest right chain start bound the break.  A
+    divergent sister's chain stops early, which the furthest and earliest
+    absorb, or runs on past the join along the other homeolog or a repeat
+    copy.  A chain end of a sister that is not among the closest to the
+    contig (``sis.closest_stops``) therefore counts only up to the closest
+    sisters' switch: a left chain end not past their earliest right chain
+    start, a right chain start not before their furthest left chain end.
+    Falls back to the reference junction interval (``switch_interval``)
+    without sister chains.  Returns (breaks, core) where core is the segment
+    between (``gap``) or shared by (``shared``) the two sides' chains.
     """
-    informative = [u for u in units if u.status in ("contradicts", "ends")]
-    xl_all = sorted(u.x_left for u in informative if u.x_left is not None)
-    xr_all = sorted(u.x_right for u in informative if u.x_right is not None)
+    close_l = sis.closest_stops(units, "x_left", close_delta)
+    close_r = sis.closest_stops(units, "x_right", close_delta)
+    xr_close = min((u.x_right for u in close_r), default=None)
+    xl_close = max((u.x_left for u in close_l), default=None)
+    stops = [u for u in units if u.status in ("contradicts", "ends")]
+    xl_all = sorted(
+        u.x_left for u in stops if u.x_left is not None
+        and (u in close_l or xr_close is None or u.x_left <= xr_close))
+    xr_all = sorted(
+        u.x_right for u in stops if u.x_right is not None
+        and (u in close_r or xl_close is None or u.x_right >= xl_close))
     start, end = sis.switch_interval(j)
     if not xl_all and not xr_all:
         mid = (start + end) // 2
@@ -256,7 +269,7 @@ def place_breaks(
       them that is at least half covered by repeat runs (*repeats*) is cut
       out with a break at each edge.
     """
-    breaks, core = locate_breaks(j, units, p.shared_min_bp)
+    breaks, core = locate_breaks(j, units, p.shared_min_bp, p.sisters.close_identity_delta)
     lo = min(b.lo for b in breaks)
     hi = max(b.hi for b in breaks)
     tol = p.repeat_edge_tol
@@ -938,7 +951,8 @@ def identify(
                 units[key] = _sister_units(name, j, sister_asms, rh, sp, inputs.derived)
                 if any(u.status in ("carries", "nearby") for u in units[key]):
                     continue
-                breaks, core = locate_breaks(j, units[key], params.shared_min_bp)
+                breaks, core = locate_breaks(j, units[key], params.shared_min_bp,
+                                             sp.close_identity_delta)
                 lo = min([b.lo for b in breaks] + ([core[1]] if core else []))
                 hi = max([b.hi for b in breaks] + ([core[2]] if core else []))
                 interval_of[key] = (lo, hi)
