@@ -40,6 +40,11 @@ flank is followed along the junction contig as a chain of collinear hits
 ``absent``
     Neither flank aligns.
 
+The flanks come from the reference junction (``junction_flanks``).  When the
+units that stop at the junction show other-side sequence inside a flank,
+every unit is evaluated again on flanks either side of the switch they show
+(``refined_flanks``).
+
 Units of any status whose chains reach ``same_genotype_identity`` are marked
 ``same_genotype``: independent assemblies of one inbred line (or of the same
 reads) are that close to the target as well, so a same-genotype carrier may
@@ -381,6 +386,109 @@ def junction_flanks(j: Junction, flank: int) -> Tuple[Tuple[int, int], Tuple[int
             (max(right.qstart, left.qend), min(right.qend, j.end + flank)))
 
 
+def closest_stops(
+    units: Sequence["UnitEvidence"], attr: str, close_delta: float,
+    min_sources: int = 0,
+) -> List["UnitEvidence"]:
+    """Units that stop at the junction (``contradicts``/``ends``) with a chain
+    end *attr* (``x_left``/``x_right``), from the sisters closest to the
+    contig.
+
+    A sister's chain stops where it stops matching the contig; a divergent
+    sister's can stop early, or run on past the switch along the other
+    homeolog or a repeat copy, so the closest sister bounds the switch.
+    Closeness is ranked once over all stopping units (chain identity within
+    *close_delta* of the highest), so a sister with only one chain side does
+    not leave the other side to divergent ones.  Same-genotype units are left
+    out of the ranking unless there are no others: assemblies of the target's
+    own line are always the closest, and where they stop is where their own
+    contigs break, as at the target's join.  With fewer than *min_sources*
+    sources, the next closest are added.
+    """
+    stops = [u for u in units if u.status in ("contradicts", "ends")]
+    ranked = [u for u in stops if not u.same_genotype] or stops
+    if not ranked:
+        return []
+    best = max(u.identity or 0.0 for u in ranked)
+    use = [u for u in ranked if getattr(u, attr) is not None]
+    close = [u for u in use if (u.identity or 0.0) >= best - close_delta]
+    rest = sorted((u for u in use if (u.identity or 0.0) < best - close_delta),
+                  key=lambda u: -(u.identity or 0.0))
+    sources = {u.source or u.unit for u in close}
+    for u in rest:
+        if len(sources) >= min_sources:
+            break
+        close.append(u)
+        sources.add(u.source or u.unit)
+    return close
+
+
+def _robust(values: Dict[str, int], largest: bool) -> Optional[int]:
+    """The extreme of per-source values after dropping the most extreme
+    source: one stray anchor (a repeat hit at a flank's far end) cannot set it."""
+    if not values:
+        return None
+    v = sorted(values.values(), reverse=largest)
+    return v[1] if len(v) > 1 else v[0]
+
+
+def refined_flanks(
+    j: Junction, units: Sequence["UnitEvidence"], flank: int, min_bp: int,
+    close_delta: Optional[float] = None,
+) -> Optional[Tuple[Tuple[int, int], Tuple[int, int]]]:
+    """Flanks on each side of the switch the stopping units show, when the
+    reference junction puts other-side sequence into a flank.
+
+    The reference junction comes from the contig's macro blocks; a repeat
+    array or sequence the reference holds on the other chromosome can move
+    it into one side's sequence, and that side's flank then holds the other
+    side's sequence as well.  A sister broken at the switch has one contig
+    with the most sequence in both flanks and seems to carry the join.
+
+    The units that stop at the junction (``contradicts``/``ends``) show where
+    it is: their right chains start where the right side's sequence begins,
+    their left chains end where the left side's ends.  Refinement applies
+    when right chains start inside the left flank or left chains end inside
+    the right flank; a left chain ending early (a divergent sister) says
+    nothing about where the switch is.  The left flank then ends at the
+    earlier, the right flank begins at the later of the furthest left chain
+    end and the earliest right chain start, so a repeat array between the two
+    (in which chains scatter) lies in neither.  Each bound comes from the
+    sources whose chains are within *close_delta* identity of the closest
+    one (``closest_stops``), at least two sources: the closest sister bounds
+    the switch, while a divergent sister's chain can run on past it along the
+    other homeolog or a repeat copy.  Among those, the most extreme source is
+    dropped (``_robust``), so one stray anchor cannot set a bound.  Flanks stay
+    within the junction's region (the flanks from ``junction_flanks``, which
+    is all that is aligned to the sisters).  Returns None when no refinement
+    applies or a refined flank would hold less than *min_bp*.
+    """
+    if close_delta is None:
+        close_delta = SisterParams.close_identity_delta
+
+    def per_source(attr: str, largest: bool) -> Dict[str, int]:
+        vals: Dict[str, int] = {}
+        for u in closest_stops(units, attr, close_delta, min_sources=2):
+            x = getattr(u, attr)
+            k = u.source or u.unit
+            vals[k] = x if k not in vals else (max if largest else min)(vals[k], x)
+        return vals
+
+    xl = _robust(per_source("x_left", True), largest=True)
+    xr = _robust(per_source("x_right", False), largest=False)
+    if xl is None or xr is None:
+        return None
+    (l0, l1), (r0, r1) = junction_flanks(j, flank)
+    if xr >= l1 and xl <= r0:
+        return None
+    lo, hi = min(l1, xl, xr), max(r0, xl, xr)
+    left = (max(l0, lo - flank), lo)
+    right = (hi, min(r1, hi + flank))
+    if left[1] - left[0] < min_bp or right[1] - right[0] < min_bp:
+        return None
+    return left, right
+
+
 def build_regions(junctions: Dict[str, List[Junction]], flank: int) -> List[Region]:
     """Merged neighbourhoods of all junctions, per assembly and contig."""
     spans: Dict[Tuple[str, str], List[Tuple[int, int, Tuple[str, ...]]]] = defaultdict(list)
@@ -557,6 +665,7 @@ class SisterParams:
     profile_bin: int = 100
     min_extend: int = 50_000
     same_genotype_identity: float = 0.9995
+    close_identity_delta: float = 0.005
     min_chrom_frac: float = 0.5
     repeat_identity: float = 0.95
     repeat_cov: float = 0.80
@@ -638,11 +747,15 @@ def _chain_identity(chain: List[Hit]) -> float:
 
 def evaluate_unit(
     j: Junction, hits: List[Hit], unit: str, contigs: Set[str], p: SisterParams,
+    flanks: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
 ) -> UnitEvidence:
-    """Status of one sister unit at junction *j* (see module docstring)."""
+    """Status of one sister unit at junction *j* (see module docstring).
+
+    *flanks* replaces ``junction_flanks(j, p.flank)`` (see ``refined_flanks``).
+    """
     use = [h for h in hits if h.primary and h.sister in contigs
            and h.identity >= p.min_identity and h.rend - h.rstart >= p.min_aln]
-    (l0, l1), (r0, r1) = junction_flanks(j, p.flank)
+    (l0, l1), (r0, r1) = flanks or junction_flanks(j, p.flank)
     lc = _best_contig(use, l0, l1, p.min_flank_bp)
     rc = _best_contig(use, r0, r1, p.min_flank_bp)
     ev = UnitEvidence(unit, "absent", lc or "", rc or "")

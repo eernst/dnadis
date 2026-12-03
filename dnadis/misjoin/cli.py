@@ -89,6 +89,9 @@ def _identify_parser(sub) -> None:
                    help="minimum gap-compressed identity of a sister hit")
     g.add_argument("--same-genotype-identity", type=float, default=s.same_genotype_identity,
                    help="a carrier this identical is the same genotype and does not count")
+    g.add_argument("--close-identity-delta", type=float, default=s.close_identity_delta,
+                   help="sisters within this chain identity of the closest one bound the "
+                        "switch; chains of the others count only up to it")
     g.add_argument("--min-extend", type=int, default=s.min_extend,
                    help="sister sequence beyond the junction needed to contradict it")
     g.add_argument("--min-contradict", type=int, default=d.min_contradict,
@@ -206,6 +209,7 @@ def run_identify(args) -> int:
     params.sisters.flank = args.flank
     params.sisters.min_identity = args.min_identity
     params.sisters.same_genotype_identity = args.same_genotype_identity
+    params.sisters.close_identity_delta = args.close_identity_delta
     params.sisters.min_extend = args.min_extend
     params.reads.min_mapq = args.min_mapq
     params.reads.min_clip = args.min_clip

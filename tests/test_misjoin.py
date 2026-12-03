@@ -265,6 +265,50 @@ def test_gap_gives_one_break_between_the_chains():
     assert core == ("gap", 2_941_000, 2_959_000)
 
 
+def test_break_bounded_by_the_closest_sisters():
+    j = _junction()
+    # the closest sister switches at 2.949-2.952 Mb; a divergent one's left
+    # chain runs on along the other homeolog to 2.99 Mb
+    units = [sis.UnitEvidence("close", "contradicts", "a", "b", x_left=2_952_000,
+                              x_right=2_949_000, identity=0.999),
+             sis.UnitEvidence("far", "contradicts", "a", "b", x_left=2_990_000,
+                              x_right=2_960_000, identity=0.95)]
+    breaks, core = idf.locate_breaks(j, units, shared_min_bp=1_000)
+    assert core == ("shared", 2_949_000, 2_952_000)
+    breaks, core = idf.locate_breaks(j, units, shared_min_bp=1_000, close_delta=0.1)
+    assert core == ("shared", 2_949_000, 2_990_000)
+    # a divergent sister's chain that stops short of the closest sisters'
+    # switch still narrows the break
+    units = [sis.UnitEvidence("close", "contradicts", "a", "b", x_left=2_900_000,
+                              x_right=2_990_000, identity=0.999),
+             sis.UnitEvidence("far", "contradicts", "a", "b", x_left=2_940_000,
+                              x_right=2_960_000, identity=0.95)]
+    breaks, core = idf.locate_breaks(j, units, shared_min_bp=1_000)
+    assert core == ("gap", 2_940_000, 2_960_000)
+
+
+def _ue(unit, status, xl, xr, ident, same=False):
+    return sis.UnitEvidence(unit, status, "a", "b", x_left=xl, x_right=xr,
+                            identity=ident, same_genotype=same, source=unit)
+
+
+def test_closest_stops_rank_once_without_same_genotype_units():
+    units = [_ue("own", "ends", 2_940_000, 2_945_000, 1.0, same=True),
+             _ue("close", "contradicts", None, 2_949_000, 0.999),   # right chain only
+             _ue("far", "contradicts", 2_990_000, 2_960_000, 0.95)]
+    # the same-genotype unit is not the closest; the closest has no left
+    # chain, which does not make the divergent one the closest on the left
+    assert [u.unit for u in sis.closest_stops(units, "x_right", 0.005)] == ["close"]
+    assert sis.closest_stops(units, "x_left", 0.005) == []
+    assert [u.unit for u in sis.closest_stops(units, "x_left", 0.005, min_sources=2)] == ["far"]
+    # only same-genotype units: they are used
+    assert [u.unit for u in sis.closest_stops(units[:1], "x_left", 0.005)] == ["own"]
+    breaks, core = idf.locate_breaks(_junction(), units, shared_min_bp=1_000)
+    # the divergent left chain runs past the closest sister's switch: dropped,
+    # and the same-genotype unit's stop counts like any other
+    assert core == ("gap", 2_940_000, 2_945_000)
+
+
 def test_no_sister_chain_falls_back_to_reference_interval():
     j = _junction()
     breaks, core = idf.locate_breaks(j, [], shared_min_bp=1_000)
@@ -497,6 +541,109 @@ def test_sister_units_carry_their_source(tmp_path):
                               {"x.hap1": {"x.hap2"}, "x.hap2": {"x.hap1"}})
     assert [(u.unit, u.source) for u in units] == [
         ("x.hap1", "x.hap1"), ("x.hap2", "x.hap1"), ("y_s1", "y_s1")]
+
+
+def test_carrier_retested_outside_the_switch_other_units_show(tmp_path):
+    # the switch is at 2.41-2.42 Mb, inside the reference junction's left
+    # flank (2.3-2.6 Mb): 2.42-2.6 Mb is right-side sequence
+    lengths = {"chr10A": 20_000_000, "chr15A": 20_000_000}
+    asms = {n: _sister(tmp_path, n, [("a", "chr10A", "A", "", 19_000_000),
+                                     ("b", "chr15A", "A", "", 19_000_000)], lengths)
+            for n in ("brk", "div")}
+    hits = {
+        # broken at the switch: b holds most of the left flank
+        "brk": [hit(2_100_000, 2_410_000, "a", 10_100_000, 10_410_000, 19_000_000),
+                hit(2_420_000, 3_300_000, "b", 1_000_000, 1_880_000, 19_000_000)],
+        "div": [hit(2_100_000, 2_410_000, "a", 10_100_000, 10_410_000, 19_000_000),
+                hit(2_500_000, 3_300_000, "b", 1_000_000, 1_800_000, 19_000_000)],
+    }
+    j = _junction()
+    first = sis.evaluate_unit(j, hits["brk"], "brk", {"a", "b"}, P)
+    assert first.status == "carries"
+    units = idf._sister_units("asm", j, asms, hits, sis.SisterParams())
+    assert {u.unit: u.status for u in units} == {"brk": "contradicts", "div": "contradicts"}
+    # a unit carrying the join across the switch still carries
+    hits["brk"] = [hit(2_100_000, 3_300_000, "b", 1_000_000, 2_200_000, 19_000_000)]
+    units = idf._sister_units("asm", j, asms, hits, sis.SisterParams())
+    assert {u.unit: u.status for u in units} == {"brk": "carries", "div": "contradicts"}
+
+
+def _stop(src, status, xl, xr):
+    return sis.UnitEvidence(src, status, x_left=xl, x_right=xr, source=src)
+
+
+def test_refined_flanks_need_other_side_sequence_in_a_flank():
+    j = _junction()   # flanks (2.3-2.6 Mb) and (3.0-3.3 Mb), all that is aligned
+    # left chains ending early (divergent sisters) do not move the flanks
+    units = [_stop("a", "contradicts", 2_400_000, 3_000_000),
+             _stop("b", "contradicts", 2_450_000, 3_010_000)]
+    assert sis.refined_flanks(j, units, 300_000, 10_000) is None
+    # right chains starting inside the left flank: it ends at the furthest
+    # left chain end (of the sources less the most extreme), before the
+    # array between the two
+    units = [_stop("a", "contradicts", 2_400_000, 2_500_000),
+             _stop("b", "ends", 2_410_000, 2_500_000),
+             _stop("c", "contradicts", 2_390_000, 2_510_000),
+             _stop("d", "carries", None, None)]
+    assert sis.refined_flanks(j, units, 300_000, 10_000) == ((2_300_000, 2_400_000),
+                                                             (3_000_000, 3_300_000))
+
+
+def test_refined_flanks_drop_one_stray_chain_end_and_stay_in_the_region():
+    j = _junction()
+    # left chains run into the right flank; one right chain starts inside an
+    # array at the switch, one at the far end of the region (a repeat anchor)
+    units = [_stop("a", "contradicts", 3_050_000, 3_020_000),
+             _stop("b", "contradicts", 3_050_000, 3_100_000),
+             _stop("c", "contradicts", 3_050_000, 3_100_000),
+             _stop("d", "contradicts", 3_050_000, 3_290_000)]
+    assert sis.refined_flanks(j, units, 300_000, 10_000) == ((2_300_000, 2_600_000),
+                                                             (3_100_000, 3_300_000))
+    # a refined flank with too little aligned sequence: no refinement
+    units = [_stop("a", "contradicts", 3_295_000, 3_296_000),
+             _stop("b", "contradicts", 3_295_000, 3_296_000)]
+    assert sis.refined_flanks(j, units, 300_000, 10_000) is None
+
+
+def test_refined_flanks_bounded_by_the_closest_sisters():
+    j = _junction()
+    # divergent sisters' left chains run on along a homeolog to 2.58 Mb; the
+    # closest one stops at 2.45 Mb
+    units = [sis.UnitEvidence("a", "contradicts", x_left=2_450_000, x_right=2_500_000,
+                              identity=0.995, source="a")]
+    units += [sis.UnitEvidence(k, "contradicts", x_left=2_580_000, x_right=2_500_000,
+                               identity=0.96, source=k) for k in ("b", "c")]
+    assert sis.refined_flanks(j, units, 300_000, 10_000) == ((2_300_000, 2_450_000),
+                                                             (3_000_000, 3_300_000))
+    assert sis.refined_flanks(j, units, 300_000, 10_000, close_delta=0.05) == (
+        (2_300_000, 2_500_000), (3_000_000, 3_300_000))
+
+
+def test_refined_flanks_need_a_second_source_for_one_closest_sister():
+    j = _junction()
+    # the one closest sister's right chain is anchored on a repeat copy at
+    # 2.35 Mb; the next closest starts at the switch, 2.5 Mb
+    units = [sis.UnitEvidence("a", "contradicts", x_left=2_420_000, x_right=2_350_000,
+                              identity=0.995, source="a"),
+             sis.UnitEvidence("b", "contradicts", x_left=2_410_000, x_right=2_500_000,
+                              identity=0.98, source="b")]
+    assert sis.refined_flanks(j, units, 300_000, 10_000) == ((2_300_000, 2_410_000),
+                                                             (3_000_000, 3_300_000))
+
+
+def test_unit_losing_a_side_on_refined_flanks_keeps_its_first_status(tmp_path):
+    lengths = {"chr10A": 20_000_000, "chr15A": 20_000_000}
+    asms = {n: _sister(tmp_path, n, [("a", "chr10A", "A", "", 19_000_000),
+                                     ("b", "chr15A", "A", "", 19_000_000)], lengths)
+            for n in ("car", "d1", "d2")}
+    stop = [hit(2_300_000, 2_410_000, "a", 10_100_000, 10_210_000, 19_000_000),
+            hit(2_500_000, 3_300_000, "b", 1_000_000, 1_800_000, 19_000_000)]
+    hits = {"d1": stop, "d2": stop,
+            # carries, but aligned only from 2.45 Mb: nothing in the refined left flank
+            "car": [hit(2_450_000, 3_300_000, "b", 1_000_000, 1_850_000, 19_000_000)]}
+    units = idf._sister_units("asm", _junction(), asms, hits, sis.SisterParams())
+    assert {u.unit: u.status for u in units} == {
+        "car": "carries", "d1": "contradicts", "d2": "contradicts"}
 
 
 def test_query_files_are_keyed_by_region_set(tmp_path):
