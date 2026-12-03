@@ -277,3 +277,33 @@ def test_refresh_prefers_current_agp_name(tmp_path):
     values = refresh_reports.build_placeholder_values(
         "assembly_report", prefix, template, template)
     assert values["__AGP__"].endswith("asm.scaffolded.agp")
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_species_tree_support_labels_follow_iqtree_command(tmp_path):
+    """The comparison report reads which supports IQ-TREE computed from
+    species_tree.cmd: SH-aLRT/UFBoot by default, SH-aLRT only with --fast.
+    Strong-support labels are hidden only under the joint SH-aLRT/UFBoot rule."""
+    full = tmp_path / "full.treefile"
+    (tmp_path / "full.cmd").write_text("iqtree3 -s x --prefix full --mset LG -B 1000 --alrt 1000\n")
+    fast = tmp_path / "fast.treefile"
+    (tmp_path / "fast.cmd").write_text("iqtree3 -s x --prefix fast -m JTT+F+R4 --fast --alrt 1000\n")
+    script = f"""
+suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
+k_full <- iqtree_support_kinds(iqtree_cmd_tokens("{full}"))
+k_fast <- iqtree_support_kinds(iqtree_cmd_tokens("{fast}"))
+k_none <- iqtree_support_kinds(iqtree_cmd_tokens("{tmp_path / 'missing.treefile'}"))
+stopifnot(identical(k_full, c("SH-aLRT", "UFBoot")), identical(k_fast, "SH-aLRT"),
+          identical(k_none, c("SH-aLRT", "UFBoot")))
+lbl <- c("", "100/100", "79/100", "95.5", "60", "Root")
+stopifnot(identical(hide_strong_supports(lbl, k_full), c("", "", "79/100", "95.5", "60", "Root")))
+stopifnot(identical(hide_strong_supports(lbl, k_fast), lbl))
+stopifnot(identical(hide_strong_supports(lbl, character(0)), lbl))
+# Without a .treefile suffix there is no record to read (not the tree itself).
+stopifnot(is.null(iqtree_cmd_tokens("{tmp_path / 'full.cmd'}")))
+cat("OK\\n")
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert "OK" in proc.stdout

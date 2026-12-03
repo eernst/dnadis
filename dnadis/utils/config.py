@@ -177,6 +177,8 @@ CONFIG_SCHEMA: Dict[str, Dict[str, str]] = {
         "phylo_bootstrap_reps": "phylo_bootstrap_reps",
         "phylo_alrt_reps": "phylo_alrt_reps",
         "phylo_models": "phylo_models",
+        "phylo_model": "phylo_model",
+        "phylo_fast": "phylo_fast",
         "phylo_msa_chunk_size": "phylo_msa_chunk_size",
         "phylo_msa_inner_threads": "phylo_msa_inner_threads",
         "phylo_iqtree_threads": "phylo_iqtree_threads",

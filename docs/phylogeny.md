@@ -93,6 +93,43 @@ with a consistent leaf order across genes.  IQ-TREE then runs on the
 supermatrix; SH-aLRT/UFBoot branch supports appear in that order in the
 output Newick (`species_tree.treefile`).
 
+### IQ-TREE run time
+
+By default IQ-TREE selects the model with ModelFinder over the `--phylo-models`
+matrices (LG, WAG, JTT, each with and without empirical frequencies and with
+the +I, +G and FreeRate +R rate models, up to 132 models), then searches the
+tree with 1000 ultrafast bootstrap and 1000 SH-aLRT replicates. ModelFinder is
+the default because the best model depends on the clade and cannot be chosen
+in advance.
+
+Two options shorten test runs:
+
+- `--phylo-model MODEL` passes `-m MODEL` and skips ModelFinder. The model
+  ModelFinder chose is in `species_tree.iqtree` ("Best-fit model according to
+  BIC"). IQ-TREE model syntax with parameters in braces (`LG+G4{0.7}`) is
+  accepted; the model is checked at startup.
+- `--phylo-fast` passes `--fast`: two starting trees and NNI moves only,
+  similar to FastTree. IQ-TREE does not run ultrafast bootstrap with `--fast`,
+  so `--phylo-bootstrap-reps` is not used and the branch supports are SH-aLRT
+  only. The comparison report then labels every branch: the strong-support
+  rule it uses to hide labels (SH-aLRT ≥ 80 and UFBoot ≥ 95) needs both.
+
+Each alone saves little: with a fixed FreeRate model, optimizing its parameters
+and the full search with bootstrap take most of the time, and with `--fast`,
+ModelFinder still runs. Together they reduce a run to minutes. On a supermatrix
+of 42 leaves and 357,935 columns with 16 threads:
+
+| Options | Wall clock |
+|---|---|
+| default (ModelFinder, full search, UFBoot + SH-aLRT) | 98 min |
+| `--phylo-model JTT+F+I+R5` | 76 min |
+| `--phylo-fast` | 93 min |
+| `--phylo-fast --phylo-model JTT+F+I+R5` | 2 min |
+
+The command is recorded in `species_tree.cmd`. The comparison report reads it
+to label the branch supports, and a tree is reused only when the recorded
+command matches apart from paths, threads and memory.
+
 ## Rooting
 
 The tree is rooted by `--phylo-outgroup`: `none` (unrooted, default),

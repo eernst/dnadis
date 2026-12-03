@@ -158,6 +158,8 @@ def build_tree(
     models: str,
     outgroup_label: Optional[str],
     err_path: Optional[Path] = None,
+    model: Optional[str] = None,
+    fast: bool = False,
 ) -> Optional[Path]:
     """Run IQ-TREE and return the path to the ``.treefile`` on success."""
     ok = run_iqtree(
@@ -170,6 +172,8 @@ def build_tree(
         models=models,
         outgroup=outgroup_label,
         err_path=err_path,
+        model=model,
+        fast=fast,
     )
     if not ok:
         return None

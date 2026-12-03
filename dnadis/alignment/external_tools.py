@@ -49,6 +49,28 @@ def validate_extra_args(args_str: str, arg_name: str = "extra_args") -> str:
     return args_str
 
 
+# IQ-TREE model strings (-m): names joined by "+", with parameters and
+# mixtures in braces, e.g. LG+F+G4{0.7}, MIX{JTT,WAG}+G4, GTR{1,2,1,1,2}+FO.
+# The command is run without a shell, so braces are safe here.
+_IQTREE_MODEL_RE = re.compile(r"[A-Za-z0-9+_.,:{}*/\-]+")
+
+
+def validate_iqtree_model(model: str) -> str:
+    """Check an IQ-TREE substitution model string (``-m``).
+
+    Raises:
+        ValueError: if *model* is empty or holds characters outside IQ-TREE's
+            model syntax (whitespace, shell metacharacters).
+    """
+    model = model.strip()
+    if not _IQTREE_MODEL_RE.fullmatch(model):
+        raise ValueError(
+            f"Invalid IQ-TREE model {model!r}: use model syntax such as "
+            "JTT+F+I+R5 or LG+G4{0.7} (letters, digits and + . , : { } * / _ -)"
+        )
+    return model
+
+
 # ----------------------------
 # Minimap2/mm2plus detection and helpers
 # ----------------------------
@@ -592,11 +614,13 @@ def run_iqtree(
     models: str = "LG,WAG,JTT",
     outgroup: Optional[str] = None,
     err_path: Optional[Path] = None,
+    model: Optional[str] = None,
+    fast: bool = False,
 ) -> bool:
     """Run IQ-TREE on a concatenated protein supermatrix.
 
     The output Newick is at ``{prefix}.treefile``; branch support values are
-    ``SH-aLRT/UFBoot`` (in that order in the newick).
+    ``SH-aLRT/UFBoot`` (in that order in the newick), or the one that was run.
 
     Args:
         supermatrix: Concatenated alignment FASTA.
@@ -605,9 +629,14 @@ def run_iqtree(
         max_mem_gb: Peak memory cap in GB passed to ``--mem``.
         bootstrap: Ultrafast bootstrap replicates (``-B``); 0 disables.
         alrt: SH-aLRT replicates (``--alrt``); 0 disables.
-        models: Comma-separated model set passed to ``--mset``.
+        models: Comma-separated model set passed to ``--mset`` (ModelFinder).
         outgroup: Taxon name(s) for ``-o`` (comma-separated for multiple); None = unrooted.
         err_path: Path for stderr.
+        model: Substitution model passed to ``-m`` (e.g. ``JTT+F+I+R5``); skips
+            ModelFinder, and *models* is not used.
+        fast: Pass ``--fast`` (NNI-only search from two starting trees).
+            IQ-TREE does not run ultrafast bootstrap with ``--fast``, so
+            *bootstrap* is not used.
 
     Returns:
         True on success, False otherwise.
@@ -619,7 +648,10 @@ def run_iqtree(
 
     treefile = Path(f"{prefix}.treefile")
 
-    validate_extra_args(models, arg_name="iqtree models")
+    if model:
+        model = validate_iqtree_model(model)
+    else:
+        validate_extra_args(models, arg_name="iqtree models")
     if outgroup is not None:
         validate_extra_args(outgroup, arg_name="iqtree outgroup")
 
@@ -629,10 +661,12 @@ def run_iqtree(
         "--prefix", str(prefix),
         "-T", str(threads),
         "--redo",
-        "--mset", models,
+        *(["-m", model] if model else ["--mset", models]),
         "--mem", f"{max_mem_gb}G",
     ]
-    if bootstrap and bootstrap > 0:
+    if fast:
+        cmd.append("--fast")
+    elif bootstrap and bootstrap > 0:
         cmd.extend(["-B", str(bootstrap)])
     if alrt and alrt > 0:
         cmd.extend(["--alrt", str(alrt)])
@@ -649,6 +683,9 @@ def run_iqtree(
             return True
 
     logger.info(f"Running {exe} -> {treefile}")
+    # A record left from an earlier run must not outlive a failed rerun that
+    # may already have rewritten the treefile.
+    cmd_record.unlink(missing_ok=True)
 
     try:
         if err_path:

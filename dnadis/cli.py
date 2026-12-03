@@ -142,6 +142,7 @@ from dnadis.alignment.external_tools import (
     synteny_minimap2_options,
     synteny_paf_is_current,
     run_miniprot,
+    validate_iqtree_model,
 )
 from dnadis.alignment.stats import (
     parse_paf_primary,
@@ -2733,7 +2734,19 @@ def main():
     )
     phylo_grp.add_argument(
         "--phylo-models", type=str, default="LG,WAG,JTT", metavar="MODELS",
-        help="Comma-separated protein models for IQ-TREE --mset. [LG,WAG,JTT]",
+        help="Comma-separated protein models for IQ-TREE --mset (ModelFinder). Not used with --phylo-model. [LG,WAG,JTT]",
+    )
+    phylo_grp.add_argument(
+        "--phylo-model", type=str, default=None, metavar="MODEL",
+        help="For test runs: fix the IQ-TREE substitution model (-m, e.g. JTT+F+I+R5, as chosen by an earlier run's "
+             "ModelFinder; see species_tree.iqtree) instead of selecting it with ModelFinder. "
+             "[off: ModelFinder over --phylo-models]",
+    )
+    phylo_grp.add_argument(
+        "--phylo-fast", action="store_true",
+        help="For test runs: IQ-TREE fast tree search (--fast: two starting trees, NNI only, similar to FastTree). "
+             "IQ-TREE does not run ultrafast bootstrap with --fast, so --phylo-bootstrap-reps is not used and branch "
+             "supports are SH-aLRT only. ModelFinder still runs unless --phylo-model is given. [off]",
     )
     phylo_grp.add_argument(
         "--phylo-msa-chunk-size", type=int, default=256, metavar="N",
@@ -2812,6 +2825,15 @@ def main():
             f"[error] --phylo-min-busco-completeness must be between 0 and 100, "
             f"got {args.phylo_min_busco_completeness}"
         )
+    # Checked here rather than at the IQ-TREE step, which runs after the
+    # per-gene alignments; an empty value (config template) means ModelFinder.
+    if args.phylo_model is not None and not args.phylo_model.strip():
+        args.phylo_model = None
+    if args.phylo_model is not None:
+        try:
+            args.phylo_model = validate_iqtree_model(args.phylo_model)
+        except ValueError as e:
+            sys.exit(f"[error] --phylo-model: {e}")
 
     # Parse --phylo-outgroup-only (repeatable + comma-separated) into an
     # ordered unique list; name-matching against the assembly list happens

@@ -3123,13 +3123,28 @@ cat("Synteny data available but no ribbon connections could be built. ",
 `r if (has_phylo_tree) "## Tree" else ""`
 
 ```{r phylo_tree_panel, eval=has_phylo_tree, results='asis', fig.width=9, fig.height=max(4, 0.3 * phylo_n_tips + 1)}
+iqtree_tokens <- iqtree_cmd_tokens(phylo_treefile)
+support_kinds <- iqtree_support_kinds(iqtree_tokens)
+iqtree_how <- paste0(
+  if ("--fast" %in% iqtree_tokens) " with a fast search (--fast)" else "",
+  if ("-m" %in% iqtree_tokens) {
+    sprintf(" under the fixed model %s", iqtree_tokens[match("-m", iqtree_tokens) + 1])
+  } else ""
+)
+support_text <- if (length(support_kinds) == 0) {
+  "No branch support values were computed."
+} else if (identical(support_kinds, c("SH-aLRT", "UFBoot"))) {
+  paste("Branch labels show <b>SH-aLRT / UFBoot</b> support values; labels are hidden",
+        "on branches with SH-aLRT &ge; 80 and UFBoot &ge; 95.")
+} else {
+  sprintf("Branch labels show <b>%s</b> support values on every branch.", support_kinds)
+}
 cat('<p class="section-intro">\n')
 cat("Maximum-likelihood species tree built from single-copy BUSCOs that are ",
     "present in every retained query subgenome (and the reference, unless ",
     "--phylo-skip-reference). Per-gene protein alignments were generated with ",
     "MAFFT L-INS-i and trimmed with trimAl -gappyout, then concatenated into a ",
-    "supermatrix on which IQ-TREE was run. Branch labels show ",
-    "<b>SH-aLRT / UFBoot</b> support values.\n")
+    "supermatrix on which IQ-TREE was run", iqtree_how, ". ", support_text, "\n", sep = "")
 cat("</p>\n")
 
 has_ape    <- requireNamespace("ape",    quietly = TRUE)
@@ -3172,27 +3187,15 @@ if (!has_ape || !has_ggtree) {
     }
     # ape::root(..., resolve.root=TRUE) writes a "Root" string into the new
     # root's node.label, which geom_nodelab would then draw on top of the
-    # SH-aLRT/UFBoot support values.  Clear it.  In ape's phylo object the
+    # branch support values.  Clear it.  In ape's phylo object the
     # root is internal node index (n_tips + 1), and node.label is indexed
     # from 1 over internal nodes only — so node.label[1] is the root.
     if (!is.null(tree$node.label) && length(tree$node.label) >= 1) {
       tree$node.label[1] <- ""
 
-      # Hide labels on strongly-supported branches.  Standard threshold from
-      # the Hoang et al. UFBoot paper: SH-aLRT >= 80 AND UFBoot >= 95 is
-      # "strong" support; showing those values just adds visual noise.  Only
-      # branches with weaker support keep their labels.  Labels that don't
-      # parse as "<sh-aLRT>/<ufboot>" are left alone.
-      tree$node.label <- vapply(tree$node.label, function(lbl) {
-        if (is.na(lbl) || lbl == "") return(lbl)
-        parts <- strsplit(lbl, "/", fixed = TRUE)[[1]]
-        if (length(parts) != 2) return(lbl)
-        sh <- suppressWarnings(as.numeric(parts[1]))
-        uf <- suppressWarnings(as.numeric(parts[2]))
-        if (is.na(sh) || is.na(uf)) return(lbl)
-        if (sh >= 80 && uf >= 95) return("")
-        lbl
-      }, character(1))
+      # Hide labels on strongly-supported branches (SH-aLRT >= 80 and
+      # UFBoot >= 95, Hoang et al.), for whichever supports the run computed.
+      tree$node.label <- hide_strong_supports(tree$node.label, support_kinds)
     }
     # Draw a visible stem before the root bifurcation.  ape stores this on
     # `tree$root.edge` and ggtree picks it up via geom_rootedge().  Length
