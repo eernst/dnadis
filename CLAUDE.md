@@ -176,7 +176,7 @@ dnadis/
 
 3. **Detection Pipeline** (`detection/`)
    - Organelle detection via BLAST (chrC, chrM)
-   - rDNA detection via BLAST against reference rDNA
+   - rDNA detection via BLAST against reference rDNA (the other BLAST searches cover only non-chromosome contigs; the rDNA one covers every contig while the consensus step is on, `cli.py:_rdna_blast_all_contigs()`, since chromosome-level assemblies carry their arrays on chromosomes; chromosome contigs never become `rDNA`, but their hits seed the phase-14 consensus)
    - Chromosome debris via minimap2 (high coverage/identity duplicates)
    - Cobiont screening via centrifuger with two-gate filtering:
      - Score threshold (default 1000, ~1kb matching sequence with k=31)

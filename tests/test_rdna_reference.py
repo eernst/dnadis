@@ -265,3 +265,50 @@ def test_consensus_rotates_and_drops_igs_only_loci(tmp_path, monkeypatch):
     assert len(arrays) == 1
     array_end = len(flank) + len(array)
     assert all(l.start < array_end for l in loci)
+
+
+def test_rdna_blast_searches_chromosome_contigs_for_the_consensus():
+    """The rDNA BLAST covers every contig while the consensus step is on:
+    chromosome-level assemblies carry their rDNA arrays on chromosomes."""
+    import argparse
+    from dnadis.cli import _rdna_blast_all_contigs
+    qry, subset = Path("asm.fa"), Path("work/non_chromosome_contigs.fa")
+    assert _rdna_blast_all_contigs(argparse.Namespace(skip_rdna_consensus=False), subset, qry)
+    assert not _rdna_blast_all_contigs(argparse.Namespace(skip_rdna_consensus=True), subset, qry)
+    # Every contig is already in the subset query (no chromosome contigs).
+    assert not _rdna_blast_all_contigs(argparse.Namespace(skip_rdna_consensus=False), qry, qry)
+
+
+def test_excluded_contigs_keep_their_rdna_hits(tmp_path, monkeypatch):
+    """A chromosome contig is never rDNA-class, but its hits are returned for
+    the consensus."""
+    import dnadis.detection.rdna as rdna
+
+    def fake_blast(query_fasta, db_paths, output_path, **kw):
+        Path(output_path).write_text(
+            "chr13\tref\t99.0\t10000\t0\t0\t1001\t11000\t1\t10000\t0\t1000\t\n"
+            "frag\tref\t99.0\t9000\t0\t0\t1\t9000\t1\t9000\t0\t900\t\n")
+
+    monkeypatch.setattr(rdna, "run_makeblastdb", lambda *a, **k: None)
+    monkeypatch.setattr(rdna, "run_blastn_megablast", fake_blast)
+    contigs, hits, intervals = rdna.detect_rdna_contigs(
+        Path("asm.fa"), {"chr13": 10_000_000, "frag": 10_000}, Path("ref.fa"),
+        tmp_path, 1, 0.5, exclude_contigs={"chr13"})
+    assert contigs == {"frag"} and set(hits) == {"frag"}
+    assert intervals["chr13"] == [(1001, 11000)]
+
+
+def test_megablast_splits_threads_by_query(tmp_path, monkeypatch):
+    """Threads must split the queries: the default mode splits the database,
+    and a one-sequence database then runs on one thread."""
+    from dnadis.detection import blast
+
+    calls = []
+    monkeypatch.setattr(blast, "have_exe", lambda name: True)
+    monkeypatch.setattr(blast.subprocess, "call", lambda cmd, **kw: calls.append(cmd) or 0)
+    query = tmp_path / "q.fa"
+    query.write_text(">a\nACGT\n")
+    blast.run_blastn_megablast(query, [str(tmp_path / "db")], tmp_path / "out.txt", threads=8)
+    cmd = calls[0]
+    assert cmd[cmd.index("-num_threads") + 1] == "8"
+    assert cmd[cmd.index("-mt_mode") + 1] == "1"

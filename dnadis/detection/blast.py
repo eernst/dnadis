@@ -111,10 +111,14 @@ def run_blastn_megablast(
     # Check if query is gzipped
     is_gzipped = query_fasta.suffix in (".gz", ".bgz")
 
-    # Build common command options
+    # Build common command options.  -mt_mode 1 splits the work by query
+    # sequence: with the default mode, threads split the database, and a
+    # one-sequence database (an rDNA unit, an organelle genome) ran on one
+    # thread whatever -num_threads said.
     base_cmd = [
         "blastn",
         "-num_threads", str(threads),
+        "-mt_mode", "1",
         "-task", "megablast",
         "-db", db_str,
         "-max_hsps", str(max_hsps),
