@@ -244,7 +244,7 @@ The rDNA consensus module (`rdna_consensus.py`) uses internal "Step 1-4" numberi
 
 **Depth caching**: `read_depth.py` caches alignment and depth results with metadata validation (query MD5, window size, etc.) to avoid re-running expensive alignment steps. Cache is automatically invalidated if inputs change.
 
-**Logging infrastructure**: Custom formatter in `logging_config.py` provides `[info]`, `[warn]`, `[error]`, `[done]` prefixes. Use `logger.phase()` for major pipeline phases and `logger.done()` for completion messages.
+**Logging infrastructure**: Custom formatter in `logging_config.py` provides `[info]`, `[warn]`, `[error]`, `[done]` prefixes. Use `logger.phase()` for major pipeline phases, `logger.step()` for timed steps inside a phase (they do not close the phase's clock; decorate the function that runs them with `@closes_steps` so its last step closes on return), and `logger.done()` for completion messages.
 
 **TOML configuration**: `config.py` provides schema-based config file support. CLI arguments override config file values.
 

@@ -37,7 +37,7 @@ from dnadis.detection.blast import (
 )
 from dnadis.models import RdnaArray, RdnaConsensus, RdnaLocus, RdnaSubFeature, RdnaSubFeatureLocus
 from dnadis.utils.io_utils import file_exists_and_valid, have_exe, merge_intervals, open_maybe_gzip
-from dnadis.utils.logging_config import get_logger
+from dnadis.utils.logging_config import closes_steps, get_logger
 from dnadis.utils.sequence_utils import (
     read_fasta_sequences,
     write_fasta,
@@ -1526,6 +1526,7 @@ def identify_rdna_contigs_from_loci(
 # Main orchestrator: build_rdna_consensus
 # ---------------------------------------------------------------------------
 
+@closes_steps
 def build_rdna_consensus(
     query_fasta: Path,
     query_lengths: Dict[str, int],
@@ -1558,7 +1559,7 @@ def build_rdna_consensus(
     Returns:
         Tuple of (RdnaConsensus or None, list of RdnaLocus annotations, list of RdnaArray objects)
     """
-    logger.phase("rDNA consensus: Step 1 - Extract rDNA arrays and copies")
+    logger.step("rDNA consensus: Step 1 - Extract rDNA arrays and copies")
 
     if not rdna_hit_intervals:
         logger.warning("No rDNA hit intervals available; skipping consensus building")
@@ -1601,7 +1602,7 @@ def build_rdna_consensus(
         return None, [], []
 
     # Step 2: Cluster and select exemplar/consensus
-    logger.phase("rDNA consensus: Step 2 - Cluster copies and build consensus")
+    logger.step("rDNA consensus: Step 2 - Cluster copies and build consensus")
     consensus_seq, method, n_clustered = cluster_and_select_exemplar(
         copies_fasta=copies_fasta,
         work_dir=work_dir / "clustering",
@@ -1616,7 +1617,7 @@ def build_rdna_consensus(
                 f"{n_copies} copies extracted, {n_clustered} in cluster")
 
     # Step 3: Sub-feature annotation using Infernal/Rfam
-    logger.phase("rDNA consensus: Step 3 - Annotate sub-features")
+    logger.step("rDNA consensus: Step 3 - Annotate sub-features")
 
     def annotate(seq: str, tag: str) -> List[RdnaSubFeature]:
         feats = annotate_sub_features_infernal(
@@ -1672,7 +1673,7 @@ def build_rdna_consensus(
     write_fasta({"rdna_consensus": consensus_seq}, consensus_out)
 
     # Step 4: Re-annotate all contigs
-    logger.phase("rDNA consensus: Step 4 - Annotate all contigs")
+    logger.step("rDNA consensus: Step 4 - Annotate all contigs")
     loci, arrays = annotate_contigs_with_consensus(
         query_fasta=query_fasta,
         query_lengths=query_lengths,
