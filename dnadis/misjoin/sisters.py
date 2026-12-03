@@ -41,9 +41,9 @@ flank is followed along the junction contig as a chain of collinear hits
     Neither flank aligns.
 
 The flanks come from the reference junction (``junction_flanks``).  When the
-units that stop at the junction put the switch outside them, units that
-carry the join are evaluated again with flanks that end and begin at that
-switch (``refined_flanks``).
+units that stop at the junction show other-side sequence inside a flank,
+every unit is evaluated again on flanks either side of the switch they show
+(``refined_flanks``).
 
 Units of any status whose chains reach ``same_genotype_identity`` are marked
 ``same_genotype``: independent assemblies of one inbred line (or of the same
@@ -386,35 +386,75 @@ def junction_flanks(j: Junction, flank: int) -> Tuple[Tuple[int, int], Tuple[int
             (max(right.qstart, left.qend), min(right.qend, j.end + flank)))
 
 
+def _robust(values: Dict[str, int], largest: bool) -> Optional[int]:
+    """The extreme of per-source values after dropping the most extreme
+    source: one stray anchor (a repeat hit at a flank's far end) cannot set it."""
+    if not values:
+        return None
+    v = sorted(values.values(), reverse=largest)
+    return v[1] if len(v) > 1 else v[0]
+
+
 def refined_flanks(
-    j: Junction, units: Sequence["UnitEvidence"], flank: int,
+    j: Junction, units: Sequence["UnitEvidence"], flank: int, min_bp: int,
+    close_delta: float = 0.005,
 ) -> Optional[Tuple[Tuple[int, int], Tuple[int, int]]]:
-    """Flanks outside the switch the non-carrying units show, when it lies
-    outside the reference junction interval.
+    """Flanks on each side of the switch the stopping units show, when the
+    reference junction puts other-side sequence into a flank.
 
     The reference junction comes from the contig's macro blocks; a repeat
     array or sequence the reference holds on the other chromosome can move
     it into one side's sequence, and that side's flank then holds the other
     side's sequence as well.  A sister broken at the switch has one contig
-    with the most sequence in both flanks and seems to carry the join.  The
-    units that stop at the switch (``contradicts``/``ends``) show where it is.
-    Their left chain ends and right chain starts can scatter over a repeat
-    array at the switch (one chain runs into the array, another stops before
-    it), so the flanks end at the first and begin at the last of them: every
-    such unit puts the sequence beyond on one side.  Returns those flanks, or
-    None when they lie within the flanks from ``junction_flanks``.
+    with the most sequence in both flanks and seems to carry the join.
+
+    The units that stop at the junction (``contradicts``/``ends``) show where
+    it is: their right chains start where the right side's sequence begins,
+    their left chains end where the left side's ends.  Refinement applies
+    when right chains start inside the left flank or left chains end inside
+    the right flank; a left chain ending early (a divergent sister) says
+    nothing about where the switch is.  The left flank then ends at the
+    earlier, the right flank begins at the later of the furthest left chain
+    end and the earliest right chain start, so a repeat array between the two
+    (in which chains scatter) lies in neither.  Each bound comes from the
+    sources whose chains are within *close_delta* identity of the closest
+    one: the closest sister bounds the switch, while a divergent sister's
+    chain can run on past it along the other homeolog or a repeat copy.
+    Among those, the most extreme source is dropped (``_robust``).  Flanks stay
+    within the junction's region (the flanks from ``junction_flanks``, which
+    is all that is aligned to the sisters).  Returns None when no refinement
+    applies or a refined flank would hold less than *min_bp*.
     """
-    informative = [u for u in units if u.status in ("contradicts", "ends")]
-    xl = [u.x_left for u in informative if u.x_left is not None]
-    xr = [u.x_right for u in informative if u.x_right is not None]
-    if not xl or not xr:
+    def per_source(attr: str, largest: bool) -> Dict[str, int]:
+        # chain ends of the sources closest to the contig: a divergent
+        # sister's chain can run on along the other homeolog or a repeat copy
+        vals: Dict[str, int] = {}
+        ident: Dict[str, float] = {}
+        for u in units:
+            x = getattr(u, attr)
+            if u.status not in ("contradicts", "ends") or x is None:
+                continue
+            k = u.source or u.unit
+            vals[k] = x if k not in vals else (max if largest else min)(vals[k], x)
+            ident[k] = max(ident.get(k, 0.0), u.identity or 0.0)
+        if not ident:
+            return vals
+        best = max(ident.values())
+        return {k: v for k, v in vals.items() if ident[k] >= best - close_delta}
+
+    xl = _robust(per_source("x_left", True), largest=True)
+    xr = _robust(per_source("x_right", False), largest=False)
+    if xl is None or xr is None:
         return None
-    lo, hi = min(xl + xr), max(xl + xr)
     (l0, l1), (r0, r1) = junction_flanks(j, flank)
-    if lo >= l1 and hi <= r0:
+    if xr >= l1 and xl <= r0:
         return None
-    l1, r0 = min(l1, lo), max(r0, hi)
-    return (max(j.left.qstart, l1 - flank), l1), (r0, min(j.right.qend, r0 + flank))
+    lo, hi = min(l1, xl, xr), max(r0, xl, xr)
+    left = (max(l0, lo - flank), lo)
+    right = (hi, min(r1, hi + flank))
+    if left[1] - left[0] < min_bp or right[1] - right[0] < min_bp:
+        return None
+    return left, right
 
 
 def build_regions(junctions: Dict[str, List[Junction]], flank: int) -> List[Region]:
@@ -593,6 +633,7 @@ class SisterParams:
     profile_bin: int = 100
     min_extend: int = 50_000
     same_genotype_identity: float = 0.9995
+    close_identity_delta: float = 0.005
     min_chrom_frac: float = 0.5
     repeat_identity: float = 0.95
     repeat_cov: float = 0.80

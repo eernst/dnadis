@@ -524,15 +524,70 @@ def test_carrier_retested_outside_the_switch_other_units_show(tmp_path):
     assert {u.unit: u.status for u in units} == {"brk": "carries", "div": "contradicts"}
 
 
-def test_refined_flanks_exclude_every_stopping_point():
-    j = _junction()   # flanks (2.3-2.6 Mb) and (3.0-3.3 Mb)
-    ev = lambda st, xl, xr: sis.UnitEvidence("u", st, x_left=xl, x_right=xr)
-    assert sis.refined_flanks(j, [ev("contradicts", 2_650_000, 2_900_000)], 300_000) is None
-    # one right chain starts inside an array at the switch, the others after it
-    units = [ev("contradicts", 3_050_000, 3_020_000), ev("ends", 3_050_000, 3_200_000),
-             ev("carries", None, None)]
-    assert sis.refined_flanks(j, units, 300_000) == ((2_300_000, 2_600_000),
-                                                     (3_200_000, 3_500_000))
+def _stop(src, status, xl, xr):
+    return sis.UnitEvidence(src, status, x_left=xl, x_right=xr, source=src)
+
+
+def test_refined_flanks_need_other_side_sequence_in_a_flank():
+    j = _junction()   # flanks (2.3-2.6 Mb) and (3.0-3.3 Mb), all that is aligned
+    # left chains ending early (divergent sisters) do not move the flanks
+    units = [_stop("a", "contradicts", 2_400_000, 3_000_000),
+             _stop("b", "contradicts", 2_450_000, 3_010_000)]
+    assert sis.refined_flanks(j, units, 300_000, 10_000) is None
+    # right chains starting inside the left flank: it ends at the furthest
+    # left chain end (of the sources less the most extreme), before the
+    # array between the two
+    units = [_stop("a", "contradicts", 2_400_000, 2_500_000),
+             _stop("b", "ends", 2_410_000, 2_500_000),
+             _stop("c", "contradicts", 2_390_000, 2_510_000),
+             _stop("d", "carries", None, None)]
+    assert sis.refined_flanks(j, units, 300_000, 10_000) == ((2_300_000, 2_400_000),
+                                                             (3_000_000, 3_300_000))
+
+
+def test_refined_flanks_drop_one_stray_chain_end_and_stay_in_the_region():
+    j = _junction()
+    # left chains run into the right flank; one right chain starts inside an
+    # array at the switch, one at the far end of the region (a repeat anchor)
+    units = [_stop("a", "contradicts", 3_050_000, 3_020_000),
+             _stop("b", "contradicts", 3_050_000, 3_100_000),
+             _stop("c", "contradicts", 3_050_000, 3_100_000),
+             _stop("d", "contradicts", 3_050_000, 3_290_000)]
+    assert sis.refined_flanks(j, units, 300_000, 10_000) == ((2_300_000, 2_600_000),
+                                                             (3_100_000, 3_300_000))
+    # a refined flank with too little aligned sequence: no refinement
+    units = [_stop("a", "contradicts", 3_295_000, 3_296_000),
+             _stop("b", "contradicts", 3_295_000, 3_296_000)]
+    assert sis.refined_flanks(j, units, 300_000, 10_000) is None
+
+
+def test_refined_flanks_bounded_by_the_closest_sisters():
+    j = _junction()
+    # divergent sisters' left chains run on along a homeolog to 2.58 Mb; the
+    # closest one stops at 2.45 Mb
+    units = [sis.UnitEvidence("a", "contradicts", x_left=2_450_000, x_right=2_500_000,
+                              identity=0.995, source="a")]
+    units += [sis.UnitEvidence(k, "contradicts", x_left=2_580_000, x_right=2_500_000,
+                               identity=0.96, source=k) for k in ("b", "c")]
+    assert sis.refined_flanks(j, units, 300_000, 10_000) == ((2_300_000, 2_450_000),
+                                                             (3_000_000, 3_300_000))
+    assert sis.refined_flanks(j, units, 300_000, 10_000, close_delta=0.05) == (
+        (2_300_000, 2_500_000), (3_000_000, 3_300_000))
+
+
+def test_unit_losing_a_side_on_refined_flanks_keeps_its_first_status(tmp_path):
+    lengths = {"chr10A": 20_000_000, "chr15A": 20_000_000}
+    asms = {n: _sister(tmp_path, n, [("a", "chr10A", "A", "", 19_000_000),
+                                     ("b", "chr15A", "A", "", 19_000_000)], lengths)
+            for n in ("car", "d1", "d2")}
+    stop = [hit(2_300_000, 2_410_000, "a", 10_100_000, 10_210_000, 19_000_000),
+            hit(2_500_000, 3_300_000, "b", 1_000_000, 1_800_000, 19_000_000)]
+    hits = {"d1": stop, "d2": stop,
+            # carries, but aligned only from 2.45 Mb: nothing in the refined left flank
+            "car": [hit(2_450_000, 3_300_000, "b", 1_000_000, 1_850_000, 19_000_000)]}
+    units = idf._sister_units("asm", _junction(), asms, hits, sis.SisterParams())
+    assert {u.unit: u.status for u in units} == {
+        "car": "carries", "d1": "contradicts", "d2": "contradicts"}
 
 
 def test_query_files_are_keyed_by_region_set(tmp_path):
