@@ -1167,6 +1167,59 @@ def test_repeat_edges_take_split_reads_from_their_own_side(tmp_path):
                             None, True).split_pos == 53_000
 
 
+def _repeat_call():
+    jc = idf.decide("asm", _junction(), _units(["contradicts"] * 3), idf.IdentifyParams(), [])
+    jc.call, jc.breaks, jc.core = "repeat_misjoin", idf._edges(50_000, 63_000), ("shared", 50_000, 63_000)
+    return jc
+
+
+def test_repeat_segment_split_at_one_edge_is_broken_there_only(tmp_path):
+    # shared segment 50,000-63,000: reads from the left run into it and end at
+    # 50,000 (clipped; their rest aligns elsewhere); reads from the right run
+    # through 63,000 into the segment; no read covers the segment
+    reads = [(f"l{k}", 50_000, [(4, 3_000), (0, 9_000 + k * 100)]) for k in range(8)]
+    reads += [(f"t{k}", 40_000 + k * 500, [(0, 10_500)]) for k in range(2)]
+    reads += [(f"r{k}", 55_000 + k * 200, [(0, 15_000)]) for k in range(10)]
+    bam = _write_bam(tmp_path / "o.bam", reads)
+    p = rd.ReadParams()
+    jc = _repeat_call()
+    evs = [rd.read_evidence(bam, "ctg", b.lo, b.hi, 50_000, 63_000, p, None, True, bounds)
+           for b, bounds in zip(jc.breaks, idf._split_bounds(jc.breaks))]
+    assert evs[0].split_supported(p) and not evs[1].split_supported(p)
+    assert evs[1].edge_through == 10 and max(e.spanning for e in evs) == 0
+    idf.apply_reads(jc, evs, p)
+    assert (jc.call, jc.action, jc.confidence) == ("misjoin", "break", "high")
+    assert [b.pos for b in jc.breaks] == [50_000] and len(jc.reads) == 1
+    assert "reads_one_edge" in jc.flags
+    assert [r["break_pos"] for r in idf.call_rows(jc)] == ["50000"]
+
+
+def test_repeat_segment_keeps_both_edges_without_reads_through_the_other():
+    p = rd.ReadParams()
+    split = rd.ReadEvidence(split_reads=8, split_pos=50_000, split_through=1, edge_through=1)
+    # too few reads through the other edge: both breaks stay
+    jc = _repeat_call()
+    idf.apply_reads(jc, [split, rd.ReadEvidence(edge_through=2)], p)
+    assert jc.call == "repeat_misjoin" and len(jc.breaks) == 2
+    assert "reads_one_edge" not in jc.flags
+    # reads cover the whole segment: not a one-edge break
+    jc = _repeat_call()
+    idf.apply_reads(jc, [rd.ReadEvidence(split_reads=8, split_pos=50_000, split_through=1,
+                                         spanning=2, edge_through=3),
+                         rd.ReadEvidence(spanning=2, edge_through=20)], p)
+    assert len(jc.breaks) == 2 and "reads_one_edge" not in jc.flags
+    # both edges split: both breaks stay, confirmed
+    jc = _repeat_call()
+    idf.apply_reads(jc, [split, rd.ReadEvidence(split_reads=6, split_pos=63_000,
+                                                split_through=0, edge_through=0)], p)
+    assert len(jc.breaks) == 2 and "reads_split" in jc.flags
+    # a sister-supported join is reviewed, not broken
+    jc = _repeat_call()
+    jc.call, jc.action = "sister_supported", "keep"
+    idf.apply_reads(jc, [split, rd.ReadEvidence(edge_through=20)], p)
+    assert (jc.action, jc.confidence) == ("review", "low") and len(jc.breaks) == 1
+
+
 def test_reads_do_not_break_a_sister_supported_join():
     jc = idf.decide("asm", _junction(), _units(["carries"] * 3), idf.IdentifyParams(), [])
     idf.apply_reads(jc, [rd.ReadEvidence(split_reads=12, split_pos=2_950_000, spanning=0)],

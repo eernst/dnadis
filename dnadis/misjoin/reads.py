@@ -15,7 +15,10 @@ examined around each break:
   count is the fewest reads through any point of its interval, since a
   junction can lie anywhere in it; a repeat break needs reads that cover
   the whole shared segment.  Uniquely placed reads through a point show that
-  the sequence is contiguous there in the sample.
+  the sequence is contiguous there in the sample.  For a repeat break the
+  reads running through the edge itself are also counted (``edge_through``):
+  reads that leave one edge of a segment and run through the other place
+  the segment with the side they run into.
 
 Inside a tandem array (``tandem_run()``: k-mers recurring within a few kb,
 from the contig sequence) reads from other arrays of the same repeat align
@@ -56,6 +59,7 @@ class ReadEvidence:
     split_pos: Optional[int] = None
     split_through: int = 0          # reads running through split_pos
     spanning: int = 0
+    edge_through: Optional[int] = None   # repeat edge: reads running through the edge
 
     def split_supported(self, p: "ReadParams") -> bool:
         """Whether the clipped-end cluster is evidence of a break."""
@@ -229,6 +233,8 @@ def read_evidence(
         ev.split_pos = pos
         ev.split_through = spanning_reads(bam, contig, pos, pos, p)
     if whole:
+        edge = (min(lo, repeat[0]), max(hi, repeat[1])) if repeat else (lo, hi)
+        ev.edge_through = spanning_reads(bam, contig, *edge, p)
         if repeat:
             span_lo, span_hi = min(span_lo, repeat[0]), max(span_hi, repeat[1])
         ev.spanning = spanning_reads(bam, contig, span_lo, span_hi, p)
