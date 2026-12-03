@@ -7,7 +7,7 @@ in so SLURM submission still works when ``--cluster`` is set.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from dnadis.detection.compleasm import run_compleasm
 from dnadis.models import (
@@ -87,6 +87,27 @@ def submit_reference_compleasm(
         compleasm_exe=args.compleasm_path,
         resource_spec=ref_compleasm_spec if use_cluster else None,
     )
+
+
+def iqtree_settings(args) -> Tuple[Optional[str], bool, int]:
+    """IQ-TREE model, fast-search flag and ultrafast bootstrap replicates.
+
+    ``--phylo-fast`` sets the replicates to 0: IQ-TREE does not combine
+    ultrafast bootstrap with ``--fast``. The settings are logged; they describe
+    the tree whether IQ-TREE runs or a tree built with them is reused.
+    """
+    model = getattr(args, "phylo_model", None) or None
+    fast = bool(getattr(args, "phylo_fast", False))
+    bootstrap = 0 if fast else args.phylo_bootstrap_reps
+    settings = []
+    if model:
+        settings.append(f"model fixed to {model} (--phylo-model, no ModelFinder)")
+    if fast:
+        supports = "SH-aLRT only" if args.phylo_alrt_reps > 0 else "none"
+        settings.append(f"fast search (--phylo-fast, no ultrafast bootstrap; supports: {supports})")
+    if settings:
+        logger.info("Species tree settings: " + "; ".join(settings))
+    return model, fast, bootstrap
 
 
 def run_phylogeny(
@@ -307,18 +328,7 @@ def run_phylogeny(
     iqtree_err = phylo_dir / "iqtree.err"
 
     iqtree_threads = args.phylo_iqtree_threads
-    iqtree_model = getattr(args, "phylo_model", None) or None
-    iqtree_fast = bool(getattr(args, "phylo_fast", False))
-    bootstrap_reps = args.phylo_bootstrap_reps
-    if iqtree_model:
-        logger.info(f"IQ-TREE model fixed to {iqtree_model} (--phylo-model); ModelFinder is not run")
-    if iqtree_fast:
-        supports = "SH-aLRT only" if args.phylo_alrt_reps > 0 else "none (--phylo-alrt-reps 0)"
-        logger.info(
-            "IQ-TREE fast search (--phylo-fast): ultrafast bootstrap is not run "
-            f"(IQ-TREE does not combine it with --fast); branch supports: {supports}"
-        )
-        bootstrap_reps = 0
+    iqtree_model, iqtree_fast, bootstrap_reps = iqtree_settings(args)
     if use_cluster and cluster_config is not None:
         from dnadis.utils.distributed import ResourceSpec, clamp_resources
         iqtree_spec = clamp_resources(

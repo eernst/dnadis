@@ -465,8 +465,9 @@ setup_subgenomes <- function(ref_lengths) {
 # IQ-TREE command recorded next to a species-tree treefile (<prefix>.cmd), as
 # whitespace-separated tokens; NULL when there is no record.
 iqtree_cmd_tokens <- function(treefile) {
+  if (!grepl("\\.treefile$", treefile)) return(NULL)
   cmd <- sub("\\.treefile$", ".cmd", treefile)
-  if (!nzchar(treefile) || !file.exists(cmd)) return(NULL)
+  if (!file.exists(cmd)) return(NULL)
   strsplit(trimws(paste(readLines(cmd, warn = FALSE), collapse = " ")), "\\s+")[[1]]
 }
 
@@ -480,13 +481,14 @@ iqtree_support_kinds <- function(tokens) {
   kinds
 }
 
-# Blank node labels whose supports are all at or above the strong-support
-# thresholds (SH-aLRT >= 80, UFBoot >= 95). Labels without one number per
-# support kind are kept.
+# Blank node labels with SH-aLRT >= 80 and UFBoot >= 95. The thresholds are
+# a joint rule, so with only one kind of support every label is kept.
+# Labels without one number per support kind are kept.
 hide_strong_supports <- function(labels, kinds) {
-  thr <- c("SH-aLRT" = 80, "UFBoot" = 95)[kinds]
+  if (!identical(kinds, c("SH-aLRT", "UFBoot"))) return(labels)
+  thr <- c("SH-aLRT" = 80, "UFBoot" = 95)
   vapply(labels, function(lbl) {
-    if (is.na(lbl) || lbl == "" || length(kinds) == 0) return(lbl)
+    if (is.na(lbl) || lbl == "") return(lbl)
     parts <- suppressWarnings(as.numeric(strsplit(lbl, "/", fixed = TRUE)[[1]]))
     if (length(parts) != length(kinds) || anyNA(parts)) return(lbl)
     if (all(parts >= thr)) "" else lbl

@@ -106,11 +106,13 @@ Two options shorten test runs:
 
 - `--phylo-model MODEL` passes `-m MODEL` and skips ModelFinder. The model
   ModelFinder chose is in `species_tree.iqtree` ("Best-fit model according to
-  BIC").
+  BIC"). IQ-TREE model syntax with parameters in braces (`LG+G4{0.7}`) is
+  accepted; the model is checked at startup.
 - `--phylo-fast` passes `--fast`: two starting trees and NNI moves only,
   similar to FastTree. IQ-TREE does not run ultrafast bootstrap with `--fast`,
   so `--phylo-bootstrap-reps` is not used and the branch supports are SH-aLRT
-  only.
+  only. The comparison report then labels every branch: the strong-support
+  rule it uses to hide labels (SH-aLRT ≥ 80 and UFBoot ≥ 95) needs both.
 
 Each alone saves little: with a fixed FreeRate model, optimizing its parameters
 and the full search with bootstrap take most of the time, and with `--fast`,

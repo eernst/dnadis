@@ -49,6 +49,28 @@ def validate_extra_args(args_str: str, arg_name: str = "extra_args") -> str:
     return args_str
 
 
+# IQ-TREE model strings (-m): names joined by "+", with parameters and
+# mixtures in braces, e.g. LG+F+G4{0.7}, MIX{JTT,WAG}+G4, GTR{1,2,1,1,2}+FO.
+# The command is run without a shell, so braces are safe here.
+_IQTREE_MODEL_RE = re.compile(r"[A-Za-z0-9+_.,:{}*/\-]+")
+
+
+def validate_iqtree_model(model: str) -> str:
+    """Check an IQ-TREE substitution model string (``-m``).
+
+    Raises:
+        ValueError: if *model* is empty or holds characters outside IQ-TREE's
+            model syntax (whitespace, shell metacharacters).
+    """
+    model = model.strip()
+    if not _IQTREE_MODEL_RE.fullmatch(model):
+        raise ValueError(
+            f"Invalid IQ-TREE model {model!r}: use model syntax such as "
+            "JTT+F+I+R5 or LG+G4{0.7} (letters, digits and + . , : { } * / _ -)"
+        )
+    return model
+
+
 # ----------------------------
 # Minimap2/mm2plus detection and helpers
 # ----------------------------
@@ -626,9 +648,10 @@ def run_iqtree(
 
     treefile = Path(f"{prefix}.treefile")
 
-    validate_extra_args(models, arg_name="iqtree models")
-    if model is not None:
-        validate_extra_args(model, arg_name="iqtree model")
+    if model:
+        model = validate_iqtree_model(model)
+    else:
+        validate_extra_args(models, arg_name="iqtree models")
     if outgroup is not None:
         validate_extra_args(outgroup, arg_name="iqtree outgroup")
 
@@ -660,6 +683,9 @@ def run_iqtree(
             return True
 
     logger.info(f"Running {exe} -> {treefile}")
+    # A record left from an earlier run must not outlive a failed rerun that
+    # may already have rewritten the treefile.
+    cmd_record.unlink(missing_ok=True)
 
     try:
         if err_path:

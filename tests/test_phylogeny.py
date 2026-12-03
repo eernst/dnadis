@@ -907,3 +907,70 @@ def test_run_iqtree_rejects_shell_characters_in_model(tmp_path, monkeypatch):
     external_tools, sm, _ = _fake_iqtree(tmp_path, monkeypatch)
     with pytest.raises(ValueError):
         external_tools.run_iqtree(sm, tmp_path / "t", model="LG;rm -rf x")
+
+
+def test_run_iqtree_accepts_brace_model_syntax(tmp_path, monkeypatch):
+    """Model parameters and mixtures in braces reach IQ-TREE as given; the
+    model set is not checked when a model is fixed."""
+    external_tools, sm, calls = _fake_iqtree(tmp_path, monkeypatch)
+    assert external_tools.run_iqtree(sm, tmp_path / "t", model="MIX{JTT,WAG}+G4{0.7}",
+                                     models="LG;x")
+    args = calls.read_text().split()
+    assert args[args.index("-m") + 1] == "MIX{JTT,WAG}+G4{0.7}"
+    assert "--mset" not in args
+
+
+@pytest.mark.parametrize("model", ["JTT+F R5", "LG;rm", "LG$(x)", "LG|x", "LG>x"])
+def test_validate_iqtree_model_rejects_whitespace_and_shell_characters(model):
+    from dnadis.alignment.external_tools import validate_iqtree_model
+    with pytest.raises(ValueError):
+        validate_iqtree_model(model)
+
+
+def test_failed_iqtree_rerun_leaves_no_command_record(tmp_path, monkeypatch):
+    """A rerun that fails after rewriting the treefile must not leave the old
+    record, or a later run with the old settings would reuse the new tree."""
+    import stat
+    external_tools, sm, _ = _fake_iqtree(tmp_path, monkeypatch)
+    prefix = tmp_path / "species_tree"
+    assert external_tools.run_iqtree(sm, prefix, bootstrap=1000, alrt=1000)
+    assert Path(f"{prefix}.cmd").exists()
+
+    failing = tmp_path / "iqtree_fail"
+    failing.write_text(
+        "#!/bin/bash\n"
+        'while [ $# -gt 0 ]; do [ "$1" = --prefix ] && p=$2; shift; done\n'
+        'echo "(a,(b,c));" > "$p.treefile"\nexit 2\n'
+    )
+    failing.chmod(failing.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setattr(external_tools, "get_iqtree_exe", lambda: str(failing))
+    assert not external_tools.run_iqtree(sm, prefix, bootstrap=1000, alrt=1000, fast=True)
+    assert not Path(f"{prefix}.cmd").exists()
+
+
+def test_iqtree_settings_from_phylo_options():
+    from types import SimpleNamespace
+    from dnadis.phylogeny.pipeline import iqtree_settings
+
+    def ns(**kw):
+        base = dict(phylo_model=None, phylo_fast=False, phylo_bootstrap_reps=1000,
+                    phylo_alrt_reps=1000)
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    assert iqtree_settings(ns()) == (None, False, 1000)
+    assert iqtree_settings(ns(phylo_model="")) == (None, False, 1000)
+    assert iqtree_settings(ns(phylo_model="JTT+F+R4")) == ("JTT+F+R4", False, 1000)
+    # IQ-TREE does not combine ultrafast bootstrap with --fast.
+    assert iqtree_settings(ns(phylo_fast=True)) == (None, True, 0)
+
+
+def test_phylo_model_checked_at_startup(tmp_path):
+    ref = _touch_fasta(tmp_path / "ref.fa")
+    qry = _touch_fasta(tmp_path / "q.fa")
+    with pytest.raises(SystemExit) as ei:
+        _run_cli([
+            "-r", str(ref), "-q", str(qry), "-o", str(tmp_path / "out"),
+            "--phylo-model", "JTT+F R5",
+        ])
+    assert "--phylo-model" in str(ei.value)

@@ -3133,10 +3133,11 @@ iqtree_how <- paste0(
 )
 support_text <- if (length(support_kinds) == 0) {
   "No branch support values were computed."
+} else if (identical(support_kinds, c("SH-aLRT", "UFBoot"))) {
+  paste("Branch labels show <b>SH-aLRT / UFBoot</b> support values; labels are hidden",
+        "on branches with SH-aLRT &ge; 80 and UFBoot &ge; 95.")
 } else {
-  strong <- c("SH-aLRT" = "SH-aLRT &ge; 80", "UFBoot" = "UFBoot &ge; 95")[support_kinds]
-  sprintf("Branch labels show <b>%s</b> support values; labels are hidden on branches with %s.",
-          paste(support_kinds, collapse = " / "), paste(strong, collapse = " and "))
+  sprintf("Branch labels show <b>%s</b> support values on every branch.", support_kinds)
 }
 cat('<p class="section-intro">\n')
 cat("Maximum-likelihood species tree built from single-copy BUSCOs that are ",

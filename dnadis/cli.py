@@ -142,6 +142,7 @@ from dnadis.alignment.external_tools import (
     synteny_minimap2_options,
     synteny_paf_is_current,
     run_miniprot,
+    validate_iqtree_model,
 )
 from dnadis.alignment.stats import (
     parse_paf_primary,
@@ -2824,6 +2825,15 @@ def main():
             f"[error] --phylo-min-busco-completeness must be between 0 and 100, "
             f"got {args.phylo_min_busco_completeness}"
         )
+    # Checked here rather than at the IQ-TREE step, which runs after the
+    # per-gene alignments; an empty value (config template) means ModelFinder.
+    if args.phylo_model is not None and not args.phylo_model.strip():
+        args.phylo_model = None
+    if args.phylo_model is not None:
+        try:
+            args.phylo_model = validate_iqtree_model(args.phylo_model)
+        except ValueError as e:
+            sys.exit(f"[error] --phylo-model: {e}")
 
     # Parse --phylo-outgroup-only (repeatable + comma-separated) into an
     # ordered unique list; name-matching against the assembly list happens
