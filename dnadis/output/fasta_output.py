@@ -179,7 +179,7 @@ def write_per_subgenome_chrs_fastas(
 
     sg_seqs: Dict[str, Dict[str, str]] = defaultdict(dict)
     for name, seq in sequences.items():
-        _chrom_id, sg = split_chrom_subgenome(name)
+        _chrom_id, sg = split_chrom_subgenome(name, dnadis_name=True)
         if sg == "NA":
             continue
         sg_seqs[sg][name] = seq

@@ -2580,7 +2580,7 @@ def main():
     )
     fl_grp.add_argument(
         "--telomere-motif", type=str, default="TTTAGGG",
-        help="Telomere repeat motif [TTTAGGG for plants, TTAGGG for vertebrates]",
+        help="Telomere repeat motif, either strand [TTTAGGG for plants, TTAGGG for vertebrates]",
     )
     fl_grp.add_argument(
         "--telomere-window", type=int, default=10000,

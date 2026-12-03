@@ -123,6 +123,7 @@ def write_contig_summary_tsv(
         "query_subgenome",
         "subgenome_basis",
         "ref_copy",
+        "ref_piece",
         "seq_identity_vs_ref",
         "has_5p_telomere",
         "has_3p_telomere",
@@ -298,6 +299,7 @@ def write_contig_summary_tsv(
             query_subgenome = clf.query_subgenome if clf and clf.query_subgenome else ""
             subgenome_basis = clf.subgenome_basis if clf and clf.subgenome_basis else ""
             ref_copy = str(clf.ref_copy) if clf and clf.ref_copy is not None else ""
+            ref_piece = str(clf.ref_piece) if clf and clf.ref_piece is not None else ""
             seq_identity = f"{clf.seq_identity_vs_ref:.6f}" if clf and clf.seq_identity_vs_ref is not None else ""
             has_5p_telo = "yes" if clf and clf.has_5p_telomere else ("no" if clf and clf.has_5p_telomere is not None else "")
             has_3p_telo = "yes" if clf and clf.has_3p_telomere else ("no" if clf and clf.has_3p_telomere is not None else "")
@@ -369,6 +371,7 @@ def write_contig_summary_tsv(
                         query_subgenome,
                         subgenome_basis,
                         ref_copy,
+                        ref_piece,
                         seq_identity,
                         has_5p_telo,
                         has_3p_telo,

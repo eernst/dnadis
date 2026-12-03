@@ -10,11 +10,13 @@ Operations supported:
 * reciprocal_translocation
 * whole_arm_translocation
 * fusion
+* fission (new chromosome ends carry telomere arrays)
 """
 from __future__ import annotations
 
 import gzip
 import random
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -36,7 +38,7 @@ class Rearrangement:
     dnadis reports in its detected calls.
     """
     rearrangement_type: str  # 'inversion', 'reciprocal_translocation',
-                             # 'whole_arm_translocation', 'fusion'
+                             # 'whole_arm_translocation', 'fusion', 'fission'
     primary_ref: str
     partner_ref: Optional[str]
     ref_breakpoint: int
@@ -183,6 +185,65 @@ def apply_fusion(
     )
 
 
+TELOMERE_MOTIF = "TTTAGGG"
+
+
+def telomere_array(at_right_end: bool, bp: int = 3_000,
+                   motif: str = TELOMERE_MOTIF) -> str:
+    """A telomere array for a chromosome end: the motif at a right end,
+    its reverse complement at a left end (both point out of the sequence)."""
+    unit = motif if at_right_end else revcomp(motif)
+    return (unit * (bp // len(unit) + 1))[:bp]
+
+
+def _ends_in_telomere(seq: str, at_right_end: bool, window: int = 10_000,
+                      min_bp: int = 200, motif: str = TELOMERE_MOTIF) -> bool:
+    """True when the end already carries >= ``min_bp`` of outward runs."""
+    unit = motif if at_right_end else revcomp(motif)
+    end = seq[-window:] if at_right_end else seq[:window]
+    runs = re.finditer(f"(?:{unit}){{3,}}", end.upper())
+    return sum(m.end() - m.start() for m in runs) >= min_bp
+
+
+def apply_fission(
+    genome: Dict[str, str], chrom: str, brk: int,
+    name_a: Optional[str] = None, name_b: Optional[str] = None,
+    telomere_bp: int = 3_000,
+) -> Rearrangement:
+    """Split chrom at brk into two new chromosomes; original removed.
+
+    Each piece is a complete chromosome: the two new ends get telomere
+    arrays, and so does an original end that lacks one (reference
+    assemblies often stop short of the telomere).  ``ref_breakpoint`` is
+    the split point in the original chromosome; ``span_bp`` its length.
+    """
+    seq = genome[chrom]
+    if brk <= 0 or brk >= len(seq):
+        raise ValueError("fission breakpoint must be interior")
+    a = name_a or f"fis_{chrom}_a"
+    b = name_b or f"fis_{chrom}_b"
+    left_cap = "" if _ends_in_telomere(seq, False) else telomere_array(False, telomere_bp)
+    right_cap = "" if _ends_in_telomere(seq, True) else telomere_array(True, telomere_bp)
+    seq_a = left_cap + seq[:brk] + telomere_array(True, telomere_bp)
+    seq_b = telomere_array(False, telomere_bp) + seq[brk:] + right_cap
+    new_genome: Dict[str, str] = {}
+    for name, s in genome.items():
+        if name == chrom:
+            new_genome[a] = seq_a
+            new_genome[b] = seq_b
+        else:
+            new_genome[name] = s
+    genome.clear()
+    genome.update(new_genome)
+    return Rearrangement(
+        rearrangement_type="fission",
+        primary_ref=chrom, partner_ref=None,
+        ref_breakpoint=brk, partner_breakpoint=None,
+        span_bp=len(seq),
+        query_contigs=[a, b],
+    )
+
+
 # ---------------------------------------------------------------------------
 # Random generator
 # ---------------------------------------------------------------------------
@@ -192,6 +253,7 @@ OP_TYPES = (
     "reciprocal_translocation",
     "whole_arm_translocation",
     "fusion",
+    "fission",
 )
 
 
@@ -288,6 +350,21 @@ def generate_random_assembly(
             used.add(c1)
             used.add(c2)
             used.add(f"fus_{c1}_{c2}")
+
+        elif op == "fission":
+            # Break between 30% and 70% of the chromosome: a piece shorter
+            # than dnadis's --chr-like-minlen (25% of the smallest reference
+            # chromosome) is a chromosome fragment, not a fission candidate.
+            chrom = rng.choice(live)
+            seq_len = len(genome[chrom])
+            lo = max(min_segment_length, int(0.3 * seq_len))
+            hi = min(seq_len - min_segment_length, int(0.7 * seq_len))
+            if hi <= lo:
+                continue
+            rearrangements.append(apply_fission(genome, chrom, rng.randint(lo, hi)))
+            used.add(chrom)
+            used.add(f"fis_{chrom}_a")
+            used.add(f"fis_{chrom}_b")
 
     write_genome(genome, output_path)
     return rearrangements

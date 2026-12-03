@@ -631,6 +631,20 @@ def test_build_outgroup_only_leaves_splits_by_contig_name_suffix(tmp_path):
     assert all(lb.leaf.ref_subgenome is None for lb in leaves)
 
 
+def test_build_outgroup_only_leaves_keeps_fission_pieces_in_subgenome(tmp_path):
+    """Fission pieces in a dnadis chrs.fasta (chr1A_p1) join their subgenome."""
+    ft = _write_full_table(tmp_path / "ft.tsv", [
+        ("g1", "Complete", "chr1A_p1", 1, 100, "+", 90.0, 99),
+        ("g2", "Complete", "chr1A_p2", 1, 100, "+", 90.0, 99),
+        ("g1", "Duplicated", "chr1B", 1, 100, "+", 90.0, 99),
+        ("g2", "Duplicated", "chr1B_c2_p1", 1, 100, "+", 90.0, 99),
+    ])
+    leaves = build_outgroup_only_leaves("outg", _mk_compleasm(ft, n_total=10))
+    by_label = {lb.leaf.label: lb for lb in leaves}
+    assert set(by_label) == {"outg_A", "outg_B"}
+    assert by_label["outg_A"].single_copy_genes() == {"g1", "g2"}
+
+
 def test_build_outgroup_only_leaves_no_full_table_returns_empty(tmp_path):
     cr = CompleasmResult(
         lineage="eukaryota_odb12", n_total=10, n_single=10, n_duplicated=0,

@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tests.synthetic_rearrangements import (  # noqa: E402
     Rearrangement,
+    apply_fission,
     apply_fusion,
     apply_inversion,
     apply_reciprocal_translocation,
@@ -34,6 +35,7 @@ from tests.synthetic_rearrangements import (  # noqa: E402
     generate_random_assembly,
     load_genome,
     revcomp,
+    telomere_array,
     write_genome,
 )
 
@@ -148,6 +150,44 @@ def test_apply_fusion_preserves_chromosome_order():
     assert list(g.keys()) == ["chr1", "fus_chr2_chr3", "chr4"]
 
 
+def test_apply_fission_splits_chromosome_with_telomeres():
+    g = {"chr1": "AAAAACCCCC", "chr2": "BBBBB"}
+    r = apply_fission(g, "chr1", 5, telomere_bp=21)
+    left, right = telomere_array(False, 21), telomere_array(True, 21)
+    assert left.startswith("CCCTAAA") and right.startswith("TTTAGGG")
+    assert "chr1" not in g
+    assert g["fis_chr1_a"] == left + "AAAAA" + right
+    assert g["fis_chr1_b"] == left + "CCCCC" + right
+    assert g["chr2"] == "BBBBB"
+    assert r.rearrangement_type == "fission"
+    assert r.ref_breakpoint == 5
+    assert r.span_bp == 10
+    assert r.query_contigs == ["fis_chr1_a", "fis_chr1_b"]
+
+
+def test_apply_fission_keeps_existing_telomeres():
+    """An original end that already ends in a telomere array is not capped
+    again; the new ends always are."""
+    seq = telomere_array(False, 700) + "A" * 50 + "C" * 50 + telomere_array(True, 700)
+    g = {"chr1": seq}
+    apply_fission(g, "chr1", 750, telomere_bp=700)
+    assert g["fis_chr1_a"] == seq[:750] + telomere_array(True, 700)
+    assert g["fis_chr1_b"] == telomere_array(False, 700) + seq[750:]
+
+
+def test_apply_fission_pieces_are_called_complete():
+    """Each piece reads as telomere-capped at both ends, pointing outward,
+    to dnadis's telomere detection."""
+    from dnadis.detection.telomere import detect_telomeres_single
+    rng = random.Random(3)
+    g = {"chr1": "".join(rng.choice("ACGT") for _ in range(40_000))}
+    apply_fission(g, "chr1", 20_000)
+    for name in ("fis_chr1_a", "fis_chr1_b"):
+        t = detect_telomeres_single(g[name])
+        assert t.has_5p_telomere and t.has_3p_telomere
+        assert t.telomere_5p_outward and t.telomere_3p_outward
+
+
 def test_generate_random_assembly_writes_valid_fasta(tmp_path):
     # Build a tiny reference; bypass min_chrom_length / min_segment_length
     # by passing small values.
@@ -250,8 +290,8 @@ def _norm_ref(name: str) -> str:
 #     the detector's labelling show up here.
 #   * BROAD  — any inter-chromosomal label satisfies any inter-chromosomal
 #     truth; tracks whether the underlying event was detected at all.
-#     Inversion stays strict in BROAD too — its signature
-#     is distinct and a label swap would indicate a real miss.
+#     Inversion and fission stay strict in BROAD too — their signatures
+#     are distinct and a label swap would indicate a real miss.
 INTER_CHROM_TYPES = frozenset({
     "fusion", "translocation",
     "reciprocal_translocation", "whole_arm_translocation",
@@ -308,8 +348,12 @@ def _chrom_and_interval_ok(detected: dict, truth: Rearrangement,
             or (det_start == 0 and det_end == 0)
             or not ref_match):
         return True
-    truth_lo = truth.ref_breakpoint
-    truth_hi = truth.ref_breakpoint + truth.span_bp
+    if truth.rearrangement_type == "fission":
+        # Each piece's call covers its own side of the split point.
+        truth_lo, truth_hi = 0, truth.span_bp
+    else:
+        truth_lo = truth.ref_breakpoint
+        truth_hi = truth.ref_breakpoint + truth.span_bp
     overlap_lo = max(det_start, truth_lo) - bp_tolerance
     overlap_hi = min(det_end, truth_hi) + bp_tolerance
     return overlap_hi > overlap_lo
@@ -328,7 +372,7 @@ def _matches_truth_strict(detected: dict, truth: Rearrangement,
 def _matches_truth_broad(detected: dict, truth: Rearrangement,
                          bp_tolerance: int = 500_000) -> bool:
     """As _matches_truth_strict, but treat all inter-chromosomal labels
-    as a single equivalence class.  Inversion stays strict.
+    as a single equivalence class.  Inversion and fission stay strict.
     """
     dt = detected.get("rearrangement_type", "")
     tt = truth.rearrangement_type
@@ -351,6 +395,9 @@ def _breakpoint_error(detected: dict, truth: Rearrangement):
       inversion / reciprocal_translocation / whole_arm_translocation:
         truth = {ref_breakpoint, ref_breakpoint + span_bp}
         det   = {ref_start, ref_end}
+      fission:
+        truth = {ref_breakpoint}  (the split point)
+        det   = {ref_start, ref_end}
     """
     tt = truth.rearrangement_type
     dt = detected.get("rearrangement_type", "")
@@ -364,8 +411,11 @@ def _breakpoint_error(detected: dict, truth: Rearrangement):
     if det_start == 0 and det_end == 0:
         return None
     det_bounds = [det_start, det_end]
-    truth_bounds = [truth.ref_breakpoint,
-                    truth.ref_breakpoint + truth.span_bp]
+    if tt == "fission":
+        truth_bounds = [truth.ref_breakpoint]
+    else:
+        truth_bounds = [truth.ref_breakpoint,
+                        truth.ref_breakpoint + truth.span_bp]
     return min(abs(d - t) for d in det_bounds for t in truth_bounds)
 
 
@@ -421,8 +471,9 @@ def _run_synthetic_rearr_case(
             "-r", str(reference),
             "-q", str(asm_fa),
             "-o", str(out_dir),
-            "--skip-organelles", "--skip-rdna",
-            "--skip-telomeres", "--skip-rdna-consensus",
+            # Telomere detection stays on: a fission call needs telomeres
+            # at both ends of each piece.
+            "--skip-organelles", "--skip-rdna", "--skip-rdna-consensus",
             "--skip-compleasm", "--skip-plot",
             "-t", str(threads),
         ]
@@ -461,8 +512,7 @@ def _run_synthetic_rearr_case(
 
     # Compute strict and broad matches separately.  Use many-to-many
     # semantics under both: a single ground-truth event can match
-    # multiple sub-events (e.g. a reciprocal translocation reported on
-    # both contigs).
+    # multiple sub-events (e.g. a fission reported on each piece).
     from collections import Counter, defaultdict
 
     matched_truth_strict: set = set()

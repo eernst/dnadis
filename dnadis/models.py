@@ -86,6 +86,11 @@ class TelomereResult:
         telomere_3p_count: Longest telomere repeat run at 3' end (repeats)
         telomere_5p_bp: Total bp of telomere repeat runs at 5' end
         telomere_3p_bp: Total bp of telomere repeat runs at 3' end
+        telomere_5p_outward: The 5' telomere call rests mostly on runs that
+            point out of the contig (the motif's reverse complement, as at
+            the left end of a chromosome)
+        telomere_3p_outward: The 3' telomere call rests mostly on runs of
+            the motif itself, which point out of the contig at its right end
     """
     has_5p_telomere: bool
     has_3p_telomere: bool
@@ -93,6 +98,8 @@ class TelomereResult:
     telomere_3p_count: int
     telomere_5p_bp: int = 0
     telomere_3p_bp: int = 0
+    telomere_5p_outward: bool = False
+    telomere_3p_outward: bool = False
 
 
 @dataclass
@@ -223,6 +230,11 @@ class ContigClassification:
     # tile the reference as pieces of one copy, contigs with different values
     # overlap on it.  None for all other classes.
     ref_copy: Optional[int] = None
+    # Position along the reference (1 = leftmost) of a piece of a fission
+    # copy (rearrangements.mark_fission_pieces): a copy whose pieces are
+    # complete chromosomes, each with telomeres at both ends, that tile the
+    # reference.  None for all other contigs.
+    ref_piece: Optional[int] = None
     seq_identity_vs_ref: Optional[float] = None  # Sequence identity (0.0-1.0)
     # Collinearity score for assigned reference (fraction of aligned bp in reference order)
     collinearity_score: Optional[float] = None  # 0.0-1.0, None if no chains

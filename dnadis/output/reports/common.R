@@ -305,8 +305,10 @@ merge_intervals_bp <- function(starts, ends) {
 # overlap on the reference are separate copies, anchors that tile it are
 # pieces of one copy.  A copy is T2T (one gap-free contig, telomeres at both
 # ends), gapped (one contig, telomeres at both ends, scaffold gaps inside),
-# single (one contig) or split (two or more contigs); the chromosome takes its
-# least contiguous copy's state.  Anchors without a ref_copy (no alignment to
+# single (one contig) or split (two or more contigs); a fission copy, whose
+# contigs are all pieces with telomeres at both ends (ref_piece), is T2T, or
+# gapped when a piece has scaffold gaps.  The chromosome takes its least
+# contiguous copy's state.  Anchors without a ref_copy (no alignment to
 # the reference) are left out unless no anchor has one; then they are taken as
 # one copy.  both_telo: at least one anchor has telomeres at both ends.
 # n_gaps: scaffold gaps (N runs) summed over the anchors.
@@ -316,8 +318,8 @@ compute_chrom_contiguity <- function(summary_df, ref_lengths, macro_df = NULL,
                                      chr_like_minlen = 0) {
   yn <- function(x) !is.na(x) & x == "yes"
   require_columns(summary_df, c("classification", "assigned_ref_id", "length",
-                                "ref_copy", "has_5p_telomere", "has_3p_telomere",
-                                "n_gaps"),
+                                "ref_copy", "ref_piece", "has_5p_telomere",
+                                "has_3p_telomere", "n_gaps"),
                   "contig_summary.tsv")
 
   chrom_contigs <- summary_df %>%
@@ -359,11 +361,13 @@ compute_chrom_contiguity <- function(summary_df, ref_lengths, macro_df = NULL,
     group_by(ref_id, ref_copy) %>%
     summarise(
       n_pieces = n(),
-      telo     = n() == 1 & yn(has_5p_telomere[1]) & yn(has_3p_telomere[1]),
-      gaps     = n_gaps[1],
+      fission  = n() > 1 & all(!is.na(ref_piece)),
+      telo     = (n() == 1 & yn(has_5p_telomere[1]) & yn(has_3p_telomere[1])) |
+                 fission,
+      gaps     = sum(n_gaps),
       .groups  = "drop"
     ) %>%
-    mutate(copy_rank = dplyr::case_when(n_pieces > 1 ~ 4L,
+    mutate(copy_rank = dplyr::case_when(n_pieces > 1 & !fission ~ 4L,
                                         telo & gaps == 0 ~ 1L,
                                         telo ~ 2L,
                                         TRUE ~ 3L)) %>%
