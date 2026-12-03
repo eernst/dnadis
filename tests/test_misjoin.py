@@ -1183,15 +1183,61 @@ def test_repeat_segment_split_at_one_edge_is_broken_there_only(tmp_path):
     bam = _write_bam(tmp_path / "o.bam", reads)
     p = rd.ReadParams()
     jc = _repeat_call()
-    evs = [rd.read_evidence(bam, "ctg", b.lo, b.hi, 50_000, 63_000, p, None, True, bounds)
+    evs = [rd.read_evidence(bam, "ctg", b.lo, b.hi, 50_000, 63_000, p, None, True, bounds,
+                            idf.edge_window(b, [], p.flank))
            for b, bounds in zip(jc.breaks, idf._split_bounds(jc.breaks))]
     assert evs[0].split_supported(p) and not evs[1].split_supported(p)
     assert evs[1].edge_through == 10 and max(e.spanning for e in evs) == 0
     idf.apply_reads(jc, evs, p)
     assert (jc.call, jc.action, jc.confidence) == ("misjoin", "break", "high")
     assert [b.pos for b in jc.breaks] == [50_000] and len(jc.reads) == 1
-    assert "reads_one_edge" in jc.flags
-    assert [r["break_pos"] for r in idf.call_rows(jc)] == ["50000"]
+    assert "reads_one_edge" in jc.flags and jc.kept_edge == (63_000, 10)
+    rows = idf.call_rows(jc)
+    assert [r["break_pos"] for r in rows] == ["50000"]
+    assert "other edge of the segment (63,000) not broken: 10 reads run through it" in rows[0]["evidence"]
+    assert "through the edge" not in rows[0]["evidence"]
+
+    # repeat sequence continues 10 kb right of the segment: the reads through
+    # 63,000 end inside it, so they do not place the segment and both edges stay
+    runs = [(62_000, 73_000, 4)]
+    assert idf.edge_window(jc.breaks[0], runs, p.flank) == (50_000, 50_000)
+    jc = _repeat_call()
+    assert idf.edge_window(jc.breaks[1], runs, p.flank) == (63_000, 73_000)
+    evs = [rd.read_evidence(bam, "ctg", b.lo, b.hi, 50_000, 63_000, p, None, True, bounds,
+                            idf.edge_window(b, runs, p.flank))
+           for b, bounds in zip(jc.breaks, idf._split_bounds(jc.breaks))]
+    assert evs[1].edge_through == 0
+    idf.apply_reads(jc, evs, p)
+    assert jc.call == "repeat_misjoin" and len(jc.breaks) == 2
+
+
+def test_edge_window_only_for_shared_edges():
+    gap = idf.Break(5_000, 5_000, 5_100, "scaffold_gap")
+    assert idf.edge_window(gap, [(0, 10_000, 5)], 2_000) is None
+    assert idf.edge_window(idf.Break(5_000, 4_000, 6_000, "single"), [], 2_000) is None
+    left, right = idf._edges(50_000, 63_000)
+    # a run inside the segment, or more than flank outside the edge, does not widen it
+    runs = [(52_000, 60_000, 4), (40_000, 47_000, 3), (66_000, 70_000, 3)]
+    assert idf.edge_window(left, runs, 2_000) == (50_000, 50_000)
+    assert idf.edge_window(right, runs, 2_000) == (63_000, 63_000)
+    assert idf.edge_window(left, [(44_000, 49_000, 3)], 2_000) == (44_000, 50_000)
+
+
+def test_edge_through_inside_a_tandem_array(tmp_path):
+    # the other edge lies in a 40 kb array: reads shorter than the array do
+    # not count as through it, so both edges stay
+    reads = [(f"r{k}", 40_000 + k * 1_000, [(0, 15_000)]) for k in range(10)]
+    bam = _write_bam(tmp_path / "a.bam", reads)
+    p = rd.ReadParams()
+    ev = rd.read_evidence(bam, "ctg", 50_000, 50_000, 30_000, 50_000, p, (30_000, 70_160),
+                          True, None, (50_000, 50_000))
+    assert ev.edge_through == 0
+    assert rd.read_evidence(bam, "ctg", 50_000, 50_000, 30_000, 50_000, p, None,
+                            True, None, (50_000, 50_000)).edge_through == 9
+    split = rd.ReadEvidence(split_reads=8, split_pos=30_000, split_through=1)
+    jc = _repeat_call()
+    idf.apply_reads(jc, [split, ev], p)
+    assert len(jc.breaks) == 2 and "reads_one_edge" not in jc.flags
 
 
 def test_repeat_segment_keeps_both_edges_without_reads_through_the_other():

@@ -18,7 +18,9 @@ examined around each break:
   the sequence is contiguous there in the sample.  For a repeat break the
   reads running through the edge itself are also counted (``edge_through``):
   reads that leave one edge of a segment and run through the other place
-  the segment with the side they run into.
+  the segment with the side they run into.  Where repeat sequence continues
+  outside the edge, those reads must cover it too, since reads from a copy
+  missing from the assembly align there with a high MAPQ.
 
 Inside a tandem array (``tandem_run()``: k-mers recurring within a few kb,
 from the contig sequence) reads from other arrays of the same repeat align
@@ -214,14 +216,17 @@ def read_evidence(
     bam, contig: str, lo: int, hi: int, span_lo: int, span_hi: int, p: ReadParams,
     repeat: Optional[Tuple[int, int]] = None, whole: bool = False,
     bounds: Optional[Tuple[Optional[int], Optional[int]]] = None,
+    edge: Optional[Tuple[int, int]] = None,
 ) -> Optional[ReadEvidence]:
     """Split reads in [lo, hi] (within *bounds*); reads through [span_lo, span_hi].
 
     Spanning reads are the fewest through any point of [span_lo, span_hi],
     or with *whole* (a shared repeat segment) those covering all of it.
     With *repeat* (a tandem array at the break) they must also cover the
-    whole array, and clipped ends inside it are not counted.  Returns None
-    when *contig* is not in the alignment file.
+    whole array, and clipped ends inside it are not counted.  With *edge*
+    (the edge of a shared segment, widened over repeat sequence outside
+    it), ``edge_through`` counts the reads covering all of it.  Returns
+    None when *contig* is not in the alignment file.
     """
     if contig not in bam.references:
         return None
@@ -232,9 +237,11 @@ def read_evidence(
         ev.split_reads = len({n for _, n in group})
         ev.split_pos = pos
         ev.split_through = spanning_reads(bam, contig, pos, pos, p)
-    if whole:
-        edge = (min(lo, repeat[0]), max(hi, repeat[1])) if repeat else (lo, hi)
+    if edge is not None:
+        if repeat:
+            edge = (min(edge[0], repeat[0]), max(edge[1], repeat[1]))
         ev.edge_through = spanning_reads(bam, contig, *edge, p)
+    if whole:
         if repeat:
             span_lo, span_hi = min(span_lo, repeat[0]), max(span_hi, repeat[1])
         ev.spanning = spanning_reads(bam, contig, span_lo, span_hi, p)

@@ -498,7 +498,7 @@ Organelle columns: `chrC_found` / `chrM_found` are `yes` (one `organelle_complet
 
 ## misjoins.tsv
 
-`{prefix}.misjoins.tsv`, written by `dnadis misjoin identify` (not by a pipeline run; a multi-assembly run puts the calls for fusion contigs into `rearrangements.tsv` instead): one row per candidate break in a contig that switches from one reference chromosome to another. A junction whose two sides share a segment (a repeat copy) has two rows, one per edge of the segment, with `break_id` `<junction_id>a`/`b`. Contig coordinates are 0-based; a break at `break_pos` cuts between bases `break_pos - 1` and `break_pos`. Rows are in contig-name order. See the README section *Finding and breaking misjoins* for how calls are made.
+`{prefix}.misjoins.tsv`, written by `dnadis misjoin identify` (not by a pipeline run; a multi-assembly run puts the calls for fusion contigs into `rearrangements.tsv` instead): one row per candidate break in a contig that switches from one reference chromosome to another. A junction whose two sides share a segment (a repeat copy) has two rows, one per edge of the segment, with `break_id` `<junction_id>a`/`b`, unless reads leave the segment at one edge only and run through the other (flag `reads_one_edge`): then one row, a `misjoin` at the split edge, without a suffix. Contig coordinates are 0-based; a break at `break_pos` cuts between bases `break_pos - 1` and `break_pos`. Rows are in contig-name order. See the README section *Finding and breaking misjoins* for how calls are made.
 
 | Column | Description |
 |--------|-------------|
@@ -506,7 +506,7 @@ Organelle columns: `chrC_found` / `chrM_found` are `yes` (one `organelle_complet
 | `junction_id` | `<contig>:j<n>`, junctions numbered along the contig |
 | `break_id` | `junction_id`, or with suffix `a`/`b` for the two edges of a shared segment |
 | `break_pos`, `break_lo`, `break_hi` | Break position and the interval it lies in. Without sister or read evidence, the midpoint of the reference junction interval |
-| `break_kind` | `single`, or `shared_left_edge`/`shared_right_edge` |
+| `break_kind` | `single`, `scaffold_gap`, or `shared_left_edge`/`shared_right_edge` (the edges of a shared segment; one of them alone with `reads_one_edge`) |
 | `call` | `misjoin`, `repeat_misjoin`, `insertion`, `sister_supported`, `genotype_specific`, `unresolved` or `reference_only` |
 | `action` | `break`, `keep` or `review`; `dnadis misjoin break` applies `break` rows by default |
 | `confidence` | `high`, `medium` or `low` |

@@ -178,6 +178,7 @@ class JunctionCall:
     partner: str = ""
     flags: List[str] = field(default_factory=list)
     telomere: Optional[Tuple[str, int, int, int]] = None   # (side, start, end, run bp)
+    kept_edge: Optional[Tuple[int, int]] = None   # reads_one_edge: (position, reads through)
 
 
 # ---------------------------------------------------------------------------
@@ -295,6 +296,21 @@ def _repeat_copies(
     covered = sum(min(hi, r[1]) - max(lo, r[0]) for r in near)
     if hi > lo and covered >= min_frac * (hi - lo):
         return max(r[2] for r in near)
+    return None
+
+
+def edge_window(b: Break, runs: Sequence[Tuple[int, int, int]],
+                flank: int) -> Optional[Tuple[int, int]]:
+    """Where reads must run to count as through a shared-segment edge: the
+    edge, widened outwards over repeat runs that reach to within *flank* of
+    it (reads from copies missing from the assembly align there with a high
+    MAPQ); None for other breaks."""
+    if b.kind == "shared_left_edge":
+        out = [r[0] for r in runs if r[0] < b.pos and r[1] >= b.pos - flank]
+        return (min([b.pos] + out), b.pos)
+    if b.kind == "shared_right_edge":
+        out = [r[1] for r in runs if r[1] > b.pos and r[0] <= b.pos + flank]
+        return (b.pos, max([b.pos] + out))
     return None
 
 
@@ -556,6 +572,7 @@ def apply_reads(jc: JunctionCall, evs: List[Optional[rd.ReadEvidence]], p: rd.Re
         # segment belongs to the side they run into, and only the split edge
         # is a join to undo
         b, e = jc.breaks[one], evs[one]
+        jc.kept_edge = (jc.breaks[1 - one].pos, evs[1 - one].edge_through)
         b.pos = e.split_pos
         b.lo, b.hi = min(b.lo, b.pos), max(b.hi, b.pos)
         jc.breaks, jc.reads = [b], [e]
@@ -637,8 +654,12 @@ def _evidence_text(jc: JunctionCall) -> str:
     if seen:
         parts.append("reads: " + "; ".join(
             f"{e.split_reads} split ({e.split_through} through), {e.spanning} spanning"
-            + (f", {e.edge_through} through the edge" if e.edge_through is not None else "")
+            + (f", {e.edge_through} through the edge"
+               if e.edge_through is not None and jc.kept_edge is None else "")
             for e in seen))
+    if jc.kept_edge:
+        pos, n = jc.kept_edge
+        parts.append(f"other edge of the segment ({pos:,}) not broken: {n} reads run through it")
     return "; ".join(parts)
 
 
@@ -1120,8 +1141,11 @@ def identify(
                         # a repeat break: reads across the whole shared segment
                         whole = b.kind != "single" and jc.core is not None
                         span = (jc.core[1], jc.core[2]) if whole else (b.lo, b.hi)
+                        edge = edge_window(b, repeats.get((name, j.junction_id), []),
+                                           params.reads.flank)
                         evs.append(rd.read_evidence(bam, j.contig, b.lo, b.hi, span[0], span[1],
-                                                    params.reads, b.tandem, whole, bounds))
+                                                    params.reads, b.tandem, whole, bounds,
+                                                    edge))
                 except Exception as e:  # e.g. a contig missing from the alignment
                     logger.warning(f"{name} {j.junction_id}: reads not used: {e}")
                     continue
