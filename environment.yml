@@ -21,7 +21,7 @@ dependencies:
   # --- Alignment & synteny ---
   - miniprot
   - gffread
-  - blast
+  - blast>=2.10  # -mt_mode
   - mm2plus
 
   # --- Scaffolding (optional) ---
