@@ -93,7 +93,7 @@ No user configuration is required. The feature runs automatically whenever multi
 - [intervaltree](https://github.com/chaimleib/intervaltree) - efficient overlap detection
 - [miniprot](https://github.com/lh3/miniprot) - protein-to-genome alignment
 - [gffread](https://github.com/gpertea/gffread) - GFF3/FASTA processing
-- [BLAST+](https://blast.ncbi.nlm.nih.gov/) - organelle/rDNA detection
+- [BLAST+](https://blast.ncbi.nlm.nih.gov/) ≥ 2.10 (for `-mt_mode`) - organelle/rDNA detection
 
 **Optional:**
 - [minimap2](https://github.com/lh3/minimap2) or [mm2plus](https://github.com/lh3/mm2plus) - nucleotide synteny QA and read alignment for depth analysis

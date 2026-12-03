@@ -296,3 +296,19 @@ def test_excluded_contigs_keep_their_rdna_hits(tmp_path, monkeypatch):
         tmp_path, 1, 0.5, exclude_contigs={"chr13"})
     assert contigs == {"frag"} and set(hits) == {"frag"}
     assert intervals["chr13"] == [(1001, 11000)]
+
+
+def test_megablast_splits_threads_by_query(tmp_path, monkeypatch):
+    """Threads must split the queries: the default mode splits the database,
+    and a one-sequence database then runs on one thread."""
+    from dnadis.detection import blast
+
+    calls = []
+    monkeypatch.setattr(blast, "have_exe", lambda name: True)
+    monkeypatch.setattr(blast.subprocess, "call", lambda cmd, **kw: calls.append(cmd) or 0)
+    query = tmp_path / "q.fa"
+    query.write_text(">a\nACGT\n")
+    blast.run_blastn_megablast(query, [str(tmp_path / "db")], tmp_path / "out.txt", threads=8)
+    cmd = calls[0]
+    assert cmd[cmd.index("-num_threads") + 1] == "8"
+    assert cmd[cmd.index("-mt_mode") + 1] == "1"
