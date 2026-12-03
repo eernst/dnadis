@@ -352,6 +352,22 @@ def test_decide_same_genotype_contradiction_restores_the_misjoin():
     assert (jc.call, jc.action, jc.confidence) == ("misjoin", "break", "high")
 
 
+def test_same_genotype_contradiction_needs_other_sequence_beyond_both_flanks():
+    # a same-genotype unit missing one copy of a duplication: one flank matches
+    # another copy and continues, the other flank's contig starts at the region
+    def units(left, right):
+        us = _units_sg([("carries_same_genotype", True)] * 3 + [("contradicts", True)]
+                       + [("contradicts", False)] * 6)
+        us[3].left_continues, us[3].right_continues = left, right
+        return us
+    p = idf.IdentifyParams()
+    for left, right in [(True, False), (False, True)]:
+        jc = idf.decide("asm", _junction(), units(left, right), p, [])
+        assert (jc.call, jc.action) == ("genotype_specific", "review")
+    jc = idf.decide("asm", _junction(), units(True, True), p, [])
+    assert (jc.call, jc.action) == ("misjoin", "break")
+
+
 def test_decide_units_that_end_lower_confidence():
     p = idf.IdentifyParams()
     jc = idf.decide("asm", _junction(), _units(["contradicts"] * 9 + ["ends"]), p, [])

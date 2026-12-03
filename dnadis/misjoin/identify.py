@@ -36,8 +36,12 @@ Calls (``call`` column) and the default ``action``:
     (built from the same reads, or one derived from another's contigs), but
     when all of them agree the join may be a structural variant of that
     genotype; when one of them contradicts it, it is called on the
-    contradicting units as usual.  The primary and haplotype contigs of one
-    hifiasm run are not sisters of each other (``derived``).
+    contradicting units as usual.  A same-genotype unit contradicts only
+    when its contigs hold other sequence beyond both flanks: one that did
+    not assemble a copy of a duplicated segment matches a flank to another
+    copy, and its contig on the other side starts where the missing copy
+    ends.  The primary and haplotype contigs of one hifiasm run are not
+    sisters of each other (``derived``).
 ``unresolved`` (review)
     Sisters neither carry nor contradict the join often enough.
 ``reference_only`` (review)
@@ -182,6 +186,19 @@ def _votes(units: Sequence[sis.UnitEvidence]) -> int:
     return len({u.source or u.unit for u in units})
 
 
+def _same_genotype_contradictions(
+    contra: Sequence[sis.UnitEvidence],
+) -> List[sis.UnitEvidence]:
+    """Same-genotype contradicting units whose contigs hold other sequence
+    beyond both flanks.  A unit that did not assemble one copy of a
+    duplicated segment matches a flank to another copy, which continues
+    into other sequence, while its contig on the other side starts where
+    the missing copy ends: it lacks the segment rather than contradicting
+    the join."""
+    return [u for u in contra
+            if u.same_genotype and u.left_continues and u.right_continues]
+
+
 def locate_breaks(
     j: Junction, units: Sequence[sis.UnitEvidence], shared_min_bp: int,
     close_delta: float = sis.SisterParams.close_identity_delta,
@@ -311,7 +328,7 @@ def decide(
     ends = _status(units, "ends")
     present = [u for u in units if u.status != "absent"]
     same_carry = _status(units, "carries_same_genotype")
-    same_contra = [u for u in contra if u.same_genotype]
+    same_contra = _same_genotype_contradictions(contra)
     breaks, core, copies = place_breaks(j, units, repeats, shared, gaps, p)
 
     if carry:
