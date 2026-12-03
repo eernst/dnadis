@@ -40,6 +40,11 @@ flank is followed along the junction contig as a chain of collinear hits
 ``absent``
     Neither flank aligns.
 
+The flanks come from the reference junction (``junction_flanks``).  When the
+units that stop at the junction put the switch outside them, units that
+carry the join are evaluated again with flanks that end and begin at that
+switch (``refined_flanks``).
+
 Units of any status whose chains reach ``same_genotype_identity`` are marked
 ``same_genotype``: independent assemblies of one inbred line (or of the same
 reads) are that close to the target as well, so a same-genotype carrier may
@@ -381,6 +386,37 @@ def junction_flanks(j: Junction, flank: int) -> Tuple[Tuple[int, int], Tuple[int
             (max(right.qstart, left.qend), min(right.qend, j.end + flank)))
 
 
+def refined_flanks(
+    j: Junction, units: Sequence["UnitEvidence"], flank: int,
+) -> Optional[Tuple[Tuple[int, int], Tuple[int, int]]]:
+    """Flanks outside the switch the non-carrying units show, when it lies
+    outside the reference junction interval.
+
+    The reference junction comes from the contig's macro blocks; a repeat
+    array or sequence the reference holds on the other chromosome can move
+    it into one side's sequence, and that side's flank then holds the other
+    side's sequence as well.  A sister broken at the switch has one contig
+    with the most sequence in both flanks and seems to carry the join.  The
+    units that stop at the switch (``contradicts``/``ends``) show where it is.
+    Their left chain ends and right chain starts can scatter over a repeat
+    array at the switch (one chain runs into the array, another stops before
+    it), so the flanks end at the first and begin at the last of them: every
+    such unit puts the sequence beyond on one side.  Returns those flanks, or
+    None when they lie within the flanks from ``junction_flanks``.
+    """
+    informative = [u for u in units if u.status in ("contradicts", "ends")]
+    xl = [u.x_left for u in informative if u.x_left is not None]
+    xr = [u.x_right for u in informative if u.x_right is not None]
+    if not xl or not xr:
+        return None
+    lo, hi = min(xl + xr), max(xl + xr)
+    (l0, l1), (r0, r1) = junction_flanks(j, flank)
+    if lo >= l1 and hi <= r0:
+        return None
+    l1, r0 = min(l1, lo), max(r0, hi)
+    return (max(j.left.qstart, l1 - flank), l1), (r0, min(j.right.qend, r0 + flank))
+
+
 def build_regions(junctions: Dict[str, List[Junction]], flank: int) -> List[Region]:
     """Merged neighbourhoods of all junctions, per assembly and contig."""
     spans: Dict[Tuple[str, str], List[Tuple[int, int, Tuple[str, ...]]]] = defaultdict(list)
@@ -638,11 +674,15 @@ def _chain_identity(chain: List[Hit]) -> float:
 
 def evaluate_unit(
     j: Junction, hits: List[Hit], unit: str, contigs: Set[str], p: SisterParams,
+    flanks: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
 ) -> UnitEvidence:
-    """Status of one sister unit at junction *j* (see module docstring)."""
+    """Status of one sister unit at junction *j* (see module docstring).
+
+    *flanks* replaces ``junction_flanks(j, p.flank)`` (see ``refined_flanks``).
+    """
     use = [h for h in hits if h.primary and h.sister in contigs
            and h.identity >= p.min_identity and h.rend - h.rstart >= p.min_aln]
-    (l0, l1), (r0, r1) = junction_flanks(j, p.flank)
+    (l0, l1), (r0, r1) = flanks or junction_flanks(j, p.flank)
     lc = _best_contig(use, l0, l1, p.min_flank_bp)
     rc = _best_contig(use, r0, r1, p.min_flank_bp)
     ev = UnitEvidence(unit, "absent", lc or "", rc or "")

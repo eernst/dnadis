@@ -177,6 +177,9 @@ def _status(units: Sequence[sis.UnitEvidence], status: str) -> List[sis.UnitEvid
     return [u for u in units if u.status == status]
 
 
+_CARRYING = ("carries", "nearby", "carries_same_genotype")
+
+
 def _votes(units: Sequence[sis.UnitEvidence]) -> int:
     """Units counted once per source (assemblies derived from one another)."""
     return len({u.source or u.unit for u in units})
@@ -832,6 +835,7 @@ def _sister_units(
     source = sis.sources(sister_asms, derived or {})
     sides = [(j.left.ref_id, j.left.subgenome), (j.right.ref_id, j.right.subgenome)]
     units = []
+    inputs = []
     for sname in sorted(sister_asms):
         if sname in skip:
             continue
@@ -842,6 +846,15 @@ def _sister_units(
                 ev = sis.evaluate_unit(j, h, label, contigs, p)
                 ev.source = source[sname] + label[len(sname):]
                 units.append(ev)
+                inputs.append((h, label, contigs))
+    # a carrier must carry the join across the switch the other units show
+    flanks = sis.refined_flanks(j, units, p.flank)
+    if flanks is not None:
+        for i, (h, label, contigs) in enumerate(inputs):
+            if units[i].status in _CARRYING:
+                ev = sis.evaluate_unit(j, h, label, contigs, p, flanks=flanks)
+                ev.source = units[i].source
+                units[i] = ev
     return units
 
 

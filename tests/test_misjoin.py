@@ -499,6 +499,42 @@ def test_sister_units_carry_their_source(tmp_path):
         ("x.hap1", "x.hap1"), ("x.hap2", "x.hap1"), ("y_s1", "y_s1")]
 
 
+def test_carrier_retested_outside_the_switch_other_units_show(tmp_path):
+    # the switch is at 2.41-2.42 Mb, inside the reference junction's left
+    # flank (2.3-2.6 Mb): 2.42-2.6 Mb is right-side sequence
+    lengths = {"chr10A": 20_000_000, "chr15A": 20_000_000}
+    asms = {n: _sister(tmp_path, n, [("a", "chr10A", "A", "", 19_000_000),
+                                     ("b", "chr15A", "A", "", 19_000_000)], lengths)
+            for n in ("brk", "div")}
+    hits = {
+        # broken at the switch: b holds most of the left flank
+        "brk": [hit(2_100_000, 2_410_000, "a", 10_100_000, 10_410_000, 19_000_000),
+                hit(2_420_000, 3_300_000, "b", 1_000_000, 1_880_000, 19_000_000)],
+        "div": [hit(2_100_000, 2_410_000, "a", 10_100_000, 10_410_000, 19_000_000),
+                hit(2_500_000, 3_300_000, "b", 1_000_000, 1_800_000, 19_000_000)],
+    }
+    j = _junction()
+    first = sis.evaluate_unit(j, hits["brk"], "brk", {"a", "b"}, P)
+    assert first.status == "carries"
+    units = idf._sister_units("asm", j, asms, hits, sis.SisterParams())
+    assert {u.unit: u.status for u in units} == {"brk": "contradicts", "div": "contradicts"}
+    # a unit carrying the join across the switch still carries
+    hits["brk"] = [hit(2_100_000, 3_300_000, "b", 1_000_000, 2_200_000, 19_000_000)]
+    units = idf._sister_units("asm", j, asms, hits, sis.SisterParams())
+    assert {u.unit: u.status for u in units} == {"brk": "carries", "div": "contradicts"}
+
+
+def test_refined_flanks_exclude_every_stopping_point():
+    j = _junction()   # flanks (2.3-2.6 Mb) and (3.0-3.3 Mb)
+    ev = lambda st, xl, xr: sis.UnitEvidence("u", st, x_left=xl, x_right=xr)
+    assert sis.refined_flanks(j, [ev("contradicts", 2_650_000, 2_900_000)], 300_000) is None
+    # one right chain starts inside an array at the switch, the others after it
+    units = [ev("contradicts", 3_050_000, 3_020_000), ev("ends", 3_050_000, 3_200_000),
+             ev("carries", None, None)]
+    assert sis.refined_flanks(j, units, 300_000) == ((2_300_000, 2_600_000),
+                                                     (3_200_000, 3_500_000))
+
+
 def test_query_files_are_keyed_by_region_set(tmp_path):
     s = _sister(tmp_path, "sis", [("a", "chr1A", "A", "", 1_000)], {})
     seqs = {("t1", "c"): "ACGT" * 100, ("t2", "c"): "TTGA" * 100}
