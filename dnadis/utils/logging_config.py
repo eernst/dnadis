@@ -27,6 +27,7 @@ Usage:
 """
 from __future__ import annotations
 
+import functools
 import logging
 import sys
 import threading
@@ -52,8 +53,36 @@ def begin_phase_timing() -> None:
     _phase_timing.start = 0.0
 
 
+def _flush_step(log: logging.Logger) -> None:
+    """Report the elapsed time of the open step, if any, and close it."""
+    name = getattr(_phase_timing, "step_name", None)
+    if name:
+        elapsed = timedelta(seconds=round(time.monotonic() - _phase_timing.step_start))
+        log.done(f"    ↳ {name} — {elapsed}")
+    _phase_timing.step_name = None
+
+
+def end_step() -> None:
+    """Close the open step (see ``Logger.step``), reporting its elapsed time,
+    while the enclosing phase keeps running."""
+    _flush_step(logging.getLogger("dnadis.cli"))
+
+
+def closes_steps(func):
+    """Decorator: close the function's last open step when it returns or
+    raises, so the step's time does not run on into the caller's code."""
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        finally:
+            end_step()
+    return wrapper
+
+
 def end_phase_timing() -> None:
     """Stop per-phase tracking, flushing the final phase's elapsed time."""
+    _flush_step(logging.getLogger("dnadis.cli"))
     if getattr(_phase_timing, "active", False):
         prev = getattr(_phase_timing, "name", None)
         if prev:
@@ -154,6 +183,7 @@ def _phase(self, message, *args, **kwargs):
     # When per-phase timing is active on this thread, report the preceding
     # phase's elapsed time before announcing the new phase, then start the
     # clock for this one.
+    _flush_step(self)
     if getattr(_phase_timing, "active", False):
         prev = getattr(_phase_timing, "name", None)
         if prev:
@@ -167,6 +197,22 @@ def _phase(self, message, *args, **kwargs):
         self._log(PHASE_LEVEL, message, args, **kwargs)
 
 
+def _step(self, message, *args, **kwargs):
+    """Announce a step within the current phase, formatted like a phase.
+
+    Unlike ``phase()``, it leaves the enclosing phase's clock running: the
+    phase's elapsed time covers all of its steps.  Each step's own elapsed
+    time is reported when the next step or phase starts, or at ``end_step()``.
+    """
+    _flush_step(self)
+    if getattr(_phase_timing, "active", False):
+        _phase_timing.step_name = message
+        _phase_timing.step_start = time.monotonic()
+    if self.isEnabledFor(PHASE_LEVEL):
+        kwargs.setdefault('extra', {})['is_phase'] = True
+        self._log(PHASE_LEVEL, message, args, **kwargs)
+
+
 def _done(self, message, *args, **kwargs):
     """Log a completion message."""
     if self.isEnabledFor(DONE_LEVEL):
@@ -176,6 +222,7 @@ def _done(self, message, *args, **kwargs):
 
 # Add custom methods to Logger class
 logging.Logger.phase = _phase
+logging.Logger.step = _step
 logging.Logger.done = _done
 
 
