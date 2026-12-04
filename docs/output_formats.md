@@ -498,7 +498,7 @@ Organelle columns: `chrC_found` / `chrM_found` are `yes` (one `organelle_complet
 
 ## misjoins.tsv
 
-`{prefix}.misjoins.tsv`, written by `dnadis misjoin identify` (not by a pipeline run; a multi-assembly run puts the calls for fusion contigs into `rearrangements.tsv` instead): one row per candidate break in a contig that switches from one reference chromosome to another. A junction whose two sides share a segment (a repeat copy) has two rows, one per edge of the segment, with `break_id` `<junction_id>a`/`b`. Contig coordinates are 0-based; a break at `break_pos` cuts between bases `break_pos - 1` and `break_pos`. Rows are in contig-name order. See the README section *Finding and breaking misjoins* for how calls are made.
+`{prefix}.misjoins.tsv`, written by `dnadis misjoin identify` (not by a pipeline run; a multi-assembly run puts the calls for fusion contigs into `rearrangements.tsv` instead): one row per candidate break in a contig that switches from one reference chromosome to another. A junction whose two sides share a segment (a repeat copy) has two rows, one per edge of the segment, with `break_id` `<junction_id>a`/`b`, unless reads leave the segment at one edge only and run through the other (flag `reads_one_edge`): then one row, a `misjoin` at the split edge, without a suffix. Contig coordinates are 0-based; a break at `break_pos` cuts between bases `break_pos - 1` and `break_pos`. Rows are in contig-name order. See the README section *Finding and breaking misjoins* for how calls are made.
 
 | Column | Description |
 |--------|-------------|
@@ -506,7 +506,7 @@ Organelle columns: `chrC_found` / `chrM_found` are `yes` (one `organelle_complet
 | `junction_id` | `<contig>:j<n>`, junctions numbered along the contig |
 | `break_id` | `junction_id`, or with suffix `a`/`b` for the two edges of a shared segment |
 | `break_pos`, `break_lo`, `break_hi` | Break position and the interval it lies in. Without sister or read evidence, the midpoint of the reference junction interval |
-| `break_kind` | `single`, or `shared_left_edge`/`shared_right_edge` |
+| `break_kind` | `single`, `scaffold_gap`, or `shared_left_edge`/`shared_right_edge` (the edges of a shared segment; one of them alone with `reads_one_edge`) |
 | `call` | `misjoin`, `repeat_misjoin`, `insertion`, `sister_supported`, `genotype_specific`, `unresolved` or `reference_only` |
 | `action` | `break`, `keep` or `review`; `dnadis misjoin break` applies `break` rows by default |
 | `confidence` | `high`, `medium` or `low` |
@@ -526,7 +526,7 @@ Organelle columns: `chrC_found` / `chrM_found` are `yes` (one `organelle_complet
 | `carriers`, `nearby`, `same_genotype_carriers`, `contradictors` | Unit labels per status (`<assembly>` or `<assembly>_<group>`) |
 | `reads_split`, `reads_split_pos`, `reads_split_through`, `reads_spanning` | With `--bam`: reads in the largest clipped-end cluster, its position and the reads running through that position, and the fewest reads through any point of the break interval (all of the shared segment, for a repeat break) |
 | `partner_junction` | Junction in another contig joining the same two chromosomes at nearby reference positions (the reciprocal product) |
-| `flags` | `homeolog_switch` (same chromosome number, different subgenomes), `reads_split`, `reads_span`, `reads_mixed`, `tandem_repeat` (a tandem array at the break or at an end of its interval), `interstitial_telomere` (a telomere array at the break), `short_insert` (a short run of another chromosome between two runs of one chromosome), `nested_runs` (one side's run lies within the other's extent on the contig: an insertion in the outer chromosome's macro block; on this junction and on the one at the inner run's other edge, reviewed unless reads split it), `sparse_sides` (both sides aligned over less than 10% of their extent; reviewed, not broken), `same_genotype_lacks_sequence` (a same-genotype unit continuing past one flank only, whose other side stops 50 kb or more short of the other sisters' chains, was not counted as contradicting: it lacks that sequence, e.g. one copy of a segmental duplication) |
+| `flags` | `homeolog_switch` (same chromosome number, different subgenomes), `reads_split`, `reads_span`, `reads_mixed`, `reads_one_edge` (reads leave a shared segment at one edge and run through the other: only the split edge is broken), `tandem_repeat` (a tandem array at the break or at an end of its interval), `interstitial_telomere` (a telomere array at the break), `short_insert` (a short run of another chromosome between two runs of one chromosome), `nested_runs` (one side's run lies within the other's extent on the contig: an insertion in the outer chromosome's macro block; on this junction and on the one at the inner run's other edge, reviewed unless reads split it), `sparse_sides` (both sides aligned over less than 10% of their extent; reviewed, not broken), `same_genotype_lacks_sequence` (a same-genotype unit continuing past one flank only, whose other side stops 50 kb or more short of the other sisters' chains, was not counted as contradicting: it lacks that sequence, e.g. one copy of a segmental duplication) |
 | `evidence` | The counts in words |
 
 ## cobionts.tsv

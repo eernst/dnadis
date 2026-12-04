@@ -83,6 +83,10 @@ of the reads at its position, with fewer than two spanning reads, gives
 ``break``, except that a ``sister_supported`` join goes to ``review``;
 ``min_spanning`` spanning reads without such a cluster give ``keep``; such a
 cluster with two or more spanning reads turns a ``break`` into ``review``.
+When reads leave a shared segment at one edge only, while ``min_spanning``
+run through the other edge and fewer than two cover the segment, the
+segment belongs to the side the reads run into: only the split edge is
+broken, at the cluster (a ``misjoin``, flag ``reads_one_edge``).
 """
 from __future__ import annotations
 
@@ -174,6 +178,7 @@ class JunctionCall:
     partner: str = ""
     flags: List[str] = field(default_factory=list)
     telomere: Optional[Tuple[str, int, int, int]] = None   # (side, start, end, run bp)
+    kept_edge: Optional[Tuple[int, int]] = None   # reads_one_edge: (position, reads through)
 
 
 # ---------------------------------------------------------------------------
@@ -291,6 +296,21 @@ def _repeat_copies(
     covered = sum(min(hi, r[1]) - max(lo, r[0]) for r in near)
     if hi > lo and covered >= min_frac * (hi - lo):
         return max(r[2] for r in near)
+    return None
+
+
+def edge_window(b: Break, runs: Sequence[Tuple[int, int, int]],
+                flank: int) -> Optional[Tuple[int, int]]:
+    """Where reads must run to count as through a shared-segment edge: the
+    edge, widened outwards over repeat runs that reach to within *flank* of
+    it (reads from copies missing from the assembly align there with a high
+    MAPQ); None for other breaks."""
+    if b.kind == "shared_left_edge":
+        out = [r[0] for r in runs if r[0] < b.pos and r[1] >= b.pos - flank]
+        return (min([b.pos] + out), b.pos)
+    if b.kind == "shared_right_edge":
+        out = [r[1] for r in runs if r[1] > b.pos and r[0] <= b.pos + flank]
+        return (b.pos, max([b.pos] + out))
     return None
 
 
@@ -515,9 +535,52 @@ def _split_bounds(breaks: Sequence[Break]) -> List[Optional[Tuple[Optional[int],
     return [(None, mid), (mid + 1, None)]
 
 
+def _one_split_edge(jc: JunctionCall, evs: Sequence[Optional[rd.ReadEvidence]],
+                    p: rd.ReadParams) -> Optional[int]:
+    """The index of the one edge of a shared segment that reads leave, when
+    ``min_spanning`` reads run through the other edge and fewer than two
+    cover the whole segment; else None."""
+    if len(jc.breaks) != 2 or len(evs) != 2 or any(e is None for e in evs):
+        return None
+    if any(b.kind not in ("shared_left_edge", "shared_right_edge") for b in jc.breaks):
+        return None
+    split = [e.split_supported(p) and e.split_pos is not None for e in evs]
+    if sum(split) != 1:
+        return None
+    i = split.index(True)
+    other = evs[1 - i]
+    if max(e.spanning for e in evs) >= 2 or (other.edge_through or 0) < p.min_spanning:
+        return None
+    return i
+
+
+def _confirmed(jc: JunctionCall) -> None:
+    # independent assemblies carry the join: reads ending at it may come
+    # from a second arrangement in the sample, so it is not broken
+    if jc.call == "sister_supported":
+        jc.action, jc.confidence = "review", "low"
+    else:
+        jc.action, jc.confidence = "break", "high"
+
+
 def apply_reads(jc: JunctionCall, evs: List[Optional[rd.ReadEvidence]], p: rd.ReadParams) -> None:
     """Refine positions and override the action from read evidence."""
     jc.reads = evs
+    one = _one_split_edge(jc, evs, p)
+    if one is not None:
+        # reads leave the segment at one edge and run through the other: the
+        # segment belongs to the side they run into, and only the split edge
+        # is a join to undo
+        b, e = jc.breaks[one], evs[one]
+        jc.kept_edge = (jc.breaks[1 - one].pos, evs[1 - one].edge_through)
+        b.pos = e.split_pos
+        b.lo, b.hi = min(b.lo, b.pos), max(b.hi, b.pos)
+        jc.breaks, jc.reads = [b], [e]
+        if jc.call == "repeat_misjoin":
+            jc.call = "misjoin"
+        _confirmed(jc)
+        jc.flags.append("reads_one_edge")
+        return
     # reads end at scaffold gaps whether or not the join is right
     seen = [e for b, e in zip(jc.breaks, evs) if e is not None and b.kind != "scaffold_gap"]
     if not seen:
@@ -537,12 +600,7 @@ def apply_reads(jc: JunctionCall, evs: List[Optional[rd.ReadEvidence]], p: rd.Re
             b.pos = e.split_pos
             b.lo, b.hi = min(b.lo, b.pos), max(b.hi, b.pos)
     if split:
-        # independent assemblies carry the join: reads ending at it may come
-        # from a second arrangement in the sample, so it is not broken
-        if jc.call == "sister_supported":
-            jc.action, jc.confidence = "review", "low"
-        else:
-            jc.action, jc.confidence = "break", "high"
+        _confirmed(jc)
         jc.flags.append("reads_split")
     elif span >= p.min_spanning:
         jc.action = "keep"
@@ -596,7 +654,12 @@ def _evidence_text(jc: JunctionCall) -> str:
     if seen:
         parts.append("reads: " + "; ".join(
             f"{e.split_reads} split ({e.split_through} through), {e.spanning} spanning"
+            + (f", {e.edge_through} through the edge"
+               if e.edge_through is not None and jc.kept_edge is None else "")
             for e in seen))
+    if jc.kept_edge:
+        pos, n = jc.kept_edge
+        parts.append(f"other edge of the segment ({pos:,}) not broken: {n} reads run through it")
     return "; ".join(parts)
 
 
@@ -1078,8 +1141,11 @@ def identify(
                         # a repeat break: reads across the whole shared segment
                         whole = b.kind != "single" and jc.core is not None
                         span = (jc.core[1], jc.core[2]) if whole else (b.lo, b.hi)
+                        edge = edge_window(b, repeats.get((name, j.junction_id), []),
+                                           params.reads.flank)
                         evs.append(rd.read_evidence(bam, j.contig, b.lo, b.hi, span[0], span[1],
-                                                    params.reads, b.tandem, whole, bounds))
+                                                    params.reads, b.tandem, whole, bounds,
+                                                    edge))
                 except Exception as e:  # e.g. a contig missing from the alignment
                     logger.warning(f"{name} {j.junction_id}: reads not used: {e}")
                     continue
