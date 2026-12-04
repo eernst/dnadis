@@ -352,6 +352,58 @@ def test_decide_same_genotype_contradiction_restores_the_misjoin():
     assert (jc.call, jc.action, jc.confidence) == ("misjoin", "break", "high")
 
 
+def test_same_genotype_contradiction_lacking_sequence_does_not_count():
+    # a same-genotype unit missing one copy of a duplication: one flank matches
+    # another copy and continues; its contig on the other side starts where the
+    # missing copy ends, past where the other sisters' right chains start
+    def units(left, right, x_left=2_941_000, x_right=2_959_000, n_carry=3):
+        us = _units_sg([("carries_same_genotype", True)] * n_carry + [("contradicts", True)]
+                       + [("contradicts", False)] * 6)
+        u = us[n_carry]
+        u.left_continues, u.right_continues = left, right
+        u.x_left, u.x_right = x_left, x_right
+        return us
+    p = idf.IdentifyParams()
+    jc = idf.decide("asm", _junction(), units(True, False, x_right=3_100_000), p, [])
+    assert (jc.call, jc.action) == ("genotype_specific", "review")
+    assert "same_genotype_lacks_sequence" in jc.flags
+    assert "not counted" in idf._evidence_text(jc)
+    jc = idf.decide("asm", _junction(), units(False, True, x_left=2_800_000), p, [])
+    assert jc.call == "genotype_specific"
+    # no right contig at all, while the other sisters have one
+    jc = idf.decide("asm", _junction(), units(True, False, x_right=None), p, [])
+    assert jc.call == "genotype_specific"
+    # stopping where the other sisters stop (a chromosome end, a repeat break)
+    for left, right in [(True, False), (False, True), (True, True)]:
+        jc = idf.decide("asm", _junction(), units(left, right), p, [])
+        assert (jc.call, jc.action) == ("misjoin", "break")
+        assert "same_genotype_lacks_sequence" not in jc.flags
+    # within min_extend of the others
+    jc = idf.decide("asm", _junction(), units(True, False, x_right=2_990_000), p, [])
+    assert jc.call == "misjoin"
+    # one stray source starting its right chain early does not set the reach
+    us = units(True, False, x_right=3_000_000)
+    us[4].x_right = 2_945_000
+    assert idf.decide("asm", _junction(), us, p, []).call == "misjoin"
+    # with too few same-genotype carriers the unit still counts as a contradiction
+    jc = idf.decide("asm", _junction(), units(True, False, x_right=3_100_000, n_carry=1), p, [])
+    assert (jc.call, jc.action) == ("misjoin", "break")
+    assert jc.units and sum(u.status == "contradicts" for u in jc.units) == 7
+
+
+def test_same_genotype_lacking_sequence_needs_other_sisters():
+    us = _units_sg([("carries_same_genotype", True)] * 3 + [("contradicts", True)]
+                   + [("ends", True)] + [("contradicts", False)] * 2)
+    us[3].right_continues, us[3].x_right = False, 3_100_000
+    for u in us[5:]:
+        u.x_left = u.x_right = None
+    jc = idf.decide("asm", _junction(), us, idf.IdentifyParams(), [])
+    # the other stopping units are same-genotype or have no chains: nothing
+    # to compare with, so the contradiction counts
+    assert jc.call != "genotype_specific"
+    assert "same_genotype_lacks_sequence" not in jc.flags
+
+
 def test_decide_units_that_end_lower_confidence():
     p = idf.IdentifyParams()
     jc = idf.decide("asm", _junction(), _units(["contradicts"] * 9 + ["ends"]), p, [])
