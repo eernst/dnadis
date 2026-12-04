@@ -104,7 +104,9 @@ def _identify_parser(sub) -> None:
                         "for the unit to count")
     g.add_argument("--min-genotype-carriers", type=int, default=d.min_genotype_carriers,
                    help="same-genotype carriers (with no same-genotype contradiction) that "
-                        "make a join genotype_specific instead of a misjoin")
+                        "make a join genotype_specific instead of a misjoin; a same-genotype "
+                        "unit continuing past one flank only, whose other side stops short "
+                        "of the other sisters' chains, does not contradict")
     g.add_argument("--min-side-density", type=float, default=d.min_side_density,
                    help="a junction whose two sides are both aligned over less than this "
                         "fraction of their extent is reviewed, not broken")

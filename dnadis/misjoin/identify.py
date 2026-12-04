@@ -36,11 +36,13 @@ Calls (``call`` column) and the default ``action``:
     (built from the same reads, or one derived from another's contigs), but
     when all of them agree the join may be a structural variant of that
     genotype; when one of them contradicts it, it is called on the
-    contradicting units as usual.  A same-genotype unit contradicts only
-    when its contigs hold other sequence beyond both flanks: one that did
-    not assemble a copy of a duplicated segment matches a flank to another
-    copy, and its contig on the other side starts where the missing copy
-    ends.  The primary and haplotype contigs of one hifiasm run are not
+    contradicting units as usual.  A same-genotype unit whose contigs
+    hold other sequence beyond one flank only does not contradict when its
+    chain on the other side stops ``min_extend`` or more short of the
+    closest other sisters' (flag ``same_genotype_lacks_sequence``): one that
+    did not assemble a copy of a duplicated segment matches a flank to
+    another copy, and its contig on the other side starts where the missing
+    copy ends.  The primary and haplotype contigs of one hifiasm run are not
     sisters of each other (``derived``).
 ``unresolved`` (review)
     Sisters neither carry nor contradict the join often enough.
@@ -186,17 +188,47 @@ def _votes(units: Sequence[sis.UnitEvidence]) -> int:
     return len({u.source or u.unit for u in units})
 
 
+def _lacks_sequence(
+    u: sis.UnitEvidence, units: Sequence[sis.UnitEvidence], p: sis.SisterParams,
+) -> bool:
+    """A same-genotype unit that continues past one flank only and whose
+    chain on the other side stops ``min_extend`` or more short of where the
+    closest other sisters' chains reach (one stray source dropped).  A unit
+    that did not assemble one copy of a duplicated segment matches a flank
+    to another copy, which continues into other sequence, while its contig
+    on the other side starts where the missing copy ends: it lacks that
+    sequence rather than contradicting the join.  A unit whose contig stops
+    where the other sisters' do (a chromosome end, a break in a repeat)
+    still contradicts.  Without other stopping sisters it contradicts."""
+    if not u.same_genotype or u.left_continues == u.right_continues:
+        return False
+    attr, largest = ("x_left", True) if u.right_continues else ("x_right", False)
+    others = [o for o in sis.closest_stops(units, attr, p.close_identity_delta)
+              if not o.same_genotype]
+    per: Dict[str, int] = {}
+    for o in others:
+        v = getattr(o, attr)
+        k = o.source or o.unit
+        per[k] = v if k not in per else (max(per[k], v) if largest else min(per[k], v))
+    reach = sis._robust(per, largest)
+    if reach is None:
+        return False
+    mine = getattr(u, attr)
+    if mine is None:
+        return True
+    short = reach - mine if largest else mine - reach
+    return short >= p.min_extend
+
+
 def _same_genotype_contradictions(
-    contra: Sequence[sis.UnitEvidence],
-) -> List[sis.UnitEvidence]:
-    """Same-genotype contradicting units whose contigs hold other sequence
-    beyond both flanks.  A unit that did not assemble one copy of a
-    duplicated segment matches a flank to another copy, which continues
-    into other sequence, while its contig on the other side starts where
-    the missing copy ends: it lacks the segment rather than contradicting
-    the join."""
-    return [u for u in contra
-            if u.same_genotype and u.left_continues and u.right_continues]
+    contra: Sequence[sis.UnitEvidence], units: Sequence[sis.UnitEvidence],
+    p: sis.SisterParams,
+) -> Tuple[List[sis.UnitEvidence], List[sis.UnitEvidence]]:
+    """Same-genotype contradicting units split into those that count and
+    those that lack sequence the other sisters hold (``_lacks_sequence``)."""
+    same = [u for u in contra if u.same_genotype]
+    lacking = [u for u in same if _lacks_sequence(u, units, p)]
+    return [u for u in same if all(u is not x for x in lacking)], lacking
 
 
 def locate_breaks(
@@ -328,7 +360,7 @@ def decide(
     ends = _status(units, "ends")
     present = [u for u in units if u.status != "absent"]
     same_carry = _status(units, "carries_same_genotype")
-    same_contra = _same_genotype_contradictions(contra)
+    same_contra, lacking = _same_genotype_contradictions(contra, units, p.sisters)
     breaks, core, copies = place_breaks(j, units, repeats, shared, gaps, p)
 
     if carry:
@@ -350,6 +382,8 @@ def decide(
     else:
         call, action, confidence = "unresolved", "review", "low"
     jc = JunctionCall(asm, j, call, action, confidence, breaks, units, core, copies)
+    if lacking:
+        jc.flags.append("same_genotype_lacks_sequence")
     if is_homeolog_switch(j):
         jc.flags.append("homeolog_switch")
     if sis.nested(j):
@@ -538,6 +572,9 @@ def _evidence_text(jc: JunctionCall) -> str:
         )
     else:
         parts.append("reference only")
+    if "same_genotype_lacks_sequence" in jc.flags:
+        parts.append("a same-genotype contradiction not counted: one side stops short "
+                     "of the other sisters' chains")
     if jc.core:
         kind, lo, hi = jc.core
         what = {"shared": "shared by both sides", "gap": "between the sides",
