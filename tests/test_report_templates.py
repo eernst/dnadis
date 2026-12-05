@@ -321,3 +321,91 @@ cat("OK\\n")
                           timeout=300)
     assert proc.returncode == 0, proc.stderr[-2000:]
     assert "OK" in proc.stdout
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_chrom_sort_key_places_sex_chromosomes_after_autosomes():
+    """Sex chromosomes sort after the numbered ones (not as NA, which dropped
+    them from the plots); in a chrII-style reference chrV and chrX are
+    chromosome numbers and sort with the other names."""
+    script = f"""
+suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
+ids <- c("chr10", "chrY", "chr2", "chrX", "chrUn_a", "chr1")
+cat(ids[order(chrom_sort_key(ids))], "\\n")
+cat(chrom_axis_label(c("chrX", "chr1")), "\\n")
+roman <- c("chrX", "chrII", "chrV", "chrI")
+cat(roman[order(chrom_sort_key(roman))], "\\n")
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert lines[0].split() == ["chr1", "chr2", "chr10", "chrX", "chrY", "chrUn_a"]
+    assert lines[1].split() == ["X", "1"]
+    assert lines[2].split() == ["chrI", "chrII", "chrV", "chrX"]
+
+
+@pytest.mark.parametrize("template", ["assembly_report.tmpl.Rmd", "comparison_report.tmpl.Rmd"])
+def test_templates_order_chromosomes_with_chrom_sort_key(template):
+    """Chromosome order comes from chrom_sort_key(), not from the digits in a
+    name: names without digits (chrX, chrY) got NA there and were dropped
+    from plots or labelled NA."""
+    text = (REPORTS_DIR / template).read_text()
+    digit_keys = re.findall(
+        r"str_extract\((?:ref_id|chrom_id|assigned_ref_id|assigned_chrom_id|unique_chroms|chrom_label)"
+        r",\s*\"\\\\d\+\"\)", text)
+    assert not digit_keys
+    assert "as.numeric(chrom_label)" not in text
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_sex_chromosomes_form_their_own_group_beside_subgenomes():
+    """In a reference with subgenomes, chrX/chrY (no subgenome) form one
+    group named by their letters, coloured, after the subgenomes; organelles
+    get none."""
+    script = f"""
+suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
+rl <- tibble::tibble(
+  ref_id = c("chr1A", "chr1B", "chrX", "chrY", "chrM"),
+  chrom_id = c("chr1", "chr1", "chrX", "chrY", "chrM"),
+  subgenome = c("A", "B", NA, NA, NA),
+  kind = c("nuclear", "nuclear", "nuclear", "nuclear", "organelle"))
+sg <- setup_subgenomes(rl)
+cat(sg$ref_sg_group, "\\n")
+cat(sg$sg_group_levels, "\\n")
+cat(!is.na(sg$sg_cols_dark[["XY"]]), "\\n")
+cat(sg_group_title(c("A", "XY", "Other"), sg$sg_levels), sep = "|")
+cat("\\n")
+rl1 <- rl[c(1, 3, 5), ]
+cat(setup_subgenomes(rl1)$ref_sg_group, "\\n")
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert lines[0].split() == ["A", "B", "XY", "XY", "NA"]
+    assert lines[1].split() == ["A", "B", "XY"]
+    assert lines[2].strip() == "TRUE"
+    assert lines[3] == "Subgenome A|Sex chromosomes (XY)|Other chromosomes"
+    # One subgenome only: no subgenome layout, every sequence in one group
+    assert lines[4].split() == ["G", "G", "G"]
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_organelle_ref_ids_include_species_tagged_organelles():
+    """Organelle sequences come from `kind`, so species-tagged ones (chrC_P)
+    are found; older tables without `kind` fall back to the plain names."""
+    script = f"""
+suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
+rl <- tibble::tibble(
+  ref_id = c("chr1A", "chrC_P", "chrM_P", "chrX", "chrM"),
+  kind = c("nuclear", "organelle", "organelle", "nuclear", "organelle"))
+cat(organelle_ref_ids(rl), "\\n")
+cat(organelle_ref_ids(rl[, "ref_id"]), "\\n")
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert lines[0].split() == ["chrC_P", "chrM_P", "chrM"]
+    assert lines[1].split() == ["chrM"]
