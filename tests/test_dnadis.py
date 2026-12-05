@@ -1,3 +1,5 @@
+import json
+import os
 import re
 import textwrap
 from pathlib import Path
@@ -642,6 +644,35 @@ def test_reference_telomeres_streams_ends_and_caches(tmp_path, caplog):
     with caplog.at_level("INFO"):
         reference_telomeres(fasta, cache, motif="TTAGGG", window_size=1000)
     assert "Reusing" not in caplog.text
+
+    def reused():
+        caplog.clear()
+        with caplog.at_level("INFO"):
+            out = reference_telomeres(fasta, cache, motif="TTTAGGG", window_size=1000)
+        assert out == calls
+        return "Reusing cached reference telomere calls" in caplog.text
+
+    assert not reused()  # settings changed back: recomputed
+    assert reused()
+    # A changed reference file is scanned again
+    st = fasta.stat()
+    os.utime(fasta, (st.st_atime, st.st_mtime + 10))
+    assert not reused()
+    assert reused()
+    # A cache cut short is not trusted
+    lines = cache.read_text().splitlines(keepends=True)
+    cache.write_text("".join(lines[:-1]))
+    assert not reused()
+    assert reused()
+    # A record without the rules version (older dnadis) is not trusted
+    meta = Path(str(cache) + ".json")
+    rec = json.loads(meta.read_text())
+    del rec["rules_version"]
+    meta.write_text(json.dumps(rec))
+    assert not reused()
+
+    with pytest.raises(ValueError):
+        reference_telomeres(fasta, cache, window_size=0)
 
 
 # ----------------------------

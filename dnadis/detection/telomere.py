@@ -35,6 +35,9 @@ logger = get_logger("telomere")
 
 # Default telomere motifs
 DEFAULT_TELOMERE_MOTIF = "TTTAGGG"  # Plant telomere (forward strand)
+# Version of the telomere calling rules, recorded with cached reference calls;
+# bump it when detect_telomeres_single() changes what it calls.
+TELOMERE_RULES_VERSION = 1
 VERTEBRATE_TELOMERE_MOTIF = "TTAGGG"  # Vertebrate telomere
 
 
@@ -261,11 +264,14 @@ def _fasta_ends(fasta_path: Path, window_size: int) -> Iterator[Tuple[str, str]]
     name: Optional[str] = None
     head: List[str] = []
     head_len = 0
-    tail = ""  # sequence after the head; kept to at least its last window
+    # Sequence after the head, kept to at least its last window: lines are
+    # collected and trimmed once they hold more than two windows.
+    tail: List[str] = []
+    tail_len = 0
     for_head = True
 
     def _ends() -> str:
-        return "".join(head) + tail[-window_size:]
+        return "".join(head) + "".join(tail)[-window_size:]
 
     with open_maybe_gzip(fasta_path, "rt") as fh:
         for line in fh:
@@ -274,7 +280,7 @@ def _fasta_ends(fasta_path: Path, window_size: int) -> Iterator[Tuple[str, str]]
                     yield name, _ends()
                 fields = line[1:].split()
                 name = fields[0] if fields else ""
-                head, head_len, tail, for_head = [], 0, "", True
+                head, head_len, tail, tail_len, for_head = [], 0, [], 0, True
                 continue
             seq = line.strip()
             if not seq:
@@ -287,9 +293,12 @@ def _fasta_ends(fasta_path: Path, window_size: int) -> Iterator[Tuple[str, str]]
                 if head_len < window_size:
                     continue
                 for_head = False
-            tail += seq
-            if len(tail) > 2 * window_size:
-                tail = tail[-window_size:]
+            if seq:
+                tail.append(seq)
+                tail_len += len(seq)
+            if tail_len > 2 * window_size:
+                kept = "".join(tail)[-window_size:]
+                tail, tail_len = [kept], len(kept)
     if name is not None:
         yield name, _ends()
 
@@ -307,8 +316,11 @@ def reference_telomeres(
     Same rules as the contig calls (detect_telomeres_single()), so the
     reference pills of the synteny plot can show them beside the contigs'.
     Results are cached in *cache_tsv* with a metadata JSON beside it and
-    reused while the reference file and the parameters are unchanged.
+    reused while the reference file, the parameters and the calling rules
+    (TELOMERE_RULES_VERSION) are unchanged.
     """
+    if window_size < 1:
+        raise ValueError(f"telomere window must be at least 1 bp, got {window_size}")
     meta_path = Path(str(cache_tsv) + ".json")
     ref_resolved = Path(ref_fasta).resolve()
     try:
@@ -324,12 +336,14 @@ def reference_telomeres(
         "window_size": window_size,
         "min_repeats": min_repeats,
         "min_bp": min_bp,
+        "rules_version": TELOMERE_RULES_VERSION,
     }
     if cache_tsv.exists() and meta_path.exists():
         try:
             cached = json.loads(meta_path.read_text())
         except (OSError, json.JSONDecodeError):
             cached = None
+        n_cached = cached.pop("n_seqs", None) if isinstance(cached, dict) else None
         if cached == metadata:
             calls: Dict[str, Tuple[bool, bool]] = {}
             with cache_tsv.open() as fh:
@@ -338,8 +352,10 @@ def reference_telomeres(
                     parts = line.rstrip("\n").split("\t")
                     if len(parts) == 3:
                         calls[parts[0]] = (parts[1] == "yes", parts[2] == "yes")
-            logger.info(f"Reusing cached reference telomere calls: {cache_tsv}")
-            return calls
+            if len(calls) == n_cached:
+                logger.info(f"Reusing cached reference telomere calls: {cache_tsv}")
+                return calls
+            logger.info(f"Reference telomere cache incomplete, recomputing: {cache_tsv}")
 
     calls = {}
     for name, ends in _fasta_ends(Path(ref_fasta), window_size):
@@ -353,11 +369,20 @@ def reference_telomeres(
         f"Reference telomeres: {n_both}/{len(calls)} sequences with both ends "
         f"(motif={motif})"
     )
+    if calls and not any(a or b for a, b in calls.values()):
+        logger.warning(
+            f"No reference sequence end has {motif} telomere repeats; reference "
+            "pills will be drawn without telomeres. If the reference species uses "
+            "another repeat than --telomere-motif, its telomeres are not detected."
+        )
+    # Drop the old record first, so an interrupted write leaves no record
+    # that would validate the new calls under the old settings
+    meta_path.unlink(missing_ok=True)
     tmp = Path(str(cache_tsv) + ".tmp")
     with tmp.open("w") as out:
         out.write("seqid\thas_5p_telomere\thas_3p_telomere\n")
         for name, (t5, t3) in calls.items():
             out.write(f"{name}\t{'yes' if t5 else 'no'}\t{'yes' if t3 else 'no'}\n")
     tmp.replace(cache_tsv)
-    meta_path.write_text(json.dumps(metadata, indent=2))
+    meta_path.write_text(json.dumps({**metadata, "n_seqs": len(calls)}, indent=2))
     return calls
