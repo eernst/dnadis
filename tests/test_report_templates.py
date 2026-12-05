@@ -391,6 +391,7 @@ cat(setup_subgenomes(rl1)$ref_sg_group, "\\n")
     assert lines[4].split() == ["G", "G", "G"]
 
 
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
 def test_organelle_ref_ids_include_species_tagged_organelles():
     """Organelle sequences come from `kind`, so species-tagged ones (chrC_P)
     are found; older tables without `kind` fall back to the plain names."""
