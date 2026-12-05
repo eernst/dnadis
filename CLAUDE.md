@@ -155,6 +155,7 @@ dnadis/
 1. **Reference Preparation** (`cli.py:prepare_reference()` → `ReferenceContext`)
    - Build reference ID maps (handles polyploid naming like chr1A/chr1B)
    - Compute reference GC baseline
+   - Call telomeres at reference sequence ends (`telomere.py:reference_telomeres()`, unless `--skip-telomeres`; cached in `reference.ref_telomeres.tsv` with a `.json` record of the reference file, `--telomere-*` settings and `TELOMERE_RULES_VERSION`, which must be bumped when the calling rules change) → `ref_lengths.tsv` `has_5p_telomere`/`has_3p_telomere`
    - Prepare organelle references (chrC/chrM)
    - Prepare rDNA reference
    - Compute `chr_like_minlen`
@@ -361,7 +362,7 @@ All external tools are called via subprocess with proper error handling. Use `ut
 - `*.evidence_summary.tsv` - Synteny evidence per contig × reference
 - `*.segments.tsv` - Individual synteny segments from chain parsing
 - `*.macro_blocks.tsv` - Aggregated synteny macro-blocks
-- `*.ref_lengths.tsv` - Reference chromosome lengths
+- `*.ref_lengths.tsv` - Reference chromosome lengths, kind and telomere calls at each end (cached in `reference.ref_telomeres.tsv`; drawn as rounded reference pill ends in the comparison synteny plot)
 - `*.cobionts.tsv` - Detailed cobiont summary with taxonomic lineage (if cobionts detected)
 - `*.rdna_annotations.tsv` - rRNA sub-feature annotations in TSV format (produced by default; skip with `--skip-rdna-consensus`)
 - `*.rdna_arrays.tsv` - rDNA array locations per contig (produced by default when arrays are detected; skip with `--skip-rdna-consensus`)
@@ -380,6 +381,7 @@ All external tools are called via subprocess with proper error handling. Use `ut
     reference.ref_lengths.tsv
     reference.ref_proteins.fa           # protein mode
     reference.ref_gff3.filtered.gff3    # if GFF3 provided
+    reference.ref_telomeres.tsv(.json)  # cached reference telomere calls
   {assembly_name}/
     {assembly_name}.contig_summary.tsv
     {assembly_name}.chrs.fasta.gz
