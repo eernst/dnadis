@@ -91,6 +91,17 @@ if ("kind" %in% names(ref_lengths)) {
   ref_lengths <- ref_lengths %>% filter(kind != "other")
 }
 list2env(setup_subgenomes(ref_lengths), envir = environment())
+# Display group of each reference chromosome: its subgenome, or the group of
+# chromosomes without one (sex chromosomes) in a reference with subgenomes
+ref_lengths$sg_group <- ref_sg_group
+sg_group_order <- function(g) match(g, sg_group_levels)
+# Group of the contigs assigned to each reference: contigs on a chromosome
+# without a subgenome have no assigned_subgenome
+contig_sg_group <- function(assigned_subgenome, assigned_ref_id) {
+  ref_grp <- setNames(ref_lengths$sg_group, ref_lengths$ref_id)[as.character(assigned_ref_id)]
+  ifelse(is.na(assigned_subgenome) | assigned_subgenome == "NA",
+         coalesce(unname(ref_grp), "Other"), assigned_subgenome)
+}
 
 # ---------------------------------------------------------------------------
 # Load data
@@ -1020,9 +1031,9 @@ if (has_any_chrom) {
     filter(!ref_id %in% organelle_ids) %>%
     mutate(
       chrom_num = chrom_sort_key(ref_id),
-      sg = if (has_subgenomes) subgenome else "G"
+      sg = sg_group
     ) %>%
-    arrange(sg, chrom_num) %>%
+    arrange(sg_group_order(sg), chrom_num) %>%
     pull(ref_id)
 
   hm_data <- compl_df %>%
@@ -1038,8 +1049,8 @@ if (has_any_chrom) {
 
   # Join subgenome info from ref_lengths
   hm_data <- hm_data %>%
-    left_join(ref_lengths %>% select(ref_id, subgenome), by = "ref_id") %>%
-    mutate(sg = if (has_subgenomes) subgenome else "G")
+    left_join(ref_lengths %>% select(ref_id, subgenome, sg_group), by = "ref_id") %>%
+    mutate(sg = sg_group)
 
   # --- Compute per-cell fill color using per-subgenome gradient ---
   # For each subgenome, gradient from white (0%) to dark subgenome color (100%)
@@ -1127,9 +1138,9 @@ if (has_any_chrom) {
     filter(!ref_id %in% organelle_ids) %>%
     mutate(
       chrom_num = chrom_sort_key(ref_id),
-      sg = if (has_subgenomes) subgenome else "G"
+      sg = sg_group
     ) %>%
-    arrange(sg, chrom_num)
+    arrange(sg_group_order(sg), chrom_num)
   sg_groups   <- unique(ref_layout$sg)
   n_sg_groups <- length(sg_groups)
 
@@ -1335,7 +1346,7 @@ if (has_any_chrom) {
                    color = sg_line_df$color, linewidth = 0.5) +
       geom_text(data = sg_extent,
                 aes(x = x_mid, y = sg_label_y,
-                    label = paste0("Subgenome ", sg)),
+                    label = ifelse(sg %in% sg_levels, paste0("Subgenome ", sg), sg)),
                 size = base_font_pt / .pt, fontface = "bold",
                 family = base_family)
   }
@@ -1418,8 +1429,7 @@ scatter_df <- all_summary_df %>%
   )
 if (has_subgenomes && "assigned_subgenome" %in% names(scatter_df)) {
   scatter_df <- scatter_df %>%
-    mutate(sg = ifelse(is.na(assigned_subgenome) | assigned_subgenome == "NA",
-                       "Other", assigned_subgenome))
+    mutate(sg = contig_sg_group(assigned_subgenome, assigned_ref_id))
 } else {
   scatter_df$sg <- "All"
 }
@@ -1445,9 +1455,9 @@ organelle_ids <- ref_lengths %>%
 
 ctdf <- compl_df %>%
   filter(!ref_id %in% organelle_ids) %>%
-  left_join(ref_lengths %>% select(ref_id, chrom_id, subgenome), by = "ref_id") %>%
+  left_join(ref_lengths %>% select(ref_id, chrom_id, subgenome, sg_group), by = "ref_id") %>%
   mutate(
-    sg = if (has_subgenomes) subgenome else "G",
+    sg = factor(sg_group, levels = sg_group_levels),
     chrom_key = chrom_sort_key(chrom_id),
     chrom_num = chrom_axis_label(chrom_id),
     chrom_num = factor(chrom_num, levels = unique(chrom_num[order(chrom_key)])),
@@ -1612,14 +1622,14 @@ chrom_agg <- chrom_agg %>%
 
 # --- add subgenome + natural sort -----------------------------------------
 chrom_agg <- chrom_agg %>%
-  left_join(ref_lengths %>% select(ref_id, subgenome), by = "ref_id") %>%
+  left_join(ref_lengths %>% select(ref_id, subgenome, sg_group), by = "ref_id") %>%
   mutate(
-    sg = if (has_subgenomes) subgenome else "G",
+    sg = sg_group,
     chrom_num = chrom_sort_key(ref_id)
   ) %>%
-  arrange(sg, chrom_num)
+  arrange(sg_group_order(sg), chrom_num)
 
-chrom_sg_levels <- if (has_subgenomes) sort(unique(chrom_agg$sg)) else "G"
+chrom_sg_levels <- if (has_subgenomes) intersect(sg_group_levels, chrom_agg$sg) else "G"
 
 # --- gt table builder -----------------------------------------------------
 # sg_color drives the boxplot line/fill and the inline bars for chromosome-scale
@@ -1728,7 +1738,7 @@ for (sg_val in chrom_sg_levels) {
   sg_color <- sg_cols_dark[[sg_val]]
   if (is.null(sg_color) || is.na(sg_color)) sg_color <- oi[5]
   gt_out <- make_chrom_summary_gt(sg_df,
-    sprintf("Chromosome Summary — Subgenome %s", sg_val),
+    sprintf("Chromosome Summary — %s", sg_group_title(sg_val, sg_levels)),
     sg_color = sg_color)
   cat(as.character(as_raw_html(gt_out)))
   cat("\n")
@@ -1803,10 +1813,10 @@ if (has_any_chrom) {
   compl_tbl_base <- compl_df %>%
     mutate(best_ref_coverage = as.numeric(best_ref_coverage),
            mean_identity = as.numeric(mean_identity)) %>%
-    left_join(ref_lengths %>% select(ref_id, subgenome), by = "ref_id") %>%
+    left_join(ref_lengths %>% select(ref_id, subgenome, sg_group), by = "ref_id") %>%
     filter(!grepl("^chr[CM]$|^chrPt$|^chrMt$", ref_id)) %>%
     mutate(
-      sg = if (has_subgenomes) subgenome else "G",
+      sg = sg_group,
       chrom_num = chrom_sort_key(ref_id),
       `Assigned (Mb)` = round(total_assigned_bp / 1e6, 1),
       `Ref cov (%)` = ifelse(is.na(best_ref_coverage), "\u2014",
@@ -1816,10 +1826,10 @@ if (has_any_chrom) {
       `Chr-scale` = ifelse(is_chromosome_scale == "yes", "\u2713", ""),
       `Both telo` = ifelse(has_both_telomeres == "yes", "\u2713", "")
     ) %>%
-    arrange(sg, chrom_num) %>%
+    arrange(sg_group_order(sg), chrom_num) %>%
     mutate(ref_id = factor(ref_id, levels = unique(ref_id)))
 
-  compl_sg_levels <- if (has_subgenomes) sort(unique(compl_tbl_base$sg)) else "G"
+  compl_sg_levels <- if (has_subgenomes) intersect(sg_group_levels, compl_tbl_base$sg) else "G"
 
   make_compl_gt <- function(df, title) {
     df %>%
@@ -1852,10 +1862,10 @@ make_compl_gt(compl_tbl_base, "Chromosome Completeness by Reference")
 
 ```{r completeness_table_tabset, eval=(has_any_chrom && has_subgenomes && length(compl_sg_levels) >= 2), results='asis'}
 for (sg_val in compl_sg_levels) {
-  cat(sprintf("\n### Subgenome %s\n\n", sg_val))
+  cat(sprintf("\n### %s\n\n", sg_group_title(sg_val, sg_levels)))
   sg_df <- compl_tbl_base %>% filter(sg == sg_val)
   gt_out <- make_compl_gt(sg_df,
-    sprintf("Chromosome Completeness \u2014 Subgenome %s", sg_val))
+    sprintf("Chromosome Completeness \u2014 %s", sg_group_title(sg_val, sg_levels)))
   # Render gt to HTML and emit inline
   cat(as.character(as_raw_html(gt_out)))
   cat("\n\n")
@@ -1873,9 +1883,11 @@ has_named_subgenomes <- any(
   !is.na(ref_lengths$subgenome) & ref_lengths$subgenome != "NA"
 )
 if (has_named_subgenomes) {
-  n_subgenomes_pre <- ref_lengths %>%
-    filter(!is.na(subgenome) & subgenome != "NA") %>%
-    pull(subgenome) %>% unique() %>% length()
+  # One tab per subgenome, and one for the chromosomes without one (sex
+  # chromosomes)
+  named_sg_levels <- sort(unique(na.omit(setdiff(ref_lengths$subgenome, "NA"))))
+  synteny_sg_group <- ref_sg_groups(ref_lengths, named_sg_levels)
+  n_subgenomes_pre <- length(unique(na.omit(synteny_sg_group)))
 } else {
   n_subgenomes_pre <- 1
 }
@@ -2149,9 +2161,12 @@ lookup_ref_origin <- function(asm, ctg, q_start, q_end) {
 
 if (has_named_subgenomes) {
   nuc_ref <- ref_lengths %>%
-    filter(!is.na(subgenome) & subgenome != "NA") %>%
-    mutate(chrom_num = chrom_sort_key(chrom_id)) %>%
-    arrange(subgenome, chrom_num)
+    mutate(subgenome = synteny_sg_group) %>%
+    filter(!is.na(subgenome)) %>%
+    mutate(chrom_num = chrom_sort_key(chrom_id),
+           sg_rank = match(subgenome, c(named_sg_levels, setdiff(subgenome, named_sg_levels)))) %>%
+    arrange(sg_rank, chrom_num) %>%
+    select(-sg_rank)
 } else {
   macro_rids <- unique(per_asm_macro_df$ref_id)
   # Nuclear chromosomes only: organelles have their own section
@@ -2168,6 +2183,18 @@ if (has_named_subgenomes) {
 
 subgenome_order <- unique(nuc_ref$subgenome)
 n_subgenomes <- length(subgenome_order)
+
+# Pairwise blocks carry the subgenome of their reference-side contig, none
+# for a chromosome without one (chrX, chrY); give those rows their group's
+# tab so the ribbon filter below keeps them.
+if (has_named_subgenomes && !is.null(pairwise_macro_df)) {
+  lone_ref <- nuc_ref[!nuc_ref$subgenome %in% named_sg_levels, , drop = FALSE]
+  lone_grp_by_chrom <- setNames(lone_ref$subgenome, lone_ref$chrom_id)
+  pw_sg <- as.character(pairwise_macro_df$subgenome)
+  pairwise_macro_df$subgenome <- ifelse(
+    pw_sg %in% named_sg_levels, pw_sg,
+    unname(lone_grp_by_chrom[as.character(pairwise_macro_df$chrom_id)]))
+}
 
 # --- Determine assemblies per subgenome ---
 sg_assemblies <- list()
@@ -3066,7 +3093,7 @@ for (sg_i in seq_along(subgenome_order)) {
   # Emit tab header; Phylogenetics {.tabset} requires a level-2 heading
   # before any content so Synteny appears as its own tab alongside Tree.
   if (n_subgenomes > 1) {
-    cat(sprintf("\n## Synteny: Subgenome %s\n\n", sg))
+    cat(sprintf("\n## Synteny: %s\n\n", sg_group_title(sg, named_sg_levels)))
   } else if (sg_i == 1) {
     cat("\n## Synteny\n\n")
   }
@@ -3282,8 +3309,7 @@ chrom_df <- all_summary_df %>%
 # Join subgenome info
 if (has_subgenomes && "assigned_subgenome" %in% names(chrom_df)) {
   chrom_df <- chrom_df %>%
-    mutate(sg = ifelse(is.na(assigned_subgenome) | assigned_subgenome == "NA",
-                       "Other", assigned_subgenome))
+    mutate(sg = contig_sg_group(assigned_subgenome, assigned_ref_id))
 } else {
   chrom_df$sg <- "All"
 }
@@ -3497,8 +3523,7 @@ if (nrow(depth_df) > 0) {
   # Add subgenome info
   if (has_subgenomes && "assigned_subgenome" %in% names(depth_df)) {
     depth_df <- depth_df %>%
-      mutate(sg = ifelse(is.na(assigned_subgenome) | assigned_subgenome == "NA",
-                         "Other", assigned_subgenome))
+      mutate(sg = contig_sg_group(assigned_subgenome, assigned_ref_id))
   } else {
     depth_df$sg <- "All"
   }

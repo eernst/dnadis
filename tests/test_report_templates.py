@@ -356,3 +356,36 @@ def test_templates_order_chromosomes_with_chrom_sort_key(template):
         r",\s*\"\\\\d\+\"\)", text)
     assert not digit_keys
     assert "as.numeric(chrom_label)" not in text
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_sex_chromosomes_form_their_own_group_beside_subgenomes():
+    """In a reference with subgenomes, chrX/chrY (no subgenome) form one
+    group named by their letters, coloured, after the subgenomes; organelles
+    get none."""
+    script = f"""
+suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
+rl <- tibble::tibble(
+  ref_id = c("chr1A", "chr1B", "chrX", "chrY", "chrM"),
+  chrom_id = c("chr1", "chr1", "chrX", "chrY", "chrM"),
+  subgenome = c("A", "B", NA, NA, NA),
+  kind = c("nuclear", "nuclear", "nuclear", "nuclear", "organelle"))
+sg <- setup_subgenomes(rl)
+cat(sg$ref_sg_group, "\\n")
+cat(sg$sg_group_levels, "\\n")
+cat(!is.na(sg$sg_cols_dark[["XY"]]), "\\n")
+cat(sg_group_title(c("A", "XY", "Other"), sg$sg_levels), sep = "|")
+cat("\\n")
+rl1 <- rl[c(1, 3, 5), ]
+cat(setup_subgenomes(rl1)$ref_sg_group, "\\n")
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert lines[0].split() == ["A", "B", "XY", "XY", "NA"]
+    assert lines[1].split() == ["A", "B", "XY"]
+    assert lines[2].strip() == "TRUE"
+    assert lines[3] == "Subgenome A|Sex chromosomes (XY)|Other chromosomes"
+    # One subgenome only: no subgenome layout, every sequence in one group
+    assert lines[4].split() == ["G", "G", "G"]

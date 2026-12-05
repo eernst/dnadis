@@ -247,6 +247,17 @@ fmt_mb <- function(x) sprintf("%.1f", x / 1e6)
 # Reference chromosome order and labels
 # ---------------------------------------------------------------------------
 
+SEX_CHROM_LETTERS <- c("X", "Y", "Z", "W", "U", "V")
+
+# Sex-chromosome letter of each name (chrX -> "X"), NA for other names.
+sex_chrom_letter <- function(ids) {
+  ids <- as.character(ids)
+  has_chr <- grepl("^chr", ids, ignore.case = TRUE)
+  core <- toupper(sub("^chr_?", "", ids, ignore.case = TRUE))
+  roman_ref <- any(has_chr & grepl("^[IVXLC]{2,}$", core), na.rm = TRUE)
+  ifelse(has_chr & !roman_ref & core %in% SEX_CHROM_LETTERS, core, NA_character_)
+}
+
 # Sort key for reference chromosome names (ref_id or chrom_id): numbered
 # names (chr1, Chr01, chr1A) by their number, then the sex chromosomes
 # (chrX, chrY, chrZ, chrW, chrU, chrV, in that order), then all other names
@@ -256,13 +267,10 @@ fmt_mb <- function(x) sprintf("%.1f", x / 1e6)
 # with the other names.
 chrom_sort_key <- function(ids) {
   ids <- as.character(ids)
-  has_chr <- grepl("^chr", ids, ignore.case = TRUE)
-  core <- toupper(sub("^chr_?", "", ids, ignore.case = TRUE))
   key <- suppressWarnings(as.numeric(str_extract(ids, "\\d+")))
-  roman_ref <- any(has_chr & grepl("^[IVXLC]{2,}$", core), na.rm = TRUE)
-  sex_letters <- c("X", "Y", "Z", "W", "U", "V")
-  is_sex <- is.na(key) & has_chr & !roman_ref & core %in% sex_letters
-  key[is_sex] <- 1e6 + match(core[is_sex], sex_letters)
+  sex <- sex_chrom_letter(ids)
+  is_sex <- is.na(key) & !is.na(sex)
+  key[is_sex] <- 1e6 + match(sex[is_sex], SEX_CHROM_LETTERS)
   # Other names after all of these, by name (radix: the same order in
   # every locale)
   other <- is.na(key) & !is.na(ids)
@@ -467,6 +475,37 @@ chrom_state_labels <- c(
 # ---------------------------------------------------------------------------
 # Subgenome detection and color setup
 # ---------------------------------------------------------------------------
+# Group of each reference sequence in layouts that group chromosomes by
+# subgenome: its subgenome when it has one of sg_levels.  Nuclear
+# chromosomes without one (sex chromosomes, which split_chrom_subgenome()
+# gives no subgenome) share one group, named by their letters ("XY", "ZW"),
+# or "Other" when names other than sex chromosomes are among them.  NA for
+# organelles and other sequences.
+ref_sg_groups <- function(ref_lengths, sg_levels) {
+  sg <- as.character(ref_lengths$subgenome)
+  nuclear <- if ("kind" %in% names(ref_lengths)) {
+    ref_lengths$kind == "nuclear"
+  } else {
+    !grepl("^chr[CM]$|^chrPt$|^chrMt$", ref_lengths$ref_id)
+  }
+  grp <- ifelse(!is.na(sg) & sg %in% sg_levels, sg, NA_character_)
+  lone <- is.na(grp) & nuclear
+  if (any(lone)) {
+    sex <- sex_chrom_letter(ref_lengths$ref_id[lone])
+    grp[lone] <- if (all(!is.na(sex))) {
+      paste(SEX_CHROM_LETTERS[SEX_CHROM_LETTERS %in% sex], collapse = "")
+    } else "Other"
+  }
+  grp
+}
+
+# Title of a group from ref_sg_groups(): "Subgenome A", or for the group of
+# chromosomes without a subgenome "Sex chromosomes (XY)" / "Other chromosomes".
+sg_group_title <- function(g, sg_levels) {
+  ifelse(g %in% sg_levels, paste("Subgenome", g),
+         ifelse(g == "Other", "Other chromosomes", paste0("Sex chromosomes (", g, ")")))
+}
+
 setup_subgenomes <- function(ref_lengths) {
   sg_levels <- ref_lengths %>%
     distinct(subgenome) %>% pull(subgenome) %>% as.character()
@@ -482,10 +521,21 @@ setup_subgenomes <- function(ref_lengths) {
 
   sg_cols_dark  <- setNames(pal_sg_dark[seq_along(plot_levels)],  plot_levels)
   sg_cols_light <- setNames(pal_sg_light[seq_along(plot_levels)], plot_levels)
+  # Nuclear chromosomes without a subgenome (sex chromosomes) form one more
+  # group beside the subgenomes, drawn in grey.
+  ref_sg_group <- if (has_subgenomes) ref_sg_groups(ref_lengths, sg_levels)
+                  else rep("G", nrow(ref_lengths))
+  lone_groups <- setdiff(unique(na.omit(ref_sg_group)), plot_levels)
+  sg_group_levels <- c(plot_levels, lone_groups)
+  sg_cols_dark  <- c(sg_cols_dark,  setNames(rep("#7F7F7F", length(lone_groups)), lone_groups))
+  sg_cols_light <- c(sg_cols_light, setNames(rep(lighten("#7F7F7F", amount = 0.5),
+                                                 length(lone_groups)), lone_groups))
   col_dark  <- c(sg_cols_dark,  "NA" = pal_sg_dark[1])
   col_light <- c(sg_cols_light, "NA" = pal_sg_light[1])
 
   list(
+    ref_sg_group = ref_sg_group,
+    sg_group_levels = sg_group_levels,
     sg_levels = sg_levels,
     n_sg = n_sg,
     has_subgenomes = has_subgenomes,
