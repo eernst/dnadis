@@ -95,12 +95,14 @@ list2env(setup_subgenomes(ref_lengths), envir = environment())
 # chromosomes without one (sex chromosomes) in a reference with subgenomes
 ref_lengths$sg_group <- ref_sg_group
 sg_group_order <- function(g) match(g, sg_group_levels)
-# Group of the contigs assigned to each reference: contigs on a chromosome
-# without a subgenome have no assigned_subgenome
+# Group of the contigs assigned to each reference, in sg_group_levels order:
+# contigs on a chromosome without a subgenome have no assigned_subgenome, and
+# contigs on a reference sequence that is not plotted are "Unplaced"
 contig_sg_group <- function(assigned_subgenome, assigned_ref_id) {
   ref_grp <- setNames(ref_lengths$sg_group, ref_lengths$ref_id)[as.character(assigned_ref_id)]
-  ifelse(is.na(assigned_subgenome) | assigned_subgenome == "NA",
-         coalesce(unname(ref_grp), "Other"), assigned_subgenome)
+  g <- ifelse(is.na(assigned_subgenome) | assigned_subgenome == "NA",
+              coalesce(unname(ref_grp), "Unplaced"), assigned_subgenome)
+  factor(g, levels = unique(c(sg_group_levels, sort(unique(g)), "Unplaced")))
 }
 
 # ---------------------------------------------------------------------------
@@ -1023,8 +1025,7 @@ if (has_per_asm) {
 ```{r completeness_heatmap, fig.width=10, fig.height=max(3, n_asm * 0.35 + 2)}
 if (has_any_chrom) {
   # Exclude organelle chromosomes from the heatmap (they have their own section)
-  organelle_ids <- ref_lengths %>%
-    filter(grepl("^chr[CM]$|^chrPt$|^chrMt$", ref_id)) %>% pull(ref_id)
+  organelle_ids <- organelle_ref_ids(ref_lengths)
 
   # Natural sort reference chromosomes: strip "chr" prefix, sort by subgenome + number
   ref_order <- ref_lengths %>%
@@ -1336,6 +1337,14 @@ if (has_any_chrom) {
 
   # 4. Subgenome separator lines + labels (polyploid only)
   if (has_subgenomes && n_sg_groups >= 2) {
+    # The group of chromosomes without a subgenome comes last and holds few
+    # chromosomes: end its title at the group's right edge so it stays in the
+    # plot, running left over the gap
+    sg_extent <- sg_extent %>%
+      mutate(label = sg_group_title(sg, sg_levels),
+             lone = !sg %in% sg_levels,
+             label_x = ifelse(lone, x_max + 0.4, x_mid),
+             hjust = ifelse(lone, 1, 0.5))
     sg_line_df <- sg_extent %>%
       mutate(y = sep_line_y,
              color = unname(sg_cols_dark[sg]))
@@ -1345,8 +1354,7 @@ if (has_any_chrom) {
                        y = y, yend = y),
                    color = sg_line_df$color, linewidth = 0.5) +
       geom_text(data = sg_extent,
-                aes(x = x_mid, y = sg_label_y,
-                    label = ifelse(sg %in% sg_levels, paste0("Subgenome ", sg), sg)),
+                aes(x = label_x, y = sg_label_y, label = label, hjust = hjust),
                 size = base_font_pt / .pt, fontface = "bold",
                 family = base_family)
   }
@@ -1450,8 +1458,7 @@ cat('<p class="section-intro">Per-reference-chromosome <b>assembly state</b> acr
 ```
 
 ```{r contiguity_cmp_heatmap, eval=ct_has, fig.width=10, fig.height=max(3, n_asm * 0.34 + 2.4)}
-organelle_ids <- ref_lengths %>%
-  filter(grepl("^chr[CM]$|^chrPt$|^chrMt$", ref_id)) %>% pull(ref_id)
+organelle_ids <- organelle_ref_ids(ref_lengths)
 
 ctdf <- compl_df %>%
   filter(!ref_id %in% organelle_ids) %>%
@@ -1560,7 +1567,7 @@ gt_inline_value_bar <- function(value, max_val, color = oi[5],
 
 # --- aggregate completeness per ref_id ------------------------------------
 chrom_agg <- compl_df %>%
-  filter(!grepl("^chr[CM]$|^chrPt$|^chrMt$", ref_id)) %>%
+  filter(!ref_id %in% organelle_ref_ids(ref_lengths)) %>%
   group_by(ref_id) %>%
   summarise(
     ref_length     = first(ref_length),
@@ -1814,7 +1821,7 @@ if (has_any_chrom) {
     mutate(best_ref_coverage = as.numeric(best_ref_coverage),
            mean_identity = as.numeric(mean_identity)) %>%
     left_join(ref_lengths %>% select(ref_id, subgenome, sg_group), by = "ref_id") %>%
-    filter(!grepl("^chr[CM]$|^chrPt$|^chrMt$", ref_id)) %>%
+    filter(!ref_id %in% organelle_ref_ids(ref_lengths)) %>%
     mutate(
       sg = sg_group,
       chrom_num = chrom_sort_key(ref_id),
@@ -1887,6 +1894,11 @@ if (has_named_subgenomes) {
   # chromosomes)
   named_sg_levels <- sort(unique(na.omit(setdiff(ref_lengths$subgenome, "NA"))))
   synteny_sg_group <- ref_sg_groups(ref_lengths, named_sg_levels)
+  # With one subgenome the other sections show a single group; keep the
+  # chromosomes without one (chrX) in its tab
+  if (length(named_sg_levels) < 2) {
+    synteny_sg_group[!is.na(synteny_sg_group)] <- named_sg_levels[1]
+  }
   n_subgenomes_pre <- length(unique(na.omit(synteny_sg_group)))
 } else {
   n_subgenomes_pre <- 1
@@ -2188,7 +2200,8 @@ n_subgenomes <- length(subgenome_order)
 # for a chromosome without one (chrX, chrY); give those rows their group's
 # tab so the ribbon filter below keeps them.
 if (has_named_subgenomes && !is.null(pairwise_macro_df)) {
-  lone_ref <- nuc_ref[!nuc_ref$subgenome %in% named_sg_levels, , drop = FALSE]
+  own_sg <- ref_lengths$subgenome[match(nuc_ref$ref_id, ref_lengths$ref_id)]
+  lone_ref <- nuc_ref[!own_sg %in% named_sg_levels, , drop = FALSE]
   lone_grp_by_chrom <- setNames(lone_ref$subgenome, lone_ref$chrom_id)
   pw_sg <- as.character(pairwise_macro_df$subgenome)
   pairwise_macro_df$subgenome <- ifelse(

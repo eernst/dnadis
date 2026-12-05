@@ -389,3 +389,22 @@ cat(setup_subgenomes(rl1)$ref_sg_group, "\\n")
     assert lines[3] == "Subgenome A|Sex chromosomes (XY)|Other chromosomes"
     # One subgenome only: no subgenome layout, every sequence in one group
     assert lines[4].split() == ["G", "G", "G"]
+
+
+def test_organelle_ref_ids_include_species_tagged_organelles():
+    """Organelle sequences come from `kind`, so species-tagged ones (chrC_P)
+    are found; older tables without `kind` fall back to the plain names."""
+    script = f"""
+suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
+rl <- tibble::tibble(
+  ref_id = c("chr1A", "chrC_P", "chrM_P", "chrX", "chrM"),
+  kind = c("nuclear", "organelle", "organelle", "nuclear", "organelle"))
+cat(organelle_ref_ids(rl), "\\n")
+cat(organelle_ref_ids(rl[, "ref_id"]), "\\n")
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert lines[0].split() == ["chrC_P", "chrM_P", "chrM"]
+    assert lines[1].split() == ["chrM"]

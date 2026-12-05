@@ -68,7 +68,8 @@ lone_sg_group <- function(ids) {
 
 # For depth overview
 sg_colors <- if (n_sg > 0) setNames(pal_sg_dark[seq_len(n_sg)], sg_levels) else c("G" = oi[5])
-sg_colors <- c(sg_colors, "NA" = pal_sg_dark[1])
+sg_colors <- c(sg_colors, sg_cols_dark[setdiff(sg_group_levels, plot_levels)],
+               "NA" = pal_sg_dark[1])
 
 # ---------------------------------------------------------------------------
 # Unified-report-specific helpers
@@ -551,7 +552,8 @@ ct <- compute_chrom_contiguity(summary_df, ref_lengths, macro_ct, chr_like_minle
                             coalesce(if (has_subgenomes) lone_sg_group(ref_id) else NA_character_,
                                      "NA"),
                             subgenome),
-    subgenome_lab = factor(subgenome_lab, levels = unique(c(sg_group_levels, "NA"))),
+    subgenome_lab = factor(subgenome_lab,
+                           levels = unique(c(sg_group_levels, sort(unique(subgenome_lab)), "NA"))),
     state = factor(state, levels = chrom_state_levels),
     chrom_index = chrom_sort_key(chrom_id)
   ) %>%
@@ -1494,7 +1496,8 @@ ref_cov <- chr_df %>%
   summarise(n_contigs = n(), total_query_mb = sum(length / 1e6, na.rm = TRUE), .groups = "drop") %>%
   left_join(
     ref_lengths %>%
-      filter(!str_detect(ref_id, "^chr[CM]$|_random$")) %>%
+      filter(!ref_id %in% organelle_ref_ids(ref_lengths),
+             !str_detect(ref_id, "_random$")) %>%
       mutate(ref_length_mb = ref_len / 1e6) %>%
       select(ref_id, ref_length_mb),
     by = c("assigned_ref_id" = "ref_id")
@@ -1791,7 +1794,8 @@ if (nrow(df_chrom_depth) > 0) {
   df_chrom_depth <- df_chrom_depth %>%
     mutate(fill_category = if_else(
       !is.na(assigned_subgenome) & assigned_subgenome != "NA",
-      as.character(assigned_subgenome), "NA"),
+      as.character(assigned_subgenome),
+      coalesce(if (has_subgenomes) lone_sg_group(assigned_ref_id) else NA_character_, "NA")),
       tooltip = paste0("Contig: ", contig, "\nChromosome: ", chrom_label,
         "\nLength: ", sprintf("%.2f", length_mb), " Mbp",
         "\nMean depth: ", sprintf("%.1f", depth_mean), "x"))

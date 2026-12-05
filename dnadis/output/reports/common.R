@@ -499,6 +499,16 @@ ref_sg_groups <- function(ref_lengths, sg_levels) {
   grp
 }
 
+# Reference IDs of organelle sequences: `kind` "organelle" (which includes
+# species-tagged ones such as chrC_P), by name in older ref_lengths.tsv files.
+organelle_ref_ids <- function(ref_lengths) {
+  if ("kind" %in% names(ref_lengths)) {
+    ref_lengths$ref_id[ref_lengths$kind == "organelle"]
+  } else {
+    grep("^chr[CM]$|^chrPt$|^chrMt$", ref_lengths$ref_id, value = TRUE)
+  }
+}
+
 # Title of a group from ref_sg_groups(): "Subgenome A", or for the group of
 # chromosomes without a subgenome "Sex chromosomes (XY)" / "Other chromosomes".
 sg_group_title <- function(g, sg_levels) {
