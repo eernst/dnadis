@@ -289,12 +289,26 @@ def prepare_reference(args, ref_outprefix: Path) -> ReferenceContext:
         ref_gc_mean, ref_gc_std = None, None
         logger.warning("Could not compute reference GC baseline (no nuclear chromosomes found)")
 
+    # Telomere calls at reference sequence ends, for the reference pills of
+    # the comparison synteny plot (same rules and motif as the contig calls)
+    ref_telomeres = None
+    if not args.skip_telomeres:
+        from dnadis.detection.telomere import reference_telomeres
+        ref_telomeres = reference_telomeres(
+            ref,
+            Path(str(ref_outprefix) + ".ref_telomeres.tsv"),
+            motif=args.telomere_motif,
+            window_size=args.telomere_window,
+            min_repeats=args.telomere_min_repeats,
+            min_bp=args.telomere_min_bp,
+        )
     # Write reference lengths TSV
     # Rewritten every run (cheap; lengths are in hand) so its kind column
     # follows the current nuclear-chromosome patterns; kept when unchanged.
     ref_lengths_tsv = Path(str(ref_outprefix) + ".ref_lengths.tsv")
     ref_lengths_tmp = Path(str(ref_lengths_tsv) + ".tmp")
-    write_ref_lengths_tsv(ref_lengths_tmp, ref, lengths=ref_lengths_raw)
+    write_ref_lengths_tsv(ref_lengths_tmp, ref, lengths=ref_lengths_raw,
+                          telomeres=ref_telomeres)
     if replace_if_changed(ref_lengths_tmp, ref_lengths_tsv):
         logger.info(f"Wrote reference lengths: {ref_lengths_tsv}")
     else:
@@ -2583,7 +2597,7 @@ def main():
         help="Telomere repeat motif, either strand [TTTAGGG for plants, TTAGGG for vertebrates]",
     )
     fl_grp.add_argument(
-        "--telomere-window", type=int, default=10000,
+        "--telomere-window", type=_positive_int, default=10000,
         help="Window size at contig ends to search for telomeres [10000]",
     )
     fl_grp.add_argument(

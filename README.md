@@ -450,7 +450,7 @@ The output is `<assembly>.misjoins.tsv` in each assembly's folder (columns in `d
 | `*.evidence_summary.tsv` | Synteny evidence per contig × reference |
 | `*.segments.tsv` | Individual synteny segments |
 | `*.macro_blocks.tsv` | Aggregated synteny macro-blocks |
-| `*.ref_lengths.tsv` | Reference chromosome lengths |
+| `*.ref_lengths.tsv` | Reference chromosome lengths, kind, and telomeres at each end |
 | `*.cobionts.tsv` | Detailed cobiont summary with taxonomic lineage (if cobionts detected) |
 | `*.rdna_annotations.tsv` | rRNA sub-feature annotations in TSV format (produced by default; skip with `--skip-rdna-consensus`) |
 | `*.rdna_arrays.tsv` | rDNA array locations per contig (produced when arrays are detected; skip with `--skip-rdna-consensus`) |
@@ -520,7 +520,7 @@ Reference preparation runs first: read reference genome, compute GC statistics, 
 | 7 | **Debris classification** — reference-based debris detection for remaining contigs |
 | 8 | **Gene count statistics** — compute gene proportion metrics (if GFF3 provided) |
 | 9 | **Orientation determination** — determine strand for chromosome contigs based on synteny votes |
-| 10 | **Telomere detection** — scan contig ends for telomeric repeats (skip with `--skip-telomeres`) |
+| 10 | **Telomere detection** — scan contig ends for telomeric repeats; the reference sequence ends are scanned once during reference preparation (skip both with `--skip-telomeres`) |
 | 11 | **Classification** — assign all contigs to categories with confidence levels; rename contigs to reference-based names (e.g., `chr1A`, `chr1A_f1`, `contig_1`) |
 | 12 | **Rearrangement detection** — identify contigs with evidence from multiple reference chromosomes (protein mode: events of several genes; translocations and fusions with a homeolog partner `low`), and fissions: one reference chromosome held by complete chromosomes with telomeres at both ends |
 | 13 | **Read depth analysis** — align reads and compute per-contig depth metrics (optional, requires `--reads`) |
