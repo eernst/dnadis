@@ -24,7 +24,7 @@ params:
   # Version of the TSV columns and values this template reads.  Bump it when
   # the template starts to need columns or values that older dnadis runs did
   # not write; refresh_reports.py then refuses to re-render older outputs.
-  output_schema: 5
+  output_schema: 6
 output:
   html_document:
     self_contained: __SELF_CONTAINED__
@@ -100,6 +100,7 @@ compl_df <- read_dnadis_tsv(params$completeness_tsv)
 require_columns(comp_df, c("n_chr_t2t", "n_chr_gapped", "n_chr_split", "n_chr_multi_copy",
                            "n_chromosome_scale", "contig_n50", "n_gaps"),
                 "comparison_summary.tsv")
+require_columns(ref_lengths, c("has_5p_telomere", "has_3p_telomere"), "ref_lengths.tsv")
 require_columns(compl_df, c("n_contigs", "is_chromosome_scale", "has_both_telomeres",
                             "n_fragment", "n_copies", "state", "n_gaps"),
                 "chromosome_completeness.tsv")
@@ -2365,7 +2366,8 @@ build_synteny_plot <- function(sg) {
       contig = rid, contig_len = ref_len, reversed = FALSE,
       x_center = x_pos, x_left = x_pos - pill_w/2, x_right = x_pos + pill_w/2,
       y_center = y_ref, pill_width = pill_w,
-      cap_left = FALSE, cap_right = FALSE,
+      cap_left = isTRUE(ref_row$has_5p_telomere[1] == "yes"),
+      cap_right = isTRUE(ref_row$has_3p_telomere[1] == "yes"),
       tooltip = sprintf("Reference\n%s\n%.2f Mb", rid, ref_len / 1e6)
     )
 

@@ -361,7 +361,7 @@ All external tools are called via subprocess with proper error handling. Use `ut
 - `*.evidence_summary.tsv` - Synteny evidence per contig × reference
 - `*.segments.tsv` - Individual synteny segments from chain parsing
 - `*.macro_blocks.tsv` - Aggregated synteny macro-blocks
-- `*.ref_lengths.tsv` - Reference chromosome lengths
+- `*.ref_lengths.tsv` - Reference chromosome lengths, kind and telomere calls at each end (cached in `reference.ref_telomeres.tsv`; drawn as rounded reference pill ends in the comparison synteny plot)
 - `*.cobionts.tsv` - Detailed cobiont summary with taxonomic lineage (if cobionts detected)
 - `*.rdna_annotations.tsv` - rRNA sub-feature annotations in TSV format (produced by default; skip with `--skip-rdna-consensus`)
 - `*.rdna_arrays.tsv` - rDNA array locations per contig (produced by default when arrays are detected; skip with `--skip-rdna-consensus`)

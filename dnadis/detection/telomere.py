@@ -21,12 +21,14 @@ Detection algorithm:
 """
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from dnadis.models import TelomereResult
 from dnadis.utils.logging_config import get_logger
+from dnadis.utils.io_utils import open_maybe_gzip
 from dnadis.utils.sequence_utils import read_fasta_sequences, reverse_complement
 
 logger = get_logger("telomere")
@@ -249,3 +251,113 @@ def detect_telomeres(
         )
 
     return results
+
+
+def _fasta_ends(fasta_path: Path, window_size: int) -> Iterator[Tuple[str, str]]:
+    """Yield (name, ends) per sequence, streaming: *ends* is the whole
+    sequence when it is at most 2 * window_size long, else its first and last
+    window_size bases joined, which detect_telomeres_single() reads the same
+    way as the whole sequence."""
+    name: Optional[str] = None
+    head: List[str] = []
+    head_len = 0
+    tail = ""  # sequence after the head; kept to at least its last window
+    for_head = True
+
+    def _ends() -> str:
+        return "".join(head) + tail[-window_size:]
+
+    with open_maybe_gzip(fasta_path, "rt") as fh:
+        for line in fh:
+            if line.startswith(">"):
+                if name is not None:
+                    yield name, _ends()
+                fields = line[1:].split()
+                name = fields[0] if fields else ""
+                head, head_len, tail, for_head = [], 0, "", True
+                continue
+            seq = line.strip()
+            if not seq:
+                continue
+            if for_head:
+                need = window_size - head_len
+                head.append(seq[:need])
+                head_len += min(len(seq), need)
+                seq = seq[need:]
+                if head_len < window_size:
+                    continue
+                for_head = False
+            tail += seq
+            if len(tail) > 2 * window_size:
+                tail = tail[-window_size:]
+    if name is not None:
+        yield name, _ends()
+
+
+def reference_telomeres(
+    ref_fasta: Path,
+    cache_tsv: Path,
+    motif: str = DEFAULT_TELOMERE_MOTIF,
+    window_size: int = 10000,
+    min_repeats: int = 3,
+    min_bp: int = 200,
+) -> Dict[str, Tuple[bool, bool]]:
+    """Telomere calls (5', 3') at the ends of every reference sequence.
+
+    Same rules as the contig calls (detect_telomeres_single()), so the
+    reference pills of the synteny plot can show them beside the contigs'.
+    Results are cached in *cache_tsv* with a metadata JSON beside it and
+    reused while the reference file and the parameters are unchanged.
+    """
+    meta_path = Path(str(cache_tsv) + ".json")
+    ref_resolved = Path(ref_fasta).resolve()
+    try:
+        st = ref_resolved.stat()
+        ref_mtime, ref_size = st.st_mtime, st.st_size
+    except OSError:
+        ref_mtime, ref_size = 0, 0
+    metadata = {
+        "ref_path": str(ref_resolved),
+        "ref_mtime": ref_mtime,
+        "ref_size": ref_size,
+        "motif": motif,
+        "window_size": window_size,
+        "min_repeats": min_repeats,
+        "min_bp": min_bp,
+    }
+    if cache_tsv.exists() and meta_path.exists():
+        try:
+            cached = json.loads(meta_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            cached = None
+        if cached == metadata:
+            calls: Dict[str, Tuple[bool, bool]] = {}
+            with cache_tsv.open() as fh:
+                fh.readline()
+                for line in fh:
+                    parts = line.rstrip("\n").split("\t")
+                    if len(parts) == 3:
+                        calls[parts[0]] = (parts[1] == "yes", parts[2] == "yes")
+            logger.info(f"Reusing cached reference telomere calls: {cache_tsv}")
+            return calls
+
+    calls = {}
+    for name, ends in _fasta_ends(Path(ref_fasta), window_size):
+        r = detect_telomeres_single(
+            ends, motif=motif, window_size=window_size,
+            min_repeats=min_repeats, min_bp=min_bp,
+        )
+        calls[name] = (r.has_5p_telomere, r.has_3p_telomere)
+    n_both = sum(a and b for a, b in calls.values())
+    logger.info(
+        f"Reference telomeres: {n_both}/{len(calls)} sequences with both ends "
+        f"(motif={motif})"
+    )
+    tmp = Path(str(cache_tsv) + ".tmp")
+    with tmp.open("w") as out:
+        out.write("seqid\thas_5p_telomere\thas_3p_telomere\n")
+        for name, (t5, t3) in calls.items():
+            out.write(f"{name}\t{'yes' if t5 else 'no'}\t{'yes' if t3 else 'no'}\n")
+    tmp.replace(cache_tsv)
+    meta_path.write_text(json.dumps(metadata, indent=2))
+    return calls

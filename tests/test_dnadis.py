@@ -182,9 +182,17 @@ def test_read_fasta_lengths_and_ref_lengths_tsv(tmp_path):
     tsv_path = tmp_path / "ref_lengths.tsv"
     dnadis.write_ref_lengths_tsv(tsv_path, fasta_path)
     tsv = tsv_path.read_text().splitlines()
-    assert tsv[0].split("\t") == ["ref_id", "chrom_id", "subgenome", "ref_len", "kind"]
-    assert "chr1\tchr1\tNA\t10\tnuclear" in tsv
-    assert "chrC\tchrC\tNA\t4\torganelle" in tsv
+    assert tsv[0].split("\t") == ["ref_id", "chrom_id", "subgenome", "ref_len", "kind",
+                                  "has_5p_telomere", "has_3p_telomere"]
+    assert "chr1\tchr1\tNA\t10\tnuclear\tNA\tNA" in tsv
+    assert "chrC\tchrC\tNA\t4\torganelle\tNA\tNA" in tsv
+
+    dnadis.write_ref_lengths_tsv(tsv_path, fasta_path,
+                                 telomeres={"chr1": (True, False), "chr2": (False, False)})
+    tsv = tsv_path.read_text().splitlines()
+    assert "chr1\tchr1\tNA\t10\tnuclear\tyes\tno" in tsv
+    assert "chr2\tchr2\tNA\t6\tnuclear\tno\tno" in tsv
+    assert "chrM\tchrM\tNA\t5\torganelle\tNA\tNA" in tsv
 
 
 def test_ref_seq_kind():
@@ -594,6 +602,46 @@ def test_telomere_detection_ignores_short_runs():
     assert result.telomere_5p_bp == 21
     assert result.has_3p_telomere
     assert result.telomere_3p_bp == 2100
+
+
+def test_reference_telomeres_streams_ends_and_caches(tmp_path, caplog):
+    """Reference telomere calls read only the sequence ends, as the contig
+    calls do, and are reused while the reference and parameters are unchanged."""
+    from dnadis.detection.telomere import detect_telomeres_single, reference_telomeres
+
+    body = "ACGT" * 6000
+    seqs = {
+        # both ends, long enough that only the end windows are kept
+        "chr1": "CCCTAAA" * 100 + body + "TTTAGGG" * 100,
+        # 3' end only; a 5' array just beyond the window is not seen
+        "chr2": "ACGT" * 300 + "CCCTAAA" * 100 + body + "TTTAGGG" * 100,
+        # shorter than two windows
+        "chrM": "TTTAGGG" * 40 + "ACGT" * 50,
+    }
+    fasta = tmp_path / "ref.fa"
+    with fasta.open("w") as fh:
+        for name, seq in seqs.items():
+            fh.write(f">{name} description\n")
+            for i in range(0, len(seq), 61):
+                fh.write(seq[i:i + 61] + "\n")
+    cache = tmp_path / "ref.ref_telomeres.tsv"
+
+    calls = reference_telomeres(fasta, cache, motif="TTTAGGG", window_size=1000)
+    for name, seq in seqs.items():
+        r = detect_telomeres_single(seq, motif="TTTAGGG", window_size=1000)
+        assert calls[name] == (r.has_5p_telomere, r.has_3p_telomere)
+    assert calls["chr1"] == (True, True)
+    assert calls["chr2"] == (False, True)
+
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        assert reference_telomeres(fasta, cache, motif="TTTAGGG", window_size=1000) == calls
+    assert "Reusing cached reference telomere calls" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        reference_telomeres(fasta, cache, motif="TTAGGG", window_size=1000)
+    assert "Reusing" not in caplog.text
 
 
 # ----------------------------

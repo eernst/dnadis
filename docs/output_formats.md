@@ -453,8 +453,10 @@ Lengths of every sequence in the reference FASTA, with its chromosome ID, subgen
 | `subgenome` | string | Subgenome identifier or `NA` |
 | `ref_len` | integer | Sequence length in base pairs |
 | `kind` | string | `nuclear` (matches a nuclear-chromosome pattern: the built-in presets, which include chrX/Y/Z/W (and chrU/V when both are present), or `--ref-id-pattern`), `organelle` (a chrC/chrM alias), or `other` (unplaced scaffolds, unlocalized contigs and any other sequence) |
+| `has_5p_telomere` | string | `yes`/`no`: telomere repeats at the sequence's start, by the same rules and `--telomere-*` settings as the contig calls; `NA` with `--skip-telomeres` |
+| `has_3p_telomere` | string | `yes`/`no`: as above, at the sequence's end |
 
-Reports drop `other` sequences from the per-chromosome plots, and the per-chromosome states and `chromosome_completeness.tsv` cover `nuclear` sequences only. Alignments still run against the whole reference, so blocks on `other` sequences stay in `segments.tsv`, `macro_blocks.tsv` and the off-target blocks of the Chromosome Assignments plot. `ref_lengths.tsv` is rewritten on every run (and kept when unchanged), so `kind` follows the current patterns.
+Reports drop `other` sequences from the per-chromosome plots, and the per-chromosome states and `chromosome_completeness.tsv` cover `nuclear` sequences only. Alignments still run against the whole reference, so blocks on `other` sequences stay in `segments.tsv`, `macro_blocks.tsv` and the off-target blocks of the Chromosome Assignments plot. `ref_lengths.tsv` is rewritten on every run (and kept when unchanged), so `kind` follows the current patterns. The comparison report's synteny plot draws reference pills with a rounded end where the reference has a telomere, as it does for contigs. The calls are cached in `reference.ref_telomeres.tsv` (with a `.json` record of the reference file and settings) and recomputed when either changes.
 
 ---
 

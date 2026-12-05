@@ -292,9 +292,23 @@ def prepare_reference(args, ref_outprefix: Path) -> ReferenceContext:
     # Write reference lengths TSV
     # Rewritten every run (cheap; lengths are in hand) so its kind column
     # follows the current nuclear-chromosome patterns; kept when unchanged.
+    # Telomere calls at reference sequence ends, for the reference pills of
+    # the comparison synteny plot (same rules as the contig calls)
+    ref_telomeres = None
+    if not args.skip_telomeres:
+        from dnadis.detection.telomere import reference_telomeres
+        ref_telomeres = reference_telomeres(
+            ref,
+            Path(str(ref_outprefix) + ".ref_telomeres.tsv"),
+            motif=args.telomere_motif,
+            window_size=args.telomere_window,
+            min_repeats=args.telomere_min_repeats,
+            min_bp=args.telomere_min_bp,
+        )
     ref_lengths_tsv = Path(str(ref_outprefix) + ".ref_lengths.tsv")
     ref_lengths_tmp = Path(str(ref_lengths_tsv) + ".tmp")
-    write_ref_lengths_tsv(ref_lengths_tmp, ref, lengths=ref_lengths_raw)
+    write_ref_lengths_tsv(ref_lengths_tmp, ref, lengths=ref_lengths_raw,
+                          telomeres=ref_telomeres)
     if replace_if_changed(ref_lengths_tmp, ref_lengths_tsv):
         logger.info(f"Wrote reference lengths: {ref_lengths_tsv}")
     else:

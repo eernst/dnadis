@@ -483,16 +483,31 @@ def ref_seq_kind(ref_id: str) -> str:
 
 
 def write_ref_lengths_tsv(
-    ref_lengths_path: Path, ref_fasta: Path, lengths: Optional[Dict[str, int]] = None
+    ref_lengths_path: Path,
+    ref_fasta: Path,
+    lengths: Optional[Dict[str, int]] = None,
+    telomeres: Optional[Dict[str, Tuple[bool, bool]]] = None,
 ) -> None:
-    """Write ref_lengths.tsv; *lengths* (raw IDs) saves re-reading *ref_fasta*."""
+    """Write ref_lengths.tsv; *lengths* (raw IDs) saves re-reading *ref_fasta*.
+
+    *telomeres* maps raw IDs to (5', 3') telomere calls; without it
+    (--skip-telomeres) the telomere columns are NA.
+    """
     if lengths is None:
         lengths = read_fasta_lengths(ref_fasta)
+
+    def _yn(ref_id: str, end: int) -> str:
+        if telomeres is None or ref_id not in telomeres:
+            return "NA"
+        return "yes" if telomeres[ref_id][end] else "no"
+
     with ref_lengths_path.open("w") as out:
-        out.write("ref_id\tchrom_id\tsubgenome\tref_len\tkind\n")
+        out.write("ref_id\tchrom_id\tsubgenome\tref_len\tkind"
+                  "\thas_5p_telomere\thas_3p_telomere\n")
         for ref_id, L in sorted(lengths.items()):
             chrom_id, sub = split_chrom_subgenome(ref_id)
-            out.write(f"{ref_id}\t{chrom_id}\t{sub}\t{L}\t{ref_seq_kind(ref_id)}\n")
+            out.write(f"{ref_id}\t{chrom_id}\t{sub}\t{L}\t{ref_seq_kind(ref_id)}"
+                      f"\t{_yn(ref_id, 0)}\t{_yn(ref_id, 1)}\n")
 
 
 def parse_gff3_transcript_coords(
