@@ -1019,7 +1019,7 @@ if (has_any_chrom) {
   ref_order <- ref_lengths %>%
     filter(!ref_id %in% organelle_ids) %>%
     mutate(
-      chrom_num = as.numeric(str_extract(ref_id, "\\d+")),
+      chrom_num = chrom_sort_key(ref_id),
       sg = if (has_subgenomes) subgenome else "G"
     ) %>%
     arrange(sg, chrom_num) %>%
@@ -1126,7 +1126,7 @@ if (has_any_chrom) {
   ref_layout <- ref_lengths %>%
     filter(!ref_id %in% organelle_ids) %>%
     mutate(
-      chrom_num = as.numeric(str_extract(ref_id, "\\d+")),
+      chrom_num = chrom_sort_key(ref_id),
       sg = if (has_subgenomes) subgenome else "G"
     ) %>%
     arrange(sg, chrom_num)
@@ -1134,17 +1134,19 @@ if (has_any_chrom) {
   n_sg_groups <- length(sg_groups)
 
   x_positions <- tibble(ref_id = character(), x_center = numeric(),
-                         sg = character(), chrom_label = character())
+                         sg = character(), chrom_label = character(),
+                         stagger = logical())
   x_cursor <- 1.0
   for (sg_i in seq_along(sg_groups)) {
     sg_val  <- sg_groups[sg_i]
     sg_refs <- ref_layout %>% filter(sg == sg_val)
     for (j in seq_len(nrow(sg_refs))) {
       rid <- sg_refs$ref_id[j]
-      lbl <- str_replace(rid, "^chr", "")
-      if (has_subgenomes) lbl <- str_replace(lbl, "[A-Z]$", "")
+      lbl <- chrom_axis_label(if (has_subgenomes) sg_refs$chrom_id[j] else rid)
+      # Alternate labels between two rows so adjacent ones do not collide
       x_positions <- bind_rows(x_positions, tibble(
-        ref_id = rid, x_center = x_cursor, sg = sg_val, chrom_label = lbl
+        ref_id = rid, x_center = x_cursor, sg = sg_val, chrom_label = lbl,
+        stagger = j %% 2 == 0
       ))
       if (j < nrow(sg_refs)) x_cursor <- x_cursor + x_spacing
     }
@@ -1280,11 +1282,10 @@ if (has_any_chrom) {
     summarise(x_min = min(x_center), x_max = max(x_center),
               x_mid = mean(x_center), .groups = "drop")
   y_grid_top   <- min(y_positions$y_center) - 0.5
-  chr_label_y1 <- y_grid_top - 0.20   # odd-numbered chromosomes (closer to grid)
-  chr_label_y2 <- y_grid_top - 0.52   # even-numbered chromosomes (staggered up)
+  chr_label_y1 <- y_grid_top - 0.20   # 1st, 3rd, ... chromosome (closer to grid)
+  chr_label_y2 <- y_grid_top - 0.52   # 2nd, 4th, ... chromosome (staggered up)
   x_positions  <- x_positions %>%
-    mutate(label_y = ifelse(as.numeric(chrom_label) %% 2 == 0,
-                            chr_label_y2, chr_label_y1))
+    mutate(label_y = ifelse(stagger, chr_label_y2, chr_label_y1))
   sep_line_y   <- y_grid_top - 1.00
   sg_label_y   <- y_grid_top - 1.30
 
@@ -1444,11 +1445,12 @@ organelle_ids <- ref_lengths %>%
 
 ctdf <- compl_df %>%
   filter(!ref_id %in% organelle_ids) %>%
-  left_join(ref_lengths %>% select(ref_id, subgenome), by = "ref_id") %>%
+  left_join(ref_lengths %>% select(ref_id, chrom_id, subgenome), by = "ref_id") %>%
   mutate(
     sg = if (has_subgenomes) subgenome else "G",
-    chrom_num = as.integer(str_extract(ref_id, "\\d+")),
-    chrom_num = factor(chrom_num, levels = sort(unique(chrom_num))),
+    chrom_key = chrom_sort_key(chrom_id),
+    chrom_num = chrom_axis_label(chrom_id),
+    chrom_num = factor(chrom_num, levels = unique(chrom_num[order(chrom_key)])),
     assembly = factor(assembly, levels = rev(asm_names)),
     state = factor(state, levels = chrom_state_levels),
     tooltip = paste0(ref_id, " — ", assembly,
@@ -1613,7 +1615,7 @@ chrom_agg <- chrom_agg %>%
   left_join(ref_lengths %>% select(ref_id, subgenome), by = "ref_id") %>%
   mutate(
     sg = if (has_subgenomes) subgenome else "G",
-    chrom_num = as.numeric(str_extract(ref_id, "\\d+"))
+    chrom_num = chrom_sort_key(ref_id)
   ) %>%
   arrange(sg, chrom_num)
 
@@ -1805,7 +1807,7 @@ if (has_any_chrom) {
     filter(!grepl("^chr[CM]$|^chrPt$|^chrMt$", ref_id)) %>%
     mutate(
       sg = if (has_subgenomes) subgenome else "G",
-      chrom_num = as.numeric(str_extract(ref_id, "\\d+")),
+      chrom_num = chrom_sort_key(ref_id),
       `Assigned (Mb)` = round(total_assigned_bp / 1e6, 1),
       `Ref cov (%)` = ifelse(is.na(best_ref_coverage), "\u2014",
                              sprintf("%.1f", best_ref_coverage * 100)),
@@ -2148,15 +2150,18 @@ lookup_ref_origin <- function(asm, ctg, q_start, q_end) {
 if (has_named_subgenomes) {
   nuc_ref <- ref_lengths %>%
     filter(!is.na(subgenome) & subgenome != "NA") %>%
-    mutate(chrom_num = as.numeric(str_extract(chrom_id, "\\d+"))) %>%
+    mutate(chrom_num = chrom_sort_key(chrom_id)) %>%
     arrange(subgenome, chrom_num)
 } else {
   macro_rids <- unique(per_asm_macro_df$ref_id)
+  # Nuclear chromosomes only: organelles have their own section
   nuc_ref <- ref_lengths %>%
-    filter(ref_id %in% macro_rids) %>%
+    filter(ref_id %in% macro_rids,
+           if ("kind" %in% names(ref_lengths)) kind == "nuclear"
+           else !grepl("^chr[CM]$|^chrPt$|^chrMt$", ref_id)) %>%
     mutate(
       subgenome = "all",
-      chrom_num = as.numeric(str_extract(ref_id, "\\d+"))
+      chrom_num = chrom_sort_key(ref_id)
     ) %>%
     arrange(chrom_num)
 }
@@ -2176,7 +2181,7 @@ for (sg in subgenome_order) {
 
 # --- Chromosome color palette (by chrom_id, shared across subgenomes) ---
 unique_chroms <- unique(nuc_ref$chrom_id)
-unique_chroms <- unique_chroms[order(as.numeric(str_extract(unique_chroms, "\\d+")))]
+unique_chroms <- unique_chroms[order(chrom_sort_key(unique_chroms))]
 n_unique_chroms <- length(unique_chroms)
 if (n_unique_chroms <= 9) {
   chrom_pal <- setNames(oi[seq_len(n_unique_chroms)], unique_chroms)

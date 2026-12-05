@@ -244,6 +244,39 @@ gt_theme <- function(gt_obj) {
 fmt_mb <- function(x) sprintf("%.1f", x / 1e6)
 
 # ---------------------------------------------------------------------------
+# Reference chromosome order and labels
+# ---------------------------------------------------------------------------
+
+# Sort key for reference chromosome names (ref_id or chrom_id): numbered
+# names (chr1, Chr01, chr1A) by their number, then the sex chromosomes
+# (chrX, chrY, chrZ, chrW, chrU, chrV, in that order), then all other names
+# by name.  As in reference_utils.py:configure_sex_chromosomes(), a
+# reference with chr-prefixed Roman names of two or more letters (chrII) has
+# no sex chromosomes: chrV and chrX are chromosome numbers there, and sort
+# with the other names.
+chrom_sort_key <- function(ids) {
+  ids <- as.character(ids)
+  has_chr <- grepl("^chr", ids, ignore.case = TRUE)
+  core <- toupper(sub("^chr_?", "", ids, ignore.case = TRUE))
+  key <- suppressWarnings(as.numeric(str_extract(ids, "\\d+")))
+  roman_ref <- any(has_chr & grepl("^[IVXLC]{2,}$", core), na.rm = TRUE)
+  sex_letters <- c("X", "Y", "Z", "W", "U", "V")
+  is_sex <- is.na(key) & has_chr & !roman_ref & core %in% sex_letters
+  key[is_sex] <- 1e6 + match(core[is_sex], sex_letters)
+  # Other names after all of these, by name (radix: the same order in
+  # every locale)
+  other <- is.na(key) & !is.na(ids)
+  key[other] <- 2e6 + match(ids[other], sort(unique(ids[other]), method = "radix"))
+  key
+}
+
+# Axis label for a chromosome: the name without its chr prefix (chr1 -> 1,
+# chrX -> X).  Pass chrom_id, not ref_id, to drop subgenome suffixes.
+chrom_axis_label <- function(ids) {
+  sub("^chr_?", "", as.character(ids), ignore.case = TRUE)
+}
+
+# ---------------------------------------------------------------------------
 # Input checks
 # ---------------------------------------------------------------------------
 

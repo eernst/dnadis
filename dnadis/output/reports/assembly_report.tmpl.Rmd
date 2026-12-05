@@ -80,12 +80,6 @@ conf_badge <- function(level) {
          'border-radius:3px; font-size:10px;">', level, '</span>')
 }
 
-version_sort_key <- function(x) {
-  num <- as.integer(str_extract(x, "\\d+"))
-  num[is.na(num)] <- 99999L
-  num
-}
-
 # ---------------------------------------------------------------------------
 # Load main data
 # ---------------------------------------------------------------------------
@@ -546,8 +540,7 @@ ct <- compute_chrom_contiguity(summary_df, ref_lengths, macro_ct, chr_like_minle
     subgenome_lab = if_else(is.na(subgenome) | !nzchar(subgenome) | subgenome == "NA",
                             "NA", subgenome),
     state = factor(state, levels = chrom_state_levels),
-    chrom_index = suppressWarnings(as.integer(str_extract(chrom_id, "\\d+"))),
-    chrom_index = if_else(is.na(chrom_index), 9999L, chrom_index)
+    chrom_index = chrom_sort_key(chrom_id)
   ) %>%
   arrange(subgenome_lab, chrom_index, ref_id)
 
@@ -796,7 +789,7 @@ busco_df %>%
 ```{r chr_data}
 chr_df <- summary_df %>%
   filter(classification == "chrom_assigned") %>%
-  arrange(version_sort_key(assigned_ref_id), assigned_ref_id)
+  arrange(chrom_sort_key(assigned_ref_id), assigned_ref_id)
 
 has_telomeres  <- "has_5p_telomere" %in% names(chr_df)
 has_chromosome_scale <- "is_chromosome_scale" %in% names(chr_df)
@@ -869,8 +862,7 @@ if (has_subgenomes) {
   ref_sg <- ref_lengths %>%
     filter(subgenome %in% sg_levels, chrom_id %in% show_chrom_ids) %>%
     mutate(chrom_label = str_replace(chrom_id, "^[Cc]hr", ""),
-           chrom_index = suppressWarnings(as.integer(chrom_label)),
-           chrom_index = if_else(is.na(chrom_index), 9999L, chrom_index))
+           chrom_index = chrom_sort_key(chrom_id))
   chrom_levels <- ref_sg %>% distinct(chrom_id, chrom_index) %>%
     arrange(chrom_index, chrom_id) %>% pull(chrom_id)
 } else {
@@ -878,8 +870,7 @@ if (has_subgenomes) {
     filter(!(ref_id %in% c("chrC", "chrM", "ChrC", "ChrM")),
            chrom_id %in% show_chrom_ids) %>%
     mutate(chrom_label = str_replace(chrom_id, "^[Cc]hr", ""),
-           chrom_index = suppressWarnings(as.integer(chrom_label)),
-           chrom_index = if_else(is.na(chrom_index), 9999L, chrom_index),
+           chrom_index = chrom_sort_key(chrom_id),
            subgenome = "G")
   chrom_levels <- ref_sg %>% distinct(chrom_id, chrom_index) %>%
     arrange(chrom_index, chrom_id) %>% pull(chrom_id)
@@ -1487,7 +1478,7 @@ ref_cov <- chr_df %>%
   ) %>%
   mutate(coverage_pct = if_else(!is.na(ref_length_mb) & ref_length_mb > 0,
                                  total_query_mb / ref_length_mb * 100, NA_real_)) %>%
-  arrange(version_sort_key(assigned_ref_id), assigned_ref_id)
+  arrange(chrom_sort_key(assigned_ref_id), assigned_ref_id)
 
 max_cov <- max(ref_cov$coverage_pct, na.rm = TRUE)
 ref_cov %>%
@@ -1526,7 +1517,7 @@ ev_df <- summary_df %>%
       ifelse(score_ratio >= 1e8, Inf, score_ratio)
     } else NA_real_
   ) %>%
-  arrange(version_sort_key(assigned_ref_id), assigned_ref_id, desc(length_mb))
+  arrange(chrom_sort_key(assigned_ref_id), assigned_ref_id, desc(length_mb))
 
 sel <- c("contig", "original_name", "length_mb", "assigned_ref_id", "syn_score", "span_frac", "gene_pct")
 labels <- list(contig = "Contig", original_name = "Original Name", length_mb = "Length (Mb)", assigned_ref_id = "Best Ref",
@@ -1726,8 +1717,7 @@ df_depth <- summary_df %>%
     ),
     display_class = factor(display_class, levels = rev(depth_classification_order)),
     length_mb = as.numeric(length) / 1e6,
-    chrom_num = as.integer(str_extract(assigned_chrom_id, "\\d+")),
-    chrom_num = if_else(is.na(chrom_num), 999L, chrom_num)
+    chrom_num = chrom_sort_key(assigned_chrom_id)
   ) %>%
   arrange(display_class, chrom_num, assigned_chrom_id, desc(length_mb))
 
