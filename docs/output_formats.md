@@ -217,7 +217,7 @@ These depth metrics are useful for:
 | `rDNA` | Contig made up mostly of 45S rDNA: seed BLAST coverage ≥ `--rdna-min-cov`, or rDNA array span coverage ≥ `--rdna-min-cov` after the consensus step (which can reroute `chrom_fragment`, debris and unclassified contigs). Named `contig_N`. If the contig also passed the synteny gate, `assigned_ref_id` is kept as a "homologous to chrN" annotation; this rests on rDNA similarity, which is shared between NORs. Written to `*.rdna.fasta.gz` and not scaffolded unless `--scaffold-rdna-contigs`. |
 | `cobiont` | Sequence from a co-occurring organism (symbiont, commensal, etc.) |
 | `circular_element` | Circular contig (per assembler evidence) that is not better explained as an organelle, rDNA, or cobiont — an extrachromosomal circular DNA (eccDNA) candidate rather than part of a linear nuclear chromosome. Rerouted from `chrom_fragment`/`chrom_debris`/`chrom_unassigned`/`debris`/`unclassified`; `assigned_ref_id` is kept as a "homologous to chrN" annotation. Written to `*.circles.fasta.gz` and excluded from `chrs.fasta.gz`, the compleasm `chrs` subset, phylogeny, and scaffolding. Circularity is resolved from `--circular-fasta`/`--circular-list`, an auto-detected `*.circ.fasta*` sibling of the query, or the hifiasm `ptg*c`/`h1tg*c` circular name suffix. See `is_circular` / `depth_ratio` for the orthogonal circularity and amplification signals. |
-| `chrom_debris` | High-coverage (≥80%), high-identity (≥90%) duplicate of an assembled chromosome, or a sub-chromosome-length contig whose reference footprint is redundant with a longer placed contig |
+| `chrom_debris` | High-coverage (≥80%), high-identity (≥98% gap-compressed, primary alignments) duplicate of an assembled chromosome, or a sub-chromosome-length contig whose reference footprint is redundant with a longer placed contig |
 | `debris` | Assembly debris with reference homology (≥50% coverage) or protein hits (≥2) |
 | `unclassified` | Could not be classified (below chromosome-length threshold) |
 
@@ -254,7 +254,7 @@ The `classification_confidence` column indicates how certain the classification 
 | `rDNA` | Coverage ≥80% AND identity ≥95% | Coverage 50-80% OR identity <95% | Coverage <60% |
 | `cobiont` | Coverage ≥80% OR GC deviation >2σ | Coverage 50-80% | Coverage <50% |
 | `circular_element` | Always (assembler circularity is strong structural evidence) | — | — |
-| `chrom_debris` | Coverage ≥90%, identity ≥95%, GC deviation <3σ | Coverage 80-90% OR identity 90-95% OR GC deviation ≥3σ | — |
+| `chrom_debris` | Coverage ≥90%, identity ≥99.5%, GC deviation <3σ | Coverage 80-90% OR identity 98-99.5% OR GC deviation ≥3σ | Coverage 80-90% or identity <99.5%, AND GC deviation ≥3σ |
 | `debris` | Coverage ≥80% OR ≥5 protein hits | Coverage 50-80% OR 2-5 protein hits | GC deviation >3σ AND no synteny |
 | `unclassified` | — | — | Always (no evidence) |
 

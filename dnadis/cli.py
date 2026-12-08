@@ -3000,6 +3000,16 @@ def main():
 
     import shlex
     logger.info(f"Command: {shlex.join(sys.argv)}")
+    if args.chr_debris_min_identity < 0.98:
+        # Config files written by --dump-config before the gate measured
+        # gap-compressed identity pin the old 0.90 BLAST-identity floor.
+        logger.warning(
+            f"--chr-debris-min-identity {args.chr_debris_min_identity} is below the "
+            "default 0.98: the chromosome debris gate measures gap-compressed identity, "
+            "which is higher than the matches / block length identity older versions "
+            "used, so a floor carried over from them admits more contigs. The fragment "
+            "containment rule now has its own --fragment-debris-min-identity."
+        )
 
     # Wall-clock tracking: monotonic for the elapsed measurement (immune to
     # system clock adjustments), datetime for the human-readable start stamp.

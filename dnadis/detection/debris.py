@@ -7,17 +7,55 @@ near-identical copies of chromosome contigs that should be classified as debris.
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from dnadis.alignment.external_tools import get_minimap2_exe, run_minimap2
 from dnadis.models import DebrisHit
-from dnadis.utils.io_utils import merge_intervals
+from dnadis.utils.io_utils import file_exists_and_valid, merge_intervals
 from dnadis.utils.logging_config import get_logger
 from dnadis.utils.sequence_utils import write_filtered_fasta
 
 logger = get_logger("debris")
+
+
+_PRIMARY_TYPES = {"P", "I"}  # minimap2 tp:A: primary, primary inversion
+_CIGAR_RE = re.compile(r"(\d+)([MIDNSHP=X])")
+
+
+def _gap_compressed_identity(tags: Dict[str, str]) -> Optional[float]:
+    """1 - ``de``, or the same quantity from ``NM`` and the CIGAR.
+
+    Gap-compressed divergence is (mismatches + gap opens) / (aligned
+    columns + gap opens); NM counts mismatches plus inserted and deleted
+    bases, so mismatches = NM - indel bases.
+    """
+    if "de" in tags:
+        try:
+            return 1.0 - float(tags["de"])
+        except ValueError:
+            pass
+    if "cg" not in tags or "NM" not in tags:
+        return None
+    try:
+        nm = int(tags["NM"])
+    except ValueError:
+        return None
+    m_bp = indel_bp = gap_opens = 0
+    for n, op in _CIGAR_RE.findall(tags["cg"]):
+        if op in "M=X":
+            m_bp += int(n)
+        elif op in "ID":
+            indel_bp += int(n)
+            gap_opens += 1
+    if m_bp + gap_opens <= 0:
+        return None
+    mismatches = max(nm - indel_bp, 0)
+    return 1.0 - (mismatches + gap_opens) / (m_bp + gap_opens)
 
 
 def paf_coverage_identity(
@@ -25,16 +63,20 @@ def paf_coverage_identity(
 ) -> Dict[str, Tuple[float, float]]:
     """Per query: fraction of its length aligned, and gap-compressed identity.
 
-    Coverage merges every alignment. Identity is 1 - ``de`` over primary
-    alignments, weighted by alignment block length: BLAST identity
-    (matches / block length) counts each indel column as a mismatch, so a
-    copy carrying a few kb of indel scored below 0.90 at 99% identity, and
-    pooling secondary alignments to paralogous copies lowered it further.
-    Records without a ``de`` tag use matches / block length.
+    Both come from primary alignments (``tp:A:P``, and ``tp:A:I`` inversions).
+    Identity is 1 - ``de``, weighted by alignment block length: BLAST
+    identity (matches / block length) counts each indel column as a
+    mismatch, so a copy carrying a few kb of indel scored below 0.90 at 99%
+    identity. Secondary alignments are left out of both, so a stretch that
+    aligns only to a divergent paralog adds no coverage. Records without
+    ``de`` use NM and the CIGAR; records with neither use matches / block
+    length, with a warning, since that measure is lower than the floor
+    expects.
     """
     intervals: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
     ident_bp: Dict[str, float] = defaultdict(float)
     block_bp: Dict[str, int] = defaultdict(int)
+    n_blast = 0
     with paf.open("r") as fh:
         for line in fh:
             fields = line.rstrip("\n").split("\t")
@@ -48,23 +90,47 @@ def paf_coverage_identity(
             qname = fields[0]
             if query_lengths.get(qname, 0) <= 0:
                 continue
-            intervals[qname].append((min(qs, qe), max(qs, qe)))
             tags = {t[:2]: t[5:] for t in fields[12:]}
-            if tags.get("tp", "P") != "P" or blen <= 0:
+            if tags.get("tp", "P") not in _PRIMARY_TYPES:
                 continue
-            try:
-                ident = 1.0 - float(tags["de"])
-            except (KeyError, ValueError):
+            intervals[qname].append((min(qs, qe), max(qs, qe)))
+            if blen <= 0:
+                continue
+            ident = _gap_compressed_identity(tags)
+            if ident is None:
                 ident = matches / blen
+                n_blast += 1
             ident_bp[qname] += ident * blen
             block_bp[qname] += blen
 
+    if n_blast:
+        logger.warning(
+            f"{paf.name}: {n_blast} primary alignments carry neither de nor NM/cg; "
+            "their identity is matches / block length, which counts indel columns "
+            "as mismatches"
+        )
     out: Dict[str, Tuple[float, float]] = {}
     for qname, ivs in intervals.items():
         _, covered = merge_intervals(ivs)
         identity = ident_bp[qname] / block_bp[qname] if block_bp[qname] else 0.0
         out[qname] = (covered / query_lengths[qname], identity)
     return out
+
+
+def _inputs_record(
+    query_fasta: Path, chromosome_contigs: Set[str], candidate_contigs: Set[str],
+) -> str:
+    """What the debris alignment was made from: query file and both name sets."""
+    st = query_fasta.stat()
+    h = hashlib.sha256()
+    for names in (chromosome_contigs, candidate_contigs):
+        h.update("\n".join(sorted(names)).encode())
+        h.update(b"\0")
+    return json.dumps({
+        "query": str(query_fasta.resolve()),
+        "query_size": st.st_size,
+        "contigs_sha256": h.hexdigest(),
+    }, sort_keys=True) + "\n"
 
 
 def detect_chromosome_debris(
@@ -124,26 +190,36 @@ def detect_chromosome_debris(
         logger.warning("Neither minimap2 nor mm2plus found, skipping chromosome debris detection")
         return set(), {}
 
-    # Create FASTA of chromosome contigs as reference (streaming to avoid loading entire genome)
-    chrs_fasta = work_dir / "chromosome_contigs.fa"
-    if not chrs_fasta.exists():
-        write_filtered_fasta(query_fasta, chrs_fasta, chromosome_contigs)
-    logger.info(f"Created chromosome reference for debris detection: {len(chromosome_contigs)} contigs")
-
-    # Create FASTA of candidate contigs to test (streaming)
     excluded = chromosome_contigs | exclude_contigs
     candidate_contigs = set(query_lengths.keys()) - excluded
-
     if not candidate_contigs:
         logger.info("No candidate contigs for debris detection")
         return set(), {}
 
+    # The alignment is reused only while its record matches the query file
+    # and both contig sets; the record survives `dnadis cleanup`, which
+    # removes the FASTAs below.
+    chrs_fasta = work_dir / "chromosome_contigs.fa"
     candidates_fasta = work_dir / "debris_candidates.fa"
-    if not candidates_fasta.exists():
+    paf_out = work_dir / "debris_vs_chrs.paf"
+    record_path = paf_out.with_name(paf_out.name + ".inputs")
+    record = _inputs_record(query_fasta, chromosome_contigs, candidate_contigs)
+    current = (
+        file_exists_and_valid(paf_out)
+        and record_path.exists()
+        and record_path.read_text() == record
+    )
+    if not current:
+        paf_out.unlink(missing_ok=True)
+        record_path.unlink(missing_ok=True)
+        write_filtered_fasta(query_fasta, chrs_fasta, chromosome_contigs)
         write_filtered_fasta(query_fasta, candidates_fasta, candidate_contigs)
+        logger.info(
+            f"Debris detection: {len(candidate_contigs)} candidates vs "
+            f"{len(chromosome_contigs)} chromosome contigs"
+        )
 
     # Run minimap2/mm2plus: candidates (query) vs chromosomes (reference)
-    paf_out = work_dir / "debris_vs_chrs.paf"
     success = run_minimap2(
         ref=chrs_fasta,
         qry=candidates_fasta,
@@ -152,6 +228,8 @@ def detect_chromosome_debris(
         preset="asm5",  # assembly-to-assembly preset, high identity
         extra_args=["-c"],  # output CIGAR
     )
+    if success and not current:
+        record_path.write_text(record)
     if not success:
         return set(), {}
 

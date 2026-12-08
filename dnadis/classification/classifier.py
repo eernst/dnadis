@@ -2072,15 +2072,13 @@ def classify_all_contigs(
             ref_id = best_ref.get(contig, "")
             gc_dev = _gc_deviation_vs_asm(contig)  # Use assembly chromosome GC baseline
             hit = chrom_debris_hits.get(contig) if chrom_debris_hits else None
-            # High confidence: ≥90% coverage AND ≥95% identity
-            # Medium confidence: passed strict 80% cov, 90% identity threshold
-            # Low confidence: borderline or GC very different from assembly chromosomes
+            # High: ≥90% coverage and ≥99.5% gap-compressed identity.
+            # Medium: below either (the gate itself is
+            # --chr-debris-min-cov / --chr-debris-min-identity). GC more
+            # than 3σ from the assembly's chromosomes lowers it one step.
             confidence = "high"
-            if hit:
-                if hit.coverage >= 0.90 and hit.identity >= 0.95:
-                    confidence = "high"
-                elif hit.coverage < 0.85 or hit.identity < 0.92:
-                    confidence = "medium"
+            if hit and (hit.coverage < 0.90 or hit.identity < 0.995):
+                confidence = "medium"
             if gc_dev is not None and gc_dev > 3.0:
                 confidence = "medium" if confidence == "high" else "low"
             classifications.append(ContigClassification(
