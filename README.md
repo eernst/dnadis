@@ -717,7 +717,8 @@ Reference coverage is the merged BLAST subject intervals over the reference leng
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `--chr-debris-min-cov` | 0.80 | Min coverage vs chromosomes |
-| `--chr-debris-min-identity` | 0.90 | Min identity vs chromosomes |
+| `--chr-debris-min-identity` | 0.98 | Min gap-compressed identity vs chromosomes (primary alignments) |
+| `--fragment-debris-min-identity` | 0.90 | Min chain identity vs the reference for a contained fragment to become `chrom_debris` |
 | `--debris-min-cov` | 0.50 | Min coverage vs reference |
 
 ## Configuration Files

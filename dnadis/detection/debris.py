@@ -20,6 +20,53 @@ from dnadis.utils.sequence_utils import write_filtered_fasta
 logger = get_logger("debris")
 
 
+def paf_coverage_identity(
+    paf: Path, query_lengths: Dict[str, int],
+) -> Dict[str, Tuple[float, float]]:
+    """Per query: fraction of its length aligned, and gap-compressed identity.
+
+    Coverage merges every alignment. Identity is 1 - ``de`` over primary
+    alignments, weighted by alignment block length: BLAST identity
+    (matches / block length) counts each indel column as a mismatch, so a
+    copy carrying a few kb of indel scored below 0.90 at 99% identity, and
+    pooling secondary alignments to paralogous copies lowered it further.
+    Records without a ``de`` tag use matches / block length.
+    """
+    intervals: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
+    ident_bp: Dict[str, float] = defaultdict(float)
+    block_bp: Dict[str, int] = defaultdict(int)
+    with paf.open("r") as fh:
+        for line in fh:
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) < 12:
+                continue
+            try:
+                qs, qe = int(fields[2]), int(fields[3])
+                matches, blen = int(fields[9]), int(fields[10])
+            except ValueError:
+                continue
+            qname = fields[0]
+            if query_lengths.get(qname, 0) <= 0:
+                continue
+            intervals[qname].append((min(qs, qe), max(qs, qe)))
+            tags = {t[:2]: t[5:] for t in fields[12:]}
+            if tags.get("tp", "P") != "P" or blen <= 0:
+                continue
+            try:
+                ident = 1.0 - float(tags["de"])
+            except (KeyError, ValueError):
+                ident = matches / blen
+            ident_bp[qname] += ident * blen
+            block_bp[qname] += blen
+
+    out: Dict[str, Tuple[float, float]] = {}
+    for qname, ivs in intervals.items():
+        _, covered = merge_intervals(ivs)
+        identity = ident_bp[qname] / block_bp[qname] if block_bp[qname] else 0.0
+        out[qname] = (covered / query_lengths[qname], identity)
+    return out
+
+
 def detect_chromosome_debris(
     query_fasta: Path,
     query_lengths: Dict[str, int],
@@ -27,7 +74,7 @@ def detect_chromosome_debris(
     work_dir: Path,
     threads: int,
     min_coverage: float = 0.80,
-    min_identity: float = 0.90,
+    min_identity: float = 0.98,
     exclude_contigs: Optional[Set[str]] = None,
 ) -> Tuple[Set[str], Dict[str, DebrisHit]]:
     """Identify contigs that are assembly artifacts: near-identical copies of chromosome contigs.
@@ -45,7 +92,8 @@ def detect_chromosome_debris(
     - Assembly artifacts specific to this assembly (not in reference)
 
     Uses minimap2/mm2plus with asm5 preset (assembly-to-assembly, high identity) to find
-    contigs with high coverage (>=80%) and high identity (>=90%) to chromosome contigs.
+    contigs with high coverage (>=80%) and high identity (>=98%) to chromosome contigs.
+    Identity is gap-compressed (see paf_coverage_identity()).
 
     Args:
         query_fasta: Path to query FASTA containing all contigs
@@ -54,7 +102,7 @@ def detect_chromosome_debris(
         work_dir: Working directory for intermediate files
         threads: Number of threads for alignment
         min_coverage: Min fraction of query aligned to classify as debris (default 0.80)
-        min_identity: Min alignment identity to classify as debris (default 0.90)
+        min_identity: Min gap-compressed identity to classify as debris (default 0.98)
         exclude_contigs: Set of contigs to exclude from debris detection
 
     Returns:
@@ -107,51 +155,12 @@ def detect_chromosome_debris(
     if not success:
         return set(), {}
 
-    # Parse PAF and compute coverage + identity per query
-    query_intervals: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
-    query_matches: Dict[str, int] = defaultdict(int)
-    query_alnlen: Dict[str, int] = defaultdict(int)
-
-    with paf_out.open("r") as fh:
-        for line in fh:
-            if not line.strip():
-                continue
-            fields = line.rstrip("\n").split("\t")
-            if len(fields) < 12:
-                continue
-
-            qname = fields[0]
-            try:
-                qs = int(fields[2])
-                qe = int(fields[3])
-                matches = int(fields[9])
-                aln_len = int(fields[10])
-            except ValueError:
-                continue
-
-            if qs > qe:
-                qs, qe = qe, qs
-
-            query_intervals[qname].append((qs, qe))
-            query_matches[qname] += matches
-            query_alnlen[qname] += aln_len
-
     # Identify debris: high coverage and identity
     debris_contigs: Set[str] = set()
     debris_hits: Dict[str, DebrisHit] = {}
 
-    for qname, intervals in query_intervals.items():
-        qlen = query_lengths.get(qname, 0)
-        if qlen == 0:
-            continue
-
-        _, total_bp = merge_intervals(intervals)
-        coverage = total_bp / qlen
-
-        total_matches = query_matches[qname]
-        total_alnlen = query_alnlen[qname]
-        identity = (total_matches / total_alnlen) if total_alnlen > 0 else 0.0
-
+    for qname, (coverage, identity) in paf_coverage_identity(paf_out, query_lengths).items():
+        qlen = query_lengths[qname]
         if coverage >= min_coverage and identity >= min_identity:
             debris_contigs.add(qname)
             debris_hits[qname] = DebrisHit(

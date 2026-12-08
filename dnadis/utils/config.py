@@ -133,6 +133,7 @@ CONFIG_SCHEMA: Dict[str, Dict[str, str]] = {
     "thresholds_chromosome_debris": {
         "chr_debris_min_cov": "chr_debris_min_cov",
         "chr_debris_min_identity": "chr_debris_min_identity",
+        "fragment_debris_min_identity": "fragment_debris_min_identity",
     },
     "thresholds_cobiont": {
         "cobiont_min_score": "cobiont_min_score",

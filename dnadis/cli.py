@@ -1317,9 +1317,9 @@ def run_assembly(
         synteny_mode=args.synteny_mode,
         # A sub-threshold contig is reclassified from chrom_fragment to
         # chrom_debris only when its reference footprint is largely contained
-        # within a longer placed contig AND it aligns at the same high identity
-        # used for chromosome-debris detection.
-        fragment_debris_min_identity=args.chr_debris_min_identity,
+        # within a longer placed contig AND its chain identity to the
+        # reference reaches this floor.
+        fragment_debris_min_identity=args.fragment_debris_min_identity,
         circular_contigs=circular_contigs,
         circular_known=circular_known,
     )
@@ -2585,8 +2585,14 @@ def main():
         help="Min query coverage for detecting duplicates of assembled chromosomes [0.80]",
     )
     chr_debris_thresh.add_argument(
-        "--chr-debris-min-identity", type=float, default=0.90,
-        help="Min alignment identity vs assembled chromosomes [0.90]",
+        "--chr-debris-min-identity", type=float, default=0.98,
+        help="Min gap-compressed identity (primary alignments) vs assembled chromosomes [0.98]",
+    )
+    chr_debris_thresh.add_argument(
+        "--fragment-debris-min-identity", type=float, default=0.90,
+        help="Min chain identity (matches/aln_len) vs the reference for a sub-chromosome-length "
+             "contig whose reference footprint lies within a longer placed contig's to become "
+             "chrom_debris instead of chrom_fragment [0.90]",
     )
 
     # =========================================================================
