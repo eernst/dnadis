@@ -815,9 +815,14 @@ def test_contig_summary_writes_organelle_layout(tmp_path):
     unit.organelle_layout = OrganelleLayout(False, 50, circle=True, ssc_status="as_reference")
     part = _make_classification("part", "organelle_partial", 1_000)
     part.organelle_layout = OrganelleLayout(True)
+    # A unit read along the reference's minus strand, written as assembled
+    asm = _make_classification("asm", "organelle_complete", 1_000)
+    asm.organelle_unit = (100, 600, True)
+    asm.organelle_layout = OrganelleLayout(False, circle=True, basis="assembled")
     out = tmp_path / "x.contig_summary.tsv"
     write_contig_summary_tsv(
-        out, [circ, unit, part], {}, {"circ": 1_000, "cat": 1_000, "part": 1_000},
+        out, [circ, unit, part, asm], {},
+        {"circ": 1_000, "cat": 1_000, "part": 1_000, "asm": 1_000},
         {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
         chr_like_minlen=500, chimera_primary_frac=0.8, chimera_secondary_frac=0.2,
         assign_min_frac=0.1, assign_min_ratio=1.0,
@@ -825,11 +830,14 @@ def test_contig_summary_writes_organelle_layout(tmp_path):
     lines = out.read_text().strip().split("\n")
     header = lines[0].split("\t")
     rows = {d["original_name"]: d for d in (dict(zip(header, l.split("\t"))) for l in lines[1:])}
-    got = {k: (v["organelle_origin"], v["organelle_layout"], v["organelle_ssc"])
+    got = {k: (v["organelle_unit"], v["organelle_origin"], v["organelle_layout"],
+               v["organelle_ssc"])
            for k, v in rows.items()}
-    assert got == {"circ": ("700(-)", "refseq", "opposite_to_reference"),
-                   "cat": ("151(+)", "reference", "as_reference"),
-                   "part": ("1000(-)", "reference", "")}
+    assert got == {"circ": ("", "700(-)", "refseq", "opposite_to_reference"),
+                   "cat": ("101-600(+)", "151(+)", "reference", "as_reference"),
+                   "part": ("", "1000(-)", "reference", ""),
+                   # organelle_unit gives the strand the unit is written on
+                   "asm": ("101-600(+)", "101(+)", "assembled", "")}
 
 
 def test_cut_concatemer_bp_accounting(tmp_path):

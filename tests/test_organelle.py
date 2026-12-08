@@ -455,6 +455,8 @@ class TestPartialSets:
         assert calls.set_ref_coverage["chrM"] == pytest.approx(0.95, abs=1e-3)
         assert {"ptg22l", "ptg23l"} <= calls.debris
         assert calls.hits["ptg21l"].status == "partial"
+        # Members are oriented, not rotated, circular or not
+        assert not calls.hits["ptg20c"].layout.circle
 
     def test_set_below_threshold_is_debris(self, tmp_path):
         rows = [_hsp("a", "chrM", 1, 200_000, 1, 200_000),
@@ -474,6 +476,20 @@ class TestPartialSets:
         assert "chrM" not in calls.partial
         assert calls.hits["numt"].coverage == pytest.approx(0.6)
         assert "numt" in calls.debris
+
+    def test_member_with_overlapping_ends_is_written_whole(self, tmp_path):
+        """A linear contig whose ends overlap by one copy, but whose copy
+        misses 10 kb of the reference (0.93 ref cov), is a partial set
+        member: written whole, oriented but not rotated to its copy."""
+        L = 142_000
+        rows = [_hsp("gap1l", "chrC", 1, 30_000, 30_001, 60_000),
+                _hsp("gap1l", "chrC", 30_001, 100_000, 70_001, CHRC),
+                _hsp("gap1l", "chrC", 100_001, 130_000, 1, 30_000),
+                _hsp("gap1l", "chrC", 130_001, L, 30_001, 42_000)]
+        calls = _call(tmp_path, rows, {"gap1l": L})
+        hit = calls.hits["gap1l"]
+        assert calls.partial["chrC"] == ["gap1l"] and hit.unit is not None
+        assert (hit.layout.reverse, hit.layout.origin, hit.layout.circle) == (False, 0, False)
 
     def test_set_threshold_flag(self, tmp_path):
         # Together 400 kb of 470 kb (0.85): below the 0.90 default
@@ -1059,5 +1075,8 @@ def test_detect_organelles_reference_and_assembled_layouts(tmp_path):
     hit = _detect(tmp_path / "a", ref, contig, layout="assembled")
     assert hit.layout.basis == "assembled"
     assert organelle_sequence(contig, None, hit.layout) == contig
+    # The whole contig reads on the reference's minus strand; the isomer
+    # is the reference's
+    assert hit.layout.ssc_status == "as_reference"
     hit = _detect(tmp_path / "s", ref, contig)
     assert organelle_sequence(contig, None, hit.layout) == seq

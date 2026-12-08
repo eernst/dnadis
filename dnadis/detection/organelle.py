@@ -685,10 +685,14 @@ def call_organelles(
 
         for contig, (hit, ev) in members.items():
             # A circle (circular contig, one-copy unit, or linear contig whose
-            # ends meet) is rotated to the reference start
-            circle = contig in circular or contig in closed or hit.unit is not None
+            # ends meet) is rotated to the reference start.  Partial set
+            # members hold part of the genome: written whole (never as their
+            # unit) and only oriented.
+            unit = None if contig in partial else hit.unit
+            circle = contig not in partial and (
+                contig in circular or contig in closed or unit is not None)
             hit.layout = organelle_layout(ev.hsps, query_lengths[contig],
-                                          ref_len_of(contig), circle, hit.unit)
+                                          ref_len_of(contig), circle, unit)
             if contig == chosen:
                 hit.status = "complete"
             elif contig in partial:
@@ -713,14 +717,6 @@ def call_organelles(
                 f"{h.length_ratio:.2f}x {h.ref_name}, ref cov={h.ref_coverage:.3f}, "
                 f"query cov={h.coverage:.3f}, ident={h.identity:.4f}{margin})"
             )
-            if h.layout is not None:
-                lay = h.layout
-                logger.info(
-                    f"{organelle}: writing {chosen} on the reference's strand"
-                    f"{' (reverse-complemented)' if lay.reverse else ''}"
-                    + (f", from the position aligned to the start of {h.ref_name}"
-                       f" (offset {lay.origin:,})" if lay.circle else "")
-                )
             if h.unit is not None and h.length_ratio <= hi:
                 # Trimmed (a cut concatemer is longer than the max ratio)
                 logger.info(
@@ -849,8 +845,9 @@ def inverted_repeat_pair(seq: str) -> Optional[Tuple[int, int, int, int]]:
     end1 <= start2 (0-based half-open, linear in *seq*).  Returns None without
     a pair of at least ``_IR_MIN_LEN`` bp, or when the copies overlap.
     Diagonals up to ``_IR_MAX_DIAG_SHIFT`` apart are joined, so copies
-    differing by small indels are found whole.
+    differing by small indels are found whole.  Soft-masking is ignored.
     """
+    seq = seq.upper()
     k = _IR_KMER
     n = len(seq) - k + 1
     if n <= 0:
@@ -1058,19 +1055,23 @@ def ssc_orientation(
 
     A plastome exists as two isomers, with the small single-copy region
     (SSC) between its inverted repeats in either orientation relative to
-    the large one; an assembly holds one of them.  The SSC is the shorter
-    region between the IR copies of the *written* sequence; it is
-    ``opposite_to_reference`` when more of it aligns to the reference's
-    minus strand than to its plus strand (*hsps* in contig coordinates).
-    The sequence is not changed.
+    the large one; an assembly holds one of them.  The SSC and LSC are the
+    shorter and longer regions between the IR copies of the *written*
+    sequence; the isomer is ``opposite_to_reference`` when most of the SSC
+    aligns to the other strand of the reference than most of the LSC
+    (*hsps* in contig coordinates), whichever strand the sequence is
+    written on.  The sequence is not changed.
     """
     regions = plastome_regions(written)
     if regions is None:
         return "no_inverted_repeats"
-    _, (a, b), _ = regions
-    plus, minus = _rotated_strand_bp(
-        _window_hsps(hsps, *window, layout.reverse), len(written), layout.origin, a, b)
-    return "opposite_to_reference" if minus > plus else "as_reference"
+    lsc, ssc, _ = regions
+    oriented = _window_hsps(hsps, *window, layout.reverse)
+
+    def minus_main(region: Tuple[int, int]) -> bool:
+        plus, minus = _rotated_strand_bp(oriented, len(written), layout.origin, *region)
+        return minus > plus
+    return "opposite_to_reference" if minus_main(ssc) != minus_main(lsc) else "as_reference"
 
 
 def apply_organelle_layouts(
@@ -1124,12 +1125,20 @@ def apply_organelle_layouts(
         written = organelle_sequence(sequences[c], (h.unit.start, h.unit.end, h.unit.reverse)
                                      if h.unit else None, h.layout)
         h.layout.ssc_status = ssc_orientation(written, ev.hsps, h.layout, _window(sequences[c], h.unit))
-        if h.is_complete:
-            logger.info(
-                f"{h.organelle_type}: writing {c} in the {h.layout.basis} layout"
-                f"{' (reverse-complemented)' if h.layout.reverse else ''}, from window offset "
-                f"{h.layout.origin:,}; small single-copy region "
-                + h.layout.ssc_status.replace("_", " "))
+    for c, h in calls.hits.items():
+        lay = h.layout
+        if not h.is_complete or lay is None:
+            continue
+        how = {"refseq": "in the RefSeq layout", "assembled": "as assembled"}.get(
+            lay.basis, f"in the layout of {h.ref_name}")
+        logger.info(
+            f"{h.organelle_type}: writing {c} {how}"
+            + (" (reverse-complemented)" if lay.reverse else "")
+            + (f", from offset {lay.origin:,}" if lay.origin else "")
+            + {"as_reference": "; small single-copy region as in the reference",
+               "opposite_to_reference": "; small single-copy region opposite to the "
+                                        "reference (the other isomer)",
+               "no_inverted_repeats": "; no inverted repeats found"}.get(lay.ssc_status, ""))
 
 
 def normalize_plastome(seq: str, work_dir: Path, name: str = "chrC") -> Tuple[str, str]:

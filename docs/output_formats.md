@@ -121,7 +121,7 @@ These columns provide the underlying evidence used to determine classification c
 | `organelle_unit` | string | `organelle_complete` chrC cut from a tandem concatemer, or trimmed from a contig whose ends overlap: the unit written to `organelles.fasta.gz`, as 1-based `start-end` on the contig and the strand it reads on, e.g. `41747-182188(+)`. The other `organelle_*` columns then describe the unit, while `length` stays the contig's. The whole contig is in `debris.fasta.gz` as `chrC_concatemer` (two or more copies) or `chrC_untrimmed`. Empty otherwise |
 | `organelle_origin` | string | `organelle_complete` and `organelle_partial`: the contig position written as base 1 of the organelle sequence and the strand it is read on, e.g. `52311(-)`. Empty otherwise |
 | `organelle_layout` | string | How that start and strand were chosen (`--organelle-layout`): `refseq` (a circular plastome starting at the first base of its large single-copy region, next to *psbA*, with *psbA* on the minus strand), `reference` (the reference's strand and, for a circle, the position aligned to its first base) or `assembled`. Empty otherwise |
-| `organelle_ssc` | string | chrC circles: the plastome isomer, `as_reference` or `opposite_to_reference` (the small single-copy region, between the two inverted repeat copies, in the other orientation; the sequence is not changed), or `no_inverted_repeats`. Empty otherwise |
+| `organelle_ssc` | string | chrC circles: the plastome isomer, `as_reference` or `opposite_to_reference` (the small single-copy region, between the two inverted repeat copies, aligns to the other strand of the reference than the large single-copy region; the sequence is not changed), or `no_inverted_repeats`. Empty otherwise |
 
 ### Read Depth Columns
 

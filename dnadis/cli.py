@@ -2516,10 +2516,11 @@ def main():
              "next to psbA, and reads into it (psbA on the minus strand), as RefSeq "
              "plastomes do, from its own inverted repeats and psbA (found with "
              "miniprot); the plastome reference is put in that layout too; other "
-             "organelles and linear contigs take the reference's strand and start. "
-             "reference: the reference's strand and start, reference used as given. "
-             "assembled: as the assembler wrote them. The small single-copy "
-             "region is never inverted [refseq]",
+             "circular organelles take the reference's strand and start, linear "
+             "contigs its strand. reference: the reference's strand and start "
+             "(linear contigs: its strand), reference used as given. assembled: "
+             "as the assembler wrote them. The small single-copy region is never "
+             "inverted [refseq]",
     )
     org_thresh.add_argument(
         "--chrM-min-len-ratio", type=float, default=0.50,

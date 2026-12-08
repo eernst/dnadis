@@ -331,10 +331,12 @@ def write_contig_summary_tsv(
             cobiont_score = f"{clf.cobiont_score:.3f}" if clf and clf.cobiont_score is not None else ""
             cobiont_coverage = f"{clf.cobiont_coverage:.3f}" if clf and clf.cobiont_coverage is not None else ""
             unit = clf.organelle_unit if clf else None
-            organelle_unit = (
-                f"{unit[0] + 1}-{unit[1]}{'(-)' if unit[2] else '(+)'}" if unit else ""
-            )
             layout = clf.organelle_layout if clf else None
+            # The strand the unit is written on (the layout's, when it has one)
+            unit_minus = layout.reverse if layout is not None else bool(unit and unit[2])
+            organelle_unit = (
+                f"{unit[0] + 1}-{unit[1]}{'(-)' if unit_minus else '(+)'}" if unit else ""
+            )
             organelle_origin = organelle_layout = organelle_ssc = ""
             if layout is not None:
                 start, end = (unit[0], unit[1]) if unit else (0, clf.contig_len)
