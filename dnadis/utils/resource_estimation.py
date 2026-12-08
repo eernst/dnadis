@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import gzip
 import math
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -29,7 +30,7 @@ def _file_size_bytes(path: Path) -> int:
         return 0
 
 
-def _estimate_genome_bp_from_filesize(path: Path) -> int:
+def estimate_fasta_bp(path: Path) -> int:
     """Estimate genome size in base pairs from a FASTA file size.
 
     gzip compresses nucleotide FASTA about 4-fold (one compressed byte per
@@ -44,6 +45,72 @@ def _estimate_genome_bp_from_filesize(path: Path) -> int:
     if name.endswith(".gz") or name.endswith(".bgz"):
         return int(size * 4.0)
     return int(size * 0.98)
+
+
+# minimap2 whole-assembly alignment memory (synteny, pairwise): the target
+# index (~8 bytes per target base, with -f1 and the asm presets) plus the
+# query mini-batch (-K) in flight: sequence, per-thread chaining buffers and
+# the alignments (with CIGARs) of every sequence in the batch until it is
+# written.  Measured with the whole query in one batch, 32 threads, asm20
+# against a 3.1 Gb target: peak RSS 68 GB for a 3.1 Gb query (26 GB with
+# -K 500M) and 91 GB for a 6 Gb query, i.e. 12-16 bytes per query base.
+_MM2_INDEX_BYTES_PER_BP = 8
+_MM2_FIXED_GB = 2.0
+_MM2_BATCH_BYTES_PER_BP = 15
+_MM2_DEFAULT_BATCH_BP = 500_000_000  # minimap2's own -K
+# FASTA sizes are estimates; -K gets a margin so that the whole query fits.
+_MM2_BATCH_MARGIN = 1.25
+_MM2_MEMORY_HEADROOM = 0.9  # share of the available memory a batch may plan to use
+
+
+def available_memory_gb() -> Optional[float]:
+    """Memory this process may use, in GB: the SLURM allocation, else RAM.
+
+    None when neither is known.
+    """
+    per_node = os.environ.get("SLURM_MEM_PER_NODE")
+    if per_node and per_node.isdigit() and int(per_node) > 0:
+        return int(per_node) / 1024
+    per_cpu = os.environ.get("SLURM_MEM_PER_CPU")
+    cpus = os.environ.get("SLURM_CPUS_ON_NODE")
+    if per_cpu and per_cpu.isdigit() and cpus and cpus.isdigit():
+        return int(per_cpu) * int(cpus) / 1024
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
+    except (ValueError, OSError, AttributeError):
+        return None
+
+
+def minimap2_memory_gb(target_bp: int, query_bp: int) -> float:
+    """Memory (GB) of a minimap2 whole-assembly alignment with *query_bp*
+    bases of the query in one mini-batch (at least minimap2's default batch).
+    """
+    batch_bp = max(_MM2_DEFAULT_BATCH_BP, query_bp)
+    return (
+        target_bp * _MM2_INDEX_BYTES_PER_BP / 1e9
+        + batch_bp * _MM2_BATCH_BYTES_PER_BP / 1e9
+        + _MM2_FIXED_GB
+    )
+
+
+def minimap2_batch_bp(
+    target_bp: int, query_bp: int, memory_gb: Optional[float],
+) -> int:
+    """Mini-batch size (-K, bases) for a query of about *query_bp* bases.
+
+    The whole query (with a margin) when its alignment fits *memory_gb*
+    (:func:`minimap2_memory_gb`) or the memory is unknown; else the largest
+    batch that fits, never below minimap2's default (500M).
+    """
+    whole = max(_MM2_DEFAULT_BATCH_BP, int(query_bp * _MM2_BATCH_MARGIN))
+    if memory_gb is None:
+        return whole
+    budget = memory_gb * _MM2_MEMORY_HEADROOM
+    if minimap2_memory_gb(target_bp, query_bp) <= budget:
+        return whole
+    spare_gb = budget - target_bp * _MM2_INDEX_BYTES_PER_BP / 1e9 - _MM2_FIXED_GB
+    fits = int(spare_gb * 1e9 / _MM2_BATCH_BYTES_PER_BP)
+    return max(_MM2_DEFAULT_BATCH_BP, min(whole, fits))
 
 
 # Global safety multiplier for wall-time estimates.  Under-requesting causes
@@ -75,16 +142,18 @@ def estimate_synteny_resources(
     config: ClusterConfig,
 ) -> ResourceSpec:
     """Estimate resources for synteny alignment (phase 2)."""
-    ref_bp = _estimate_genome_bp_from_filesize(ref_path)
-    qry_bp = _estimate_genome_bp_from_filesize(qry_path)
+    ref_bp = estimate_fasta_bp(ref_path)
+    qry_bp = estimate_fasta_bp(qry_path)
 
     if synteny_mode == "protein":
         # miniprot: memory dominated by query index
         mem_gb = max(2.0, qry_bp * 6 / 1e9 + 1.0)
         time_min = _scale_time(30, qry_bp)
     else:
-        # minimap2 whole-genome: memory dominated by reference index
-        mem_gb = max(4.0, ref_bp * 8 / 1e9 + 2.0)
+        # minimap2 whole-genome: reference index plus the whole query in
+        # one mini-batch (external_tools.query_batch_option); a smaller
+        # allocation gets a smaller batch.
+        mem_gb = max(4.0, minimap2_memory_gb(ref_bp, qry_bp))
         time_min = _scale_time(60, max(ref_bp, qry_bp))
 
     cores = min(32, config.max_threads)
@@ -104,7 +173,7 @@ def estimate_blast_resources(
     job_name: str = "blast",
 ) -> ResourceSpec:
     """Estimate resources for BLAST-based detection (organelle, rDNA)."""
-    qry_bp = _estimate_genome_bp_from_filesize(query_path)
+    qry_bp = estimate_fasta_bp(query_path)
     time_min = _scale_time(15, qry_bp, scale_bp=200_000_000)
 
     spec = ResourceSpec(
@@ -121,7 +190,7 @@ def estimate_debris_resources(
     config: ClusterConfig,
 ) -> ResourceSpec:
     """Estimate resources for chromosome debris detection (phase 5)."""
-    qry_bp = _estimate_genome_bp_from_filesize(query_path)
+    qry_bp = estimate_fasta_bp(query_path)
     mem_gb = max(2.0, qry_bp * 8 / 1e9 + 1.0)
     time_min = _scale_time(30, qry_bp)
 
@@ -161,12 +230,14 @@ def estimate_pairwise_resources(
     config: ClusterConfig,
 ) -> ResourceSpec:
     """Estimate resources for pairwise assembly-vs-assembly synteny alignment."""
-    left_bp = _estimate_genome_bp_from_filesize(left_fasta)
-    right_bp = _estimate_genome_bp_from_filesize(right_fasta)
+    left_bp = estimate_fasta_bp(left_fasta)
+    right_bp = estimate_fasta_bp(right_fasta)
     max_bp = max(left_bp, right_bp)
 
-    # minimap2 whole-genome: memory dominated by target (left) index
-    mem_gb = max(4.0, max_bp * 8 / 1e9 + 2.0)
+    # minimap2 whole-genome: target (left) index plus the whole query (right)
+    # in one mini-batch (external_tools.query_batch_option); a smaller
+    # allocation gets a smaller batch.
+    mem_gb = max(4.0, minimap2_memory_gb(left_bp, right_bp))
     time_min = _scale_time(30, max_bp)
     cores = min(32, config.max_threads)
 
@@ -184,7 +255,7 @@ def estimate_sister_alignment_resources(
     config: ClusterConfig,
 ) -> ResourceSpec:
     """Estimate resources for aligning pooled candidates to one sister's anchors."""
-    target_bp = _estimate_genome_bp_from_filesize(anchors_fasta)
+    target_bp = estimate_fasta_bp(anchors_fasta)
 
     # minimap2 index of the anchors dominates memory; the query set is small.
     mem_gb = max(4.0, target_bp * 8 / 1e9 + 2.0)
@@ -205,7 +276,7 @@ def estimate_compleasm_resources(
     config: ClusterConfig,
 ) -> ResourceSpec:
     """Estimate resources for compleasm BUSCO evaluation (phase 18)."""
-    qry_bp = _estimate_genome_bp_from_filesize(fasta_path)
+    qry_bp = estimate_fasta_bp(fasta_path)
     # compleasm/miniprot: memory scales modestly with genome size
     mem_gb = max(4.0, qry_bp * 4 / 1e9 + 2.0)
     time_min = _scale_time(30, qry_bp)
@@ -225,7 +296,7 @@ def estimate_depth_resources(
     config: ClusterConfig,
 ) -> ResourceSpec:
     """Estimate resources for read depth analysis (phase 13)."""
-    asm_bp = _estimate_genome_bp_from_filesize(assembly_path)
+    asm_bp = estimate_fasta_bp(assembly_path)
     reads_bytes = _file_size_bytes(reads_path)
 
     # Memory: index + sort buffer (8 GB sort budget to reduce NFS spill)

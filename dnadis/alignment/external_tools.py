@@ -6,6 +6,7 @@ Contains functions to run minimap2, mm2plus, gffread, and miniprot.
 """
 from __future__ import annotations
 
+import math
 import re
 import shlex
 import subprocess
@@ -16,6 +17,9 @@ from dnadis.utils.io_utils import (
     file_exists_and_valid, have_exe, output_is_current, run_to_gzip,
 )
 from dnadis.utils.logging_config import get_logger
+from dnadis.utils.resource_estimation import (
+    available_memory_gb, estimate_fasta_bp, minimap2_batch_bp,
+)
 
 logger = get_logger("external_tools")
 
@@ -172,13 +176,39 @@ def run_minimap2(
     return True
 
 
+def query_batch_option(ref: Path, qry: Path) -> List[str]:
+    """minimap2 ``-K`` that puts as much of *qry* in one mini-batch as fits.
+
+    minimap2 spreads a mini-batch across threads one query sequence at a
+    time, and chaining a sequence is single-threaded, so the default batch
+    (-K 500M) of a chromosome-level query holds only a few chromosomes and
+    leaves most threads idle.  The whole query in one batch keeps every
+    thread busy, at the cost of chaining memory for every chromosome at once
+    (:func:`~dnadis.utils.resource_estimation.minimap2_batch_bp`).
+
+    -K does not change the alignments or their order (minimap2 writes each
+    batch in input order), so it stays out of
+    :func:`synteny_minimap2_options` and the options record, like ``-t``.
+    """
+    qry_bp = estimate_fasta_bp(qry)
+    memory_gb = available_memory_gb()
+    batch_bp = minimap2_batch_bp(estimate_fasta_bp(ref), qry_bp, memory_gb)
+    if batch_bp < qry_bp:
+        logger.info(
+            f"minimap2 mini-batch {batch_bp / 1e9:.1f} Gb of a ~{qry_bp / 1e9:.1f} Gb "
+            f"query, to fit {memory_gb:.0f} GB of memory"
+        )
+    return ["-K", f"{math.ceil(batch_bp / 1e6)}M"]
+
+
 def synteny_minimap2_options(
     preset: Optional[str],
     k: Optional[int],
     w: Optional[int],
     permissive: bool = False,
 ) -> List[str]:
-    """minimap2 options for :func:`run_minimap2_synteny`, without threads or paths.
+    """minimap2 options for :func:`run_minimap2_synteny`, without threads,
+    batch size or paths.
 
     These options decide the alignments, so a cached PAF is reused only when
     it was made with the same list (see :func:`synteny_paf_is_current`).
@@ -294,6 +324,10 @@ def run_minimap2_synteny(
         - Preserves fine-scale structural variant details
         - Not suitable for chromosome classification (too fragmented)
 
+    The query is read in one mini-batch when memory allows
+    (:func:`query_batch_option`), so chromosomes are chained on all threads
+    at once.
+
     Output:
         Gzipped PAF file with whole-genome alignment records, and
         ``<paf_gz_out>.args`` with the options used. A cached PAF is reused only
@@ -311,7 +345,10 @@ def run_minimap2_synteny(
     if not mapper:
         raise RuntimeError("Neither mm2plus nor minimap2 found in PATH")
 
-    cmd = [mapper, *options, "-t", str(threads), str(ref), str(qry)]
+    cmd = [
+        mapper, *options, "-t", str(threads), *query_batch_option(ref, qry),
+        str(ref), str(qry),
+    ]
 
     mode = "permissive" if permissive else "conservative"
     logger.info(f"Running {mapper} ({mode} mode) -> {paf_gz_out} (stderr: {err_path})")
