@@ -2505,7 +2505,8 @@ def main():
     )
     org_thresh.add_argument(
         "--chrC-max-end-gap", type=int, default=1000,
-        help="Max reference bp between the two ends of a linear chrC contig "
+        help="Max reference bp between the two ends of a chrC contig (linear or "
+             "marked circular by the assembler) "
              "for a complete chrC; contigs whose ends overlap are trimmed to "
              "one copy [1000]",
     )

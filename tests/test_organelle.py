@@ -229,9 +229,9 @@ class TestContigEnds:
         assert calls.hits["open1l"].ref_coverage == pytest.approx(0.964, abs=1e-3)
         assert calls.chrC_contig is None
         assert calls.partial["chrC"] == ["open1l"]
-        # A circular contig is closed by the assembler; a 5 kb gap is
-        # within a larger --chrC-max-end-gap
-        assert _call(tmp_path, rows, {"open1l": L}, circular={"open1l"}).chrC_contig == "open1l"
+        # Marked circular by the assembler, its ends are still tested; a 5 kb
+        # gap is within a larger --chrC-max-end-gap
+        assert _call(tmp_path, rows, {"open1l": L}, circular={"open1l"}).chrC_contig is None
         assert _call(tmp_path, rows, {"open1l": L}, max_end_gap=5_000).chrC_contig == "open1l"
 
     def test_unclosed_minus_strand_contig(self, tmp_path):
@@ -425,14 +425,27 @@ class TestConcatemers:
         assert calls.chrM_contig is None
         assert calls.hits["mwalk"].unit is None
 
-    def test_circular_preferred_over_closer_length(self, tmp_path):
+    def test_circular_mark_does_not_outrank_closure(self, tmp_path):
+        """A contig marked circular whose ends overlap by 0.3 copies is
+        trimmed like a linear one, and the contig whose ends meet exactly
+        wins."""
         lengths = {"ptg10l": CHRC, "ptg11c": int(1.3 * CHRC)}
         rows = []
         for c, L in lengths.items():
             rows += _tiled(c, "chrC", L, 0, CHRC)
         calls = _call(tmp_path, rows, lengths)
-        assert calls.chrC_contig == "ptg11c"
-        assert calls.debris == {"ptg10l"}
+        assert calls.chrC_contig == "ptg10l"
+        assert calls.debris == {"ptg11c"}
+        assert calls.hits["ptg11c"].unit.end - calls.hits["ptg11c"].unit.start == CHRC
+
+    def test_chrM_prefers_circular(self, tmp_path):
+        """chrM ends are not tested, so the assembler's mark ranks first."""
+        lengths = {"ptg20l": CHRM, "ptg21c": int(1.3 * CHRM)}
+        rows = []
+        for c, L in lengths.items():
+            rows += _tiled(c, "chrM", L, 0, CHRM)
+        calls = _call(tmp_path, rows, lengths)
+        assert calls.chrM_contig == "ptg21c"
 
 
 class TestPartialSets:

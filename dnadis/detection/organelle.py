@@ -474,12 +474,13 @@ def call_organelles(
     of the contig x identity): plastid-derived stretches of the mitogenome
     otherwise label chloroplast fragments as mitochondrial.
 
-    A linear contig of a ``closed_circle`` organelle (chrC) is complete only
-    when its ends meet on the reference (``end_join()``); one whose ends
-    overlap is trimmed to one copy (``hit.unit``).  Complete candidates are
-    ranked circular first, then by length (of the unit, if any) closest to
-    the reference, then by end overlap.  A candidate that is not selected
-    stays organelle debris.
+    A contig of a ``closed_circle`` organelle (chrC) is complete only when
+    its ends meet on the reference (``end_join()``), whether or not the
+    assembler marked it circular; one whose ends overlap is trimmed to one
+    copy (``hit.unit``).  Complete candidates are ranked circular first
+    (organelles whose ends are not tested: chrM), then by
+    length (of the unit, if any) closest to the reference, then by end
+    overlap.  A candidate that is not selected stays organelle debris.
 
     A sample can hold the organelle genome of another species (a second
     plant in the culture, contamination), and its contigs can pass the
@@ -541,16 +542,15 @@ def call_organelles(
         members = {c: (h, ev) for c, (o, h, ev) in best.items() if o == organelle}
         lo, hi = thresholds.len_bounds(organelle)
 
-        # Linear contigs whose ends do not meet on the reference; contigs
-        # whose ends overlap get the one-copy unit
+        # Contigs whose ends do not meet on the reference; contigs whose ends
+        # overlap get the one-copy unit.  Contigs the assembler marked
+        # circular are tested too: the mark is not always right.
         open_ends: Dict[str, Optional[int]] = {}
         overlap: Dict[str, int] = {}
-        # Linear contigs whose ends meet with no gap or overlap: whole circles
+        # Contigs whose ends meet with no gap or overlap: whole circles
         closed: Set[str] = set()
         if organelle in thresholds.closed_circle:
             for c, (h, ev) in members.items():
-                if c in circular:
-                    continue
                 join = end_join(ev.hsps, query_lengths[c], ref_len_of(c))
                 if join is None:
                     open_ends[c] = None
@@ -593,25 +593,32 @@ def call_organelles(
                     f"(> {thresholds.max_end_gap:,})" if gap > 0 else
                     f"its ends overlap by {-gap:,} bp on {members[c][0].ref_name}, "
                     f"but not by one copy")
+                + (" (marked circular by the assembler)" if c in circular else "")
             )
 
         def length_off(c: str) -> int:
             return abs(_effective(members[c][0], query_lengths[c])[2] - ref_len_of(c))
 
-        # Circular first; then those within one length step of the length
+        def unmarked(c: str) -> bool:
+            # Organelles whose ends are not tested (chrM): contigs the
+            # assembler did not mark circular rank last.  chrC candidates
+            # all close, tested on their ends.
+            return organelle not in thresholds.closed_circle and c not in circular
+
+        # Circular first (chrM); then those within one length step of the length
         # closest to the reference (trimmed copies of one genome differ by a
         # few bp), by the least sequence repeated at the ends; then the rest
         # by length closest to the reference
         best_off = {}
         for c in candidates:
-            k = c not in circular
+            k = unmarked(c)
             best_off[k] = min(best_off.get(k, length_off(c)), length_off(c))
 
         def near(c: str) -> bool:
-            return length_off(c) <= best_off[c not in circular] + _LENGTH_STEP * ref_len_of(c)
+            return length_off(c) <= best_off[unmarked(c)] + _LENGTH_STEP * ref_len_of(c)
 
         candidates.sort(key=lambda c: (
-            c not in circular,
+            unmarked(c),
             not near(c),
             overlap.get(c, 0) if near(c) else 0,
             length_off(c),
@@ -690,7 +697,8 @@ def call_organelles(
             # unit) and only oriented.
             unit = None if contig in partial else hit.unit
             circle = contig not in partial and (
-                contig in circular or contig in closed or unit is not None)
+                contig in closed or unit is not None
+                or (contig in circular and contig not in open_ends))
             hit.layout = organelle_layout(ev.hsps, query_lengths[contig],
                                           ref_len_of(contig), circle, unit)
             if contig == chosen:
