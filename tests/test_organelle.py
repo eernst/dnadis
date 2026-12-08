@@ -328,6 +328,29 @@ class TestContigEnds:
         assert calls.chrC_contig == "small2l"
         assert calls.hits["small2l"].unit.end == CHRC + 40
 
+    def test_whole_circle_outranks_closer_length_with_missing_junction(self, tmp_path):
+        """A contig missing 300 bp of reference where its ends meet, and one
+        whose gap is filled by 600 bp of unaligned end sequence, both closer
+        to the reference length, rank after a trimmed whole circle."""
+        from dnadis.detection.organelle import junction_missing_bp
+
+        unit = CHRC + 4_000  # the sample's plastome is longer than the reference
+        lengths = {"gap1l": CHRC - 300, "fill1l": CHRC, "ovl1l": unit + 8_000}
+        rows = [_hsp("gap1l", "chrC", 1, CHRC - 300, 301, CHRC),
+                _hsp("fill1l", "chrC", 601, CHRC, 601, CHRC),
+                # 4 kb inserted relative to the reference, then the overlap
+                _hsp("ovl1l", "chrC", 1, 70_000, 1, 70_000),
+                _hsp("ovl1l", "chrC", 74_001, unit, 70_001, CHRC),
+                _hsp("ovl1l", "chrC", unit + 1, unit + 8_000, 1, 8_000)]
+        # The filled gap closes, but 600 bp of reference are missing
+        assert end_join(_hsps(rows[1:2]), CHRC, CHRC)[0] == 0
+        calls = _call(tmp_path, rows, lengths)
+        assert junction_missing_bp(_hsps(rows[1:2]), CHRC, CHRC) == 600
+        assert junction_missing_bp(_hsps(rows[:1]), CHRC - 300, CHRC) == 300
+        assert calls.chrC_contig == "ovl1l"
+        assert calls.hits["ovl1l"].unit.end - calls.hits["ovl1l"].unit.start == unit
+        assert {"gap1l", "fill1l"} <= calls.debris
+
     def test_chrM_ends_are_not_tested(self, tmp_path):
         L = int(0.8 * CHRM)
         rows = [_hsp("m2l", "chrM", 1, L, 1, L), _hsp("m2l", "chrM", 1, CHRM - L, L + 1, CHRM)]

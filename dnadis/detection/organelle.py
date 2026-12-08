@@ -365,25 +365,15 @@ _END_MIN_HSP = 1000
 _END_MAX_FILL = 1000
 
 
-def end_join(
+def _end_pair(
     hsps: List[Tuple[int, int, float, int, int, int, bool]],
     qlen: int,
     ref_len: int,
-) -> Optional[Tuple[int, Optional[Tuple[int, int]]]]:
-    """How a linear contig's two ends meet on the circular reference.
-
-    Returns ``(gap, copy)``.  ``gap`` is the reference sequence between the
-    reference position at the contig's end and the one at its start (read
-    in the contig's direction), less the contig sequence outside those end
-    HSPs (at most ``_END_MAX_FILL``), which may fill it (down to 0);
-    negative when the ends overlap.  HSPs shorter than ``_END_MIN_HSP`` are
-    not used.
-    ``copy`` is one copy of the circle on the contig when the ends overlap:
-    from the start of the first HSP to the later contig position that
-    aligns to the same reference position (None if no HSP holds it or it
-    runs past the contig end).  Returns
-    None when no HSPs at the two ends align to the same strand.
-    """
+) -> Optional[Tuple[int, int, tuple, tuple]]:
+    """The start and end HSPs whose join on the reference leaves the
+    smallest gap: ``(gap, d, a, b)``, with ``gap`` as in ``end_join()`` and
+    ``d`` the reference bp between the two ends before any unaligned end
+    sequence fills it (negative: overlap).  None without a same-strand pair."""
     hsps = [h for h in hsps if h[1] - h[0] >= _END_MIN_HSP]
     if not hsps or qlen <= 0 or ref_len <= 0:
         return None
@@ -407,7 +397,46 @@ def end_join(
                 best = (gap, d, a, b)
     if best is None:
         return None
-    gap, d, a, b = best
+    return best
+
+
+def junction_missing_bp(
+    hsps: List[Tuple[int, int, float, int, int, int, bool]],
+    qlen: int,
+    ref_len: int,
+) -> Optional[int]:
+    """Reference bp missing where a contig's two ends meet: those between
+    the reference positions of its last and first aligned bases, whether or
+    not unaligned end sequence stands in for them (0 when the ends meet or
+    overlap; None when they do not meet on one strand)."""
+    pair = _end_pair(hsps, qlen, ref_len)
+    return None if pair is None else max(0, pair[1])
+
+
+def end_join(
+    hsps: List[Tuple[int, int, float, int, int, int, bool]],
+    qlen: int,
+    ref_len: int,
+) -> Optional[Tuple[int, Optional[Tuple[int, int]]]]:
+    """How a linear contig's two ends meet on the circular reference.
+
+    Returns ``(gap, copy)``.  ``gap`` is the reference sequence between the
+    reference position at the contig's end and the one at its start (read
+    in the contig's direction), less the contig sequence outside those end
+    HSPs (at most ``_END_MAX_FILL``), which may fill it (down to 0);
+    negative when the ends overlap.  HSPs shorter than ``_END_MIN_HSP`` are
+    not used.
+    ``copy`` is one copy of the circle on the contig when the ends overlap:
+    from the start of the first HSP to the later contig position that
+    aligns to the same reference position (None if no HSP holds it or it
+    runs past the contig end).  Returns
+    None when no HSPs at the two ends align to the same strand.
+    """
+    pair = _end_pair(hsps, qlen, ref_len)
+    if pair is None:
+        return None
+    gap, d, a, b = pair
+    hsps = [h for h in hsps if h[1] - h[0] >= _END_MIN_HSP]
     period = None
     if gap < 0:
         # Of the contig positions aligned to a's first reference base, the
@@ -477,9 +506,10 @@ def call_organelles(
     A contig of a ``closed_circle`` organelle (chrC) is complete only when
     its ends meet on the reference (``end_join()``), whether or not the
     assembler marked it circular; one whose ends overlap is trimmed to one
-    copy (``hit.unit``).  Complete candidates are ranked circular first
-    (organelles whose ends are not tested: chrM), then by
-    length (of the unit, if any) closest to the reference, then by end
+    copy (``hit.unit``).  Complete candidates are ranked whole circles
+    first (chrC: no reference sequence missing where the ends meet,
+    ``junction_missing_bp()``; chrM, whose ends are not tested: marked
+    circular), then by length (of the unit, if any) closest to the reference, then by end
     overlap.  A candidate that is not selected stays organelle debris.
 
     A sample can hold the organelle genome of another species (a second
@@ -547,6 +577,8 @@ def call_organelles(
         # circular are tested too: the mark is not always right.
         open_ends: Dict[str, Optional[int]] = {}
         overlap: Dict[str, int] = {}
+        # Reference bp missing where the ends meet (junction_missing_bp())
+        missing: Dict[str, int] = {}
         # Contigs whose ends meet with no gap or overlap: whole circles
         closed: Set[str] = set()
         if organelle in thresholds.closed_circle:
@@ -557,6 +589,7 @@ def call_organelles(
                     continue
                 gap, copy = join
                 overlap[c] = max(0, -gap)
+                missing[c] = junction_missing_bp(ev.hsps, query_lengths[c], ref_len_of(c)) or 0
                 if gap == 0:
                     closed.add(c)
                 fits = (copy is not None and copy[1] - copy[0] < query_lengths[c]
@@ -599,26 +632,29 @@ def call_organelles(
         def length_off(c: str) -> int:
             return abs(_effective(members[c][0], query_lengths[c])[2] - ref_len_of(c))
 
-        def unmarked(c: str) -> bool:
-            # Organelles whose ends are not tested (chrM): contigs the
-            # assembler did not mark circular rank last.  chrC candidates
-            # all close, tested on their ends.
-            return organelle not in thresholds.closed_circle and c not in circular
+        def incomplete(c: str) -> bool:
+            # chrC: contigs missing reference sequence where their ends meet
+            # (a gap, or unaligned end sequence in its place) rank after
+            # whole circles.  Organelles whose ends are not tested (chrM):
+            # contigs the assembler did not mark circular rank last.
+            if organelle in thresholds.closed_circle:
+                return missing.get(c, 0) > 0
+            return c not in circular
 
-        # Circular first (chrM); then those within one length step of the length
+        # Whole circles first; then those within one length step of the length
         # closest to the reference (trimmed copies of one genome differ by a
         # few bp), by the least sequence repeated at the ends; then the rest
         # by length closest to the reference
         best_off = {}
         for c in candidates:
-            k = unmarked(c)
+            k = incomplete(c)
             best_off[k] = min(best_off.get(k, length_off(c)), length_off(c))
 
         def near(c: str) -> bool:
-            return length_off(c) <= best_off[unmarked(c)] + _LENGTH_STEP * ref_len_of(c)
+            return length_off(c) <= best_off[incomplete(c)] + _LENGTH_STEP * ref_len_of(c)
 
         candidates.sort(key=lambda c: (
-            unmarked(c),
+            incomplete(c),
             not near(c),
             overlap.get(c, 0) if near(c) else 0,
             length_off(c),
