@@ -562,19 +562,19 @@ def test_query_batch_option_holds_whole_query(tmp_path, monkeypatch):
     small = sized("small.fa", 1000)
     gz = sized("qry.fa.gz", 1_500_000_000)  # ~6 Gb
 
-    # Plenty of memory: the whole query (with a 25% margin) in one batch;
+    # Plenty of memory: the whole query (with a 10% margin) in one batch;
     # never below minimap2's own 500M.
     monkeypatch.setattr(et, "available_memory_gb", lambda: 1000.0)
     assert et.query_batch_option(ref, small) == ["-K", "500M"]
-    assert et.query_batch_option(ref, gz) == ["-K", "7500M"]
+    assert et.query_batch_option(ref, gz) == ["-K", "6600M"]
     # Unknown memory: the whole query.
     monkeypatch.setattr(et, "available_memory_gb", lambda: None)
-    assert et.query_batch_option(ref, gz) == ["-K", "7500M"]
+    assert et.query_batch_option(ref, gz) == ["-K", "6600M"]
 
     # Less memory: the largest batch that fits, at least 500M.
     monkeypatch.setattr(et, "available_memory_gb", lambda: 64.0)
     k = int(et.query_batch_option(ref, gz)[1].rstrip("M")) * 1_000_000
-    assert 500_000_000 < k < 7_500_000_000
+    assert 500_000_000 < k < 6_600_000_000
     assert re_.minimap2_memory_gb(2_940_000_000, k) <= 64.0 * 0.9 + 0.1  # -K rounds up to 1M
     monkeypatch.setattr(et, "available_memory_gb", lambda: 8.0)
     assert et.query_batch_option(ref, gz) == ["-K", "500M"]
@@ -590,6 +590,34 @@ def test_available_memory_prefers_slurm_allocation(monkeypatch):
     monkeypatch.setenv("SLURM_MEM_PER_CPU", "4096")
     monkeypatch.setenv("SLURM_CPUS_ON_NODE", "8")
     assert re_.available_memory_gb() == 32.0
+
+    # Outside SLURM: the smallest of RAM, cgroup limits and available memory.
+    monkeypatch.delenv("SLURM_MEM_PER_CPU")
+    monkeypatch.setattr(re_, "_cgroup_memory_limits", lambda: [64_000_000_000])
+    monkeypatch.setattr(re_, "_mem_available_bytes", lambda: 500_000_000_000)
+    assert re_.available_memory_gb() == 64.0
+    monkeypatch.setattr(re_, "_cgroup_memory_limits", lambda: [])
+    monkeypatch.setattr(re_, "_mem_available_bytes", lambda: 2_000_000_000)
+    assert re_.available_memory_gb() == 2.0
+
+
+def test_minimap2_request_gets_whole_batch():
+    """A job given the memory it requested aligns the whole query at once."""
+    import math
+    import dnadis.utils.resource_estimation as re_
+
+    for target_bp, query_bp in [(3_500_000_000, 3_500_000_000),
+                                (3_500_000_000, 7_000_000_000),
+                                (100_000_000, 120_000_000)]:
+        allocation = math.ceil(re_.minimap2_request_gb(target_bp, query_bp))
+        assert re_.minimap2_batch_bp(target_bp, query_bp, allocation) >= (
+            re_.minimap2_whole_batch_bp(query_bp) - 1
+        )
+        # The batch passed as -K is what the memory figure covers.
+        assert re_.minimap2_memory_gb(
+            target_bp, re_.minimap2_whole_batch_bp(query_bp),
+        ) <= allocation * re_._MM2_MEMORY_HEADROOM + 1e-6
+
 
 def test_pairwise_cache_requires_same_options_record(tmp_path):
     import os

@@ -3355,7 +3355,7 @@ def main():
                             pairwise_pairs.append((pair_name, macro_tsv))
                         else:
                             res_spec = estimate_pairwise_resources(
-                                left_fasta, right_fasta, cluster_config,
+                                left_fasta, right_fasta, cluster_config, protein=pw_protein,
                             )
                             pw_threads = res_spec.cores if use_cluster_pw else args.threads
                             fut = executor.submit(
@@ -3392,7 +3392,7 @@ def main():
                         pairwise_pairs.append((pair_name, macro_tsv))
                     else:
                         res_spec = estimate_pairwise_resources(
-                            left_fasta, right_fasta, cluster_config,
+                            left_fasta, right_fasta, cluster_config, protein=pw_protein,
                         )
                         pw_threads = res_spec.cores if use_cluster_pw else args.threads
                         fut = executor.submit(
@@ -3460,7 +3460,7 @@ def main():
                         pairwise_pairs.append((pair_name, macro_tsv))
                     else:
                         res_spec = estimate_pairwise_resources(
-                            left_fasta, right_fasta, cluster_config,
+                            left_fasta, right_fasta, cluster_config, protein=pw_protein,
                         )
                         pw_threads = res_spec.cores if use_cluster_pw else args.threads
                         fut = executor.submit(

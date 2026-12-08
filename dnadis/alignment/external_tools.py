@@ -18,7 +18,7 @@ from dnadis.utils.io_utils import (
 )
 from dnadis.utils.logging_config import get_logger
 from dnadis.utils.resource_estimation import (
-    available_memory_gb, estimate_fasta_bp, minimap2_batch_bp,
+    available_memory_gb, estimate_fasta_bp, minimap2_batch_bp, minimap2_memory_gb,
 )
 
 logger = get_logger("external_tools")
@@ -190,10 +190,17 @@ def query_batch_option(ref: Path, qry: Path) -> List[str]:
     batch in input order), so it stays out of
     :func:`synteny_minimap2_options` and the options record, like ``-t``.
     """
+    ref_bp = estimate_fasta_bp(ref)
     qry_bp = estimate_fasta_bp(qry)
     memory_gb = available_memory_gb()
-    batch_bp = minimap2_batch_bp(estimate_fasta_bp(ref), qry_bp, memory_gb)
-    if batch_bp < qry_bp:
+    batch_bp = minimap2_batch_bp(ref_bp, qry_bp, memory_gb)
+    if memory_gb is not None and minimap2_memory_gb(ref_bp, batch_bp) > memory_gb:
+        logger.warning(
+            f"minimap2 alignment of {qry} to {ref} may need "
+            f"~{minimap2_memory_gb(ref_bp, batch_bp):.0f} GB, more than the "
+            f"{memory_gb:.0f} GB available"
+        )
+    elif batch_bp < qry_bp:
         logger.info(
             f"minimap2 mini-batch {batch_bp / 1e9:.1f} Gb of a ~{qry_bp / 1e9:.1f} Gb "
             f"query, to fit {memory_gb:.0f} GB of memory"
