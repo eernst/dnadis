@@ -2853,16 +2853,43 @@ def main():
         print(dump_config_template(defaults))
         sys.exit(0)
 
+    # Required options may come from --config, so they are checked after the
+    # config file is merged.
+    required = [a for a in p._actions if a.required]
+    for action in required:
+        action.required = False
     args = p.parse_args()
 
-    # Load config file if provided (CLI args override config)
+    # Load config file if provided (command line > config file > default)
     if args.config:
-        from dnadis.utils.config import load_config, merge_config_with_args
+        from dnadis.utils.config import (
+            check_config_choices, command_line_dests, load_config,
+            merge_config_with_args,
+        )
         try:
             config = load_config(args.config)
-            merge_config_with_args(config, args)
         except Exception as e:
             sys.exit(f"[error] Failed to load config file: {e}")
+        given = command_line_dests(p, sys.argv[1:])
+        list_dests = {
+            a.dest for a in p._actions
+            if isinstance(a, argparse._AppendAction) or a.nargs in ("*", "+")
+        }
+        merge_config_with_args(config, args, given=given, list_dests=list_dests)
+        try:
+            check_config_choices(p, args, config, given=given)
+        except ValueError as e:
+            sys.exit(f"[error] Invalid value in config file {args.config}: {e}")
+
+    missing = [
+        "/".join(a.option_strings) for a in required
+        if getattr(args, a.dest, None) is None
+    ]
+    if missing:
+        p.error(
+            "the following arguments are required (on the command line or "
+            f"in --config): {', '.join(missing)}"
+        )
 
     # --- Mode detection and validation ---
     is_multi = bool(getattr(args, 'fofn', None) or getattr(args, 'assembly_dir', None))

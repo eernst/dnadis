@@ -3532,6 +3532,128 @@ def test_dump_config_lists_every_schema_key(monkeypatch, capsys):
     assert "telomere_min_bp = 200" in template
 
 
+def _config_test_parser():
+    import argparse
+
+    p = argparse.ArgumentParser()
+    p.add_argument("-r", "--ref", required=True)
+    p.add_argument("--chrC-max-end-gap", type=int, default=1000)
+    p.add_argument("--layout", choices=["a", "b"], default="a")
+    p.add_argument("--pattern", action="append", default=None)
+    p.add_argument("--outgroup", action="append", default=[])
+    p.add_argument("--skip-plot", action="store_true")
+    p.add_argument("--cluster", action="store_true")
+    return p
+
+
+def _merged(argv, config):
+    import argparse
+    from dnadis.utils.config import command_line_dests, merge_config_with_args
+
+    p = _config_test_parser()
+    args = p.parse_args(argv)
+    given = command_line_dests(p, argv)
+    list_dests = {
+        a.dest for a in p._actions if isinstance(a, argparse._AppendAction)
+    }
+    merge_config_with_args(config, args, given=given, list_dests=list_dests)
+    return args
+
+
+def test_config_overrides_non_none_default():
+    args = _merged(["-r", "ref.fa"], {"chrC_max_end_gap": 5000, "layout": "b"})
+    assert args.chrC_max_end_gap == 5000
+    assert args.layout == "b"
+
+
+def test_command_line_overrides_config():
+    args = _merged(
+        ["-r", "ref.fa", "--chrC-max-end-gap", "1000", "--layout=a"],
+        {"chrC_max_end_gap": 5000, "layout": "b", "ref": "other.fa"},
+    )
+    # Equal to the default, but given on the command line.
+    assert args.chrC_max_end_gap == 1000
+    assert args.layout == "a"
+    assert args.ref == "ref.fa"
+
+
+def test_config_list_options():
+    args = _merged(["-r", "ref.fa"], {"pattern": "^chr", "outgroup": ["x", "y"]})
+    assert args.pattern == ["^chr"]
+    assert args.outgroup == ["x", "y"]
+    args = _merged(["-r", "ref.fa", "--outgroup", "z"], {"outgroup": ["x", "y"]})
+    assert args.outgroup == ["z"]
+
+
+def test_config_boolean_options():
+    args = _merged(["-r", "ref.fa"], {"skip_plot": True, "cluster": False})
+    assert args.skip_plot is True and args.cluster is False
+    args = _merged(["-r", "ref.fa", "--skip-plot"], {"skip_plot": False})
+    assert args.skip_plot is True
+
+
+def test_config_choice_is_checked():
+    from dnadis.utils.config import check_config_choices
+
+    p = _config_test_parser()
+    args = _merged(["-r", "ref.fa"], {"layout": "c"})
+    with pytest.raises(ValueError, match="layout = 'c' is not one of: a, b"):
+        check_config_choices(p, args, {"layout": "c"})
+    # A valid command-line value wins over the invalid config value.
+    args = _merged(["-r", "ref.fa", "--layout", "b"], {"layout": "c"})
+    check_config_choices(p, args, {"layout": "c"}, given={"layout"})
+
+
+def _run_main_with_config(monkeypatch, tmp_path, toml, extra=()):
+    from dnadis import cli
+
+    ref = tmp_path / "ref.fa"
+    qry = tmp_path / "qry.fa"
+    ref.write_text(">chr1\nACGT\n")
+    qry.write_text(">ctg1\nACGT\n")
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(toml.format(ref=ref, out=tmp_path / "out"))
+    monkeypatch.setattr(
+        sys, "argv", ["dnadis.py", "-q", str(qry), "--config", str(cfg), *extra],
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    return str(exc.value)
+
+
+def test_main_applies_config_over_defaults(monkeypatch, tmp_path):
+    """Required options and options with defaults come from the config, and
+    the command line still wins. Both runs stop at argument checks that come
+    after the merge."""
+    toml = (
+        '[required]\nref = "{ref}"\noutput_dir = "{out}"\n'
+        "[sister_anchoring]\nsister_min_votes = 0\n"
+    )
+    msg = _run_main_with_config(monkeypatch, tmp_path, toml)
+    assert "--sister-min-votes must be at least 1, got 0" in msg
+    msg = _run_main_with_config(
+        monkeypatch, tmp_path, toml + '[synteny]\nsynteny_mode = "protein"\n',
+        extra=["--sister-min-votes", "2", "--synteny-mode", "nucleotide",
+               "--cobiont-min-coverage", "2"],
+    )
+    assert "--cobiont-min-coverage must be between 0.0 and 1.0, got 2.0" in msg
+
+
+def test_main_rejects_invalid_config_choice(monkeypatch, tmp_path):
+    toml = (
+        '[required]\nref = "{ref}"\noutput_dir = "{out}"\n'
+        '[synteny]\nsynteny_mode = "protien"\n'
+    )
+    msg = _run_main_with_config(monkeypatch, tmp_path, toml)
+    assert msg.startswith("[error] Invalid value in config file")
+    assert "synteny_mode = 'protien' is not one of: protein, nucleotide" in msg
+
+
+def test_main_requires_ref_from_command_line_or_config(monkeypatch, tmp_path, capsys):
+    _run_main_with_config(monkeypatch, tmp_path, '[required]\noutput_dir = "{out}"\n')
+    assert "-r/--ref" in capsys.readouterr().err
+
+
 def test_ragtag_agp_keeps_unplaced_contigs_out_of_the_scaffold(tmp_path):
     """Only rows of <ref>_RagTag are placed; RagTag's own scaffolds for
     unplaced contigs (also suffixed _RagTag) are reported as unplaced, even

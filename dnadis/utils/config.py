@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Collection, Dict, Optional, Sequence, Set
 
 import tomllib
 
@@ -269,48 +269,81 @@ def load_config(path: Path) -> Dict[str, Any]:
     return flat_config
 
 
-def merge_config_with_args(config: Dict[str, Any], args: argparse.Namespace) -> None:
-    """Merge configuration from TOML file with command-line arguments.
+def command_line_dests(parser: argparse.ArgumentParser, argv: Sequence[str]) -> Set[str]:
+    """Return the dest names of the options given in ``argv``.
 
-    Command-line arguments take precedence over config file values.
-    Only sets config values if the argparse argument has its default value.
+    ``argv`` is parsed a second time with every default suppressed, so only
+    options present on the command line appear in the namespace.
+    """
+    saved = [(a, a.default, a.required) for a in parser._actions]
+    try:
+        for action, _, _ in saved:
+            action.default = argparse.SUPPRESS
+            action.required = False
+        given, _ = parser.parse_known_args(list(argv))
+    finally:
+        for action, default, required in saved:
+            action.default = default
+            action.required = required
+    return set(vars(given))
+
+
+def merge_config_with_args(
+    config: Dict[str, Any],
+    args: argparse.Namespace,
+    given: Collection[str] = (),
+    list_dests: Collection[str] = (),
+) -> None:
+    """Merge configuration from a TOML file into parsed arguments.
+
+    Precedence is command line > config file > argparse default: every config
+    key is applied unless its option is in ``given`` (see
+    ``command_line_dests()``).
 
     Args:
         config: Configuration dictionary from load_config()
         args: Parsed command-line arguments (modified in place)
+        given: Dest names of options set on the command line
+        list_dests: Dest names of list-valued (append/nargs) options; a scalar
+            config value for one of these is wrapped in a list
     """
-    # Get default values by creating a new parser and getting defaults
-    # This is a simplified approach - we check if the current value differs from None
-    # or common defaults
     for key, value in config.items():
-        if not hasattr(args, key):
+        if not hasattr(args, key) or key in given:
             continue
-
         current_value = getattr(args, key)
+        if isinstance(value, list):
+            value = list(value)
+        elif value is not None and (key in list_dests or isinstance(current_value, list)):
+            value = [value]
+        setattr(args, key, value)
 
-        # Skip if CLI explicitly set a value (non-None for optional args)
-        # This is a heuristic - works for most cases.  An empty list is the
-        # default for append-action args (e.g. phylo_outgroup_only) and is
-        # treated as "unset" so a config-file value still applies.
-        if current_value not in (None, []) and key not in (
-            "threads", "skip_plot",
-            "max_threads_dist", "max_mem_dist", "max_time_dist",
-            "partition", "qos",
-        ):
+
+def check_config_choices(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    config: Dict[str, Any],
+    given: Collection[str] = (),
+) -> None:
+    """Check config-file values of options with ``choices``.
+
+    argparse checks choices only for command-line values, so a value from the
+    config file is checked here.
+
+    Raises:
+        ValueError: naming each option whose config value is not a choice
+    """
+    errors = []
+    for action in parser._actions:
+        if not action.choices or action.dest not in config or action.dest in given:
             continue
-
-        # For list-valued config (e.g. append-action args), accept a scalar or
-        # a list from the TOML file.
-        if isinstance(value, list) or (isinstance(current_value, list) and value is not None):
-            setattr(args, key, list(value) if isinstance(value, list) else [value])
-        # For boolean flags that default to False, only override if not set via CLI
-        elif isinstance(value, bool) and current_value is False:
-            setattr(args, key, value)
-        # For numeric defaults, be more careful
-        elif key == "threads" and current_value == 8:  # Default threads
-            setattr(args, key, value)
-        elif current_value is None:
-            setattr(args, key, value)
+        value = getattr(args, action.dest, None)
+        values = value if isinstance(value, list) else [value]
+        bad = [v for v in values if v is not None and v not in action.choices]
+        if bad:
+            choices = ", ".join(str(c) for c in action.choices)
+            errors.append(f"{action.dest} = {bad[0]!r} is not one of: {choices}")
+    if errors:
+        raise ValueError("; ".join(errors))
 
 
 def dump_config_template(args: argparse.Namespace) -> str:
