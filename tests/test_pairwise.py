@@ -539,10 +539,57 @@ def test_minimap2_synteny_writes_options_record(tmp_path, monkeypatch):
     assert "--no-long-join" in cmd
     assert cmd[-2:] == [str(ref), str(qry)]
     assert cmd[cmd.index("-t") + 1] == "4"
+    assert cmd[cmd.index("-K") + 1] == "500M"
     assert et.synteny_options_match(
         paf, et.synteny_minimap2_options("asm20", None, None, permissive=True),
     )
+    # The batch size is not part of the options record: it does not change
+    # the alignments, so a PAF made with another -K stays valid.
+    assert "-K" not in et.synteny_options_record(paf).read_text().split()
 
+
+def test_query_batch_option_holds_whole_query(tmp_path, monkeypatch):
+    import dnadis.alignment.external_tools as et
+    import dnadis.utils.resource_estimation as re_
+
+    def sized(name, n):
+        p = tmp_path / name
+        with p.open("wb") as fh:
+            fh.truncate(n)
+        return p
+
+    ref = sized("ref.fa", 3_000_000_000)  # ~2.94 Gb
+    small = sized("small.fa", 1000)
+    gz = sized("qry.fa.gz", 1_500_000_000)  # ~6 Gb
+
+    # Plenty of memory: the whole query (with a 25% margin) in one batch;
+    # never below minimap2's own 500M.
+    monkeypatch.setattr(et, "available_memory_gb", lambda: 1000.0)
+    assert et.query_batch_option(ref, small) == ["-K", "500M"]
+    assert et.query_batch_option(ref, gz) == ["-K", "7500M"]
+    # Unknown memory: the whole query.
+    monkeypatch.setattr(et, "available_memory_gb", lambda: None)
+    assert et.query_batch_option(ref, gz) == ["-K", "7500M"]
+
+    # Less memory: the largest batch that fits, at least 500M.
+    monkeypatch.setattr(et, "available_memory_gb", lambda: 64.0)
+    k = int(et.query_batch_option(ref, gz)[1].rstrip("M")) * 1_000_000
+    assert 500_000_000 < k < 7_500_000_000
+    assert re_.minimap2_memory_gb(2_940_000_000, k) <= 64.0 * 0.9 + 0.1  # -K rounds up to 1M
+    monkeypatch.setattr(et, "available_memory_gb", lambda: 8.0)
+    assert et.query_batch_option(ref, gz) == ["-K", "500M"]
+
+
+def test_available_memory_prefers_slurm_allocation(monkeypatch):
+    import dnadis.utils.resource_estimation as re_
+
+    monkeypatch.delenv("SLURM_MEM_PER_CPU", raising=False)
+    monkeypatch.setenv("SLURM_MEM_PER_NODE", "65536")
+    assert re_.available_memory_gb() == 64.0
+    monkeypatch.delenv("SLURM_MEM_PER_NODE")
+    monkeypatch.setenv("SLURM_MEM_PER_CPU", "4096")
+    monkeypatch.setenv("SLURM_CPUS_ON_NODE", "8")
+    assert re_.available_memory_gb() == 32.0
 
 def test_pairwise_cache_requires_same_options_record(tmp_path):
     import os
