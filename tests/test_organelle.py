@@ -229,9 +229,9 @@ class TestContigEnds:
         assert calls.hits["open1l"].ref_coverage == pytest.approx(0.964, abs=1e-3)
         assert calls.chrC_contig is None
         assert calls.partial["chrC"] == ["open1l"]
-        # A circular contig is closed by the assembler; a 5 kb gap is
-        # within a larger --chrC-max-end-gap
-        assert _call(tmp_path, rows, {"open1l": L}, circular={"open1l"}).chrC_contig == "open1l"
+        # Marked circular by the assembler, its ends are still tested; a 5 kb
+        # gap is within a larger --chrC-max-end-gap
+        assert _call(tmp_path, rows, {"open1l": L}, circular={"open1l"}).chrC_contig is None
         assert _call(tmp_path, rows, {"open1l": L}, max_end_gap=5_000).chrC_contig == "open1l"
 
     def test_unclosed_minus_strand_contig(self, tmp_path):
@@ -328,6 +328,29 @@ class TestContigEnds:
         assert calls.chrC_contig == "small2l"
         assert calls.hits["small2l"].unit.end == CHRC + 40
 
+    def test_whole_circle_outranks_closer_length_with_missing_junction(self, tmp_path):
+        """A contig missing 300 bp of reference where its ends meet, and one
+        whose gap is filled by 600 bp of unaligned end sequence, both closer
+        to the reference length, rank after a trimmed whole circle."""
+        from dnadis.detection.organelle import junction_missing_bp
+
+        unit = CHRC + 4_000  # the sample's plastome is longer than the reference
+        lengths = {"gap1l": CHRC - 300, "fill1l": CHRC, "ovl1l": unit + 8_000}
+        rows = [_hsp("gap1l", "chrC", 1, CHRC - 300, 301, CHRC),
+                _hsp("fill1l", "chrC", 601, CHRC, 601, CHRC),
+                # 4 kb inserted relative to the reference, then the overlap
+                _hsp("ovl1l", "chrC", 1, 70_000, 1, 70_000),
+                _hsp("ovl1l", "chrC", 74_001, unit, 70_001, CHRC),
+                _hsp("ovl1l", "chrC", unit + 1, unit + 8_000, 1, 8_000)]
+        # The filled gap closes, but 600 bp of reference are missing
+        assert end_join(_hsps(rows[1:2]), CHRC, CHRC)[0] == 0
+        calls = _call(tmp_path, rows, lengths)
+        assert junction_missing_bp(_hsps(rows[1:2]), CHRC, CHRC) == 600
+        assert junction_missing_bp(_hsps(rows[:1]), CHRC - 300, CHRC) == 300
+        assert calls.chrC_contig == "ovl1l"
+        assert calls.hits["ovl1l"].unit.end - calls.hits["ovl1l"].unit.start == unit
+        assert {"gap1l", "fill1l"} <= calls.debris
+
     def test_chrM_ends_are_not_tested(self, tmp_path):
         L = int(0.8 * CHRM)
         rows = [_hsp("m2l", "chrM", 1, L, 1, L), _hsp("m2l", "chrM", 1, CHRM - L, L + 1, CHRM)]
@@ -388,6 +411,18 @@ class TestConcatemers:
         unit = calls.hits["cat"].unit
         assert (unit.start, unit.end) == (off, off + CHRC)
 
+    def test_short_concatemer_with_reference_start_late_in_a_copy(self, tmp_path):
+        """1.7 copies whose reference start is 80% into the first copy: no
+        window starting at the reference start fits, one at another anchor
+        position does."""
+        L, off = int(1.7 * CHRC), int(0.8 * CHRC)
+        rows = [_hsp("cat", "chrC", 1, off, CHRC - off + 1, CHRC),
+                _hsp("cat", "chrC", off + 1, L, 1, L - off)]
+        calls = _call(tmp_path, rows, {"cat": L})
+        assert calls.chrC_contig == "cat"
+        unit = calls.hits["cat"].unit
+        assert unit.end - unit.start == CHRC and unit.ref_coverage == pytest.approx(1.0)
+
     def test_reverse_strand_concatemer(self, tmp_path):
         L = 3 * CHRC
         rows = [_hsp("rev", "chrC", q, q + CHRC - 1, CHRC, 1) for q in range(1, L, CHRC)]
@@ -413,14 +448,27 @@ class TestConcatemers:
         assert calls.chrM_contig is None
         assert calls.hits["mwalk"].unit is None
 
-    def test_circular_preferred_over_closer_length(self, tmp_path):
+    def test_circular_mark_does_not_outrank_closure(self, tmp_path):
+        """A contig marked circular whose ends overlap by 0.3 copies is
+        trimmed like a linear one, and the contig whose ends meet exactly
+        wins."""
         lengths = {"ptg10l": CHRC, "ptg11c": int(1.3 * CHRC)}
         rows = []
         for c, L in lengths.items():
             rows += _tiled(c, "chrC", L, 0, CHRC)
         calls = _call(tmp_path, rows, lengths)
-        assert calls.chrC_contig == "ptg11c"
-        assert calls.debris == {"ptg10l"}
+        assert calls.chrC_contig == "ptg10l"
+        assert calls.debris == {"ptg11c"}
+        assert calls.hits["ptg11c"].unit.end - calls.hits["ptg11c"].unit.start == CHRC
+
+    def test_chrM_prefers_circular(self, tmp_path):
+        """chrM ends are not tested, so the assembler's mark ranks first."""
+        lengths = {"ptg20l": CHRM, "ptg21c": int(1.3 * CHRM)}
+        rows = []
+        for c, L in lengths.items():
+            rows += _tiled(c, "chrM", L, 0, CHRM)
+        calls = _call(tmp_path, rows, lengths)
+        assert calls.chrM_contig == "ptg21c"
 
 
 class TestPartialSets:
@@ -443,6 +491,8 @@ class TestPartialSets:
         assert calls.set_ref_coverage["chrM"] == pytest.approx(0.95, abs=1e-3)
         assert {"ptg22l", "ptg23l"} <= calls.debris
         assert calls.hits["ptg21l"].status == "partial"
+        # Members are oriented, not rotated, circular or not
+        assert not calls.hits["ptg20c"].layout.circle
 
     def test_set_below_threshold_is_debris(self, tmp_path):
         rows = [_hsp("a", "chrM", 1, 200_000, 1, 200_000),
@@ -462,6 +512,20 @@ class TestPartialSets:
         assert "chrM" not in calls.partial
         assert calls.hits["numt"].coverage == pytest.approx(0.6)
         assert "numt" in calls.debris
+
+    def test_member_with_overlapping_ends_is_written_whole(self, tmp_path):
+        """A linear contig whose ends overlap by one copy, but whose copy
+        misses 10 kb of the reference (0.93 ref cov), is a partial set
+        member: written whole, oriented but not rotated to its copy."""
+        L = 142_000
+        rows = [_hsp("gap1l", "chrC", 1, 30_000, 30_001, 60_000),
+                _hsp("gap1l", "chrC", 30_001, 100_000, 70_001, CHRC),
+                _hsp("gap1l", "chrC", 100_001, 130_000, 1, 30_000),
+                _hsp("gap1l", "chrC", 130_001, L, 30_001, 42_000)]
+        calls = _call(tmp_path, rows, {"gap1l": L})
+        hit = calls.hits["gap1l"]
+        assert calls.partial["chrC"] == ["gap1l"] and hit.unit is not None
+        assert (hit.layout.reverse, hit.layout.origin, hit.layout.circle) == (False, 0, False)
 
     def test_set_threshold_flag(self, tmp_path):
         # Together 400 kb of 470 kb (0.85): below the 0.90 default
@@ -839,3 +903,216 @@ def test_removed_tolerance_flag_warns():
                          capture_output=True, text=True)
     assert "--chrM-len-tolerance is no longer used" in res.stderr
     assert "unrecognized arguments" not in res.stderr
+
+
+# ---------------------------------------------------------------------------
+# Writing organelles: RefSeq plastome layout, reference layout, SSC isomer
+# ---------------------------------------------------------------------------
+
+_CODON = {"A": "GCT", "R": "CGT", "N": "AAT", "D": "GAT", "C": "TGT", "Q": "CAA", "E": "GAA",
+          "G": "GGT", "H": "CAT", "I": "ATT", "L": "CTT", "K": "AAA", "M": "ATG", "F": "TTT",
+          "P": "CCT", "S": "TCT", "T": "ACT", "W": "TGG", "Y": "TAT", "V": "GTT"}
+
+
+def _psbA_cds():
+    """A psbA coding sequence: the bundled Arabidopsis D1 protein back-translated."""
+    from dnadis.detection.organelle import PSBA_PROTEINS
+    from dnadis.utils.sequence_utils import read_fasta_sequences
+
+    prot = next(v for k, v in read_fasta_sequences(PSBA_PROTEINS).items() if "ARATH" in k)
+    return "".join(_CODON[a] for a in prot) + "TAA"
+
+
+def _plastome(rng, lsc=20_000, ir=4_000, ssc=3_000, psbA_at=300):
+    """RefSeq-layout plastome of random sequence (LSC-IRb-SSC-IRa), with
+    psbA on the minus strand *psbA_at* bp into the LSC; and its parts."""
+    from dnadis.utils.sequence_utils import reverse_complement
+
+    def rand(n):
+        return "".join(rng.choice("ACGT") for _ in range(n))
+    gene = reverse_complement(_psbA_cds())
+    # Single-copy ends that cannot pair across the IR copies (A with A), so
+    # that the IRs do not extend into them by chance
+    parts = {"lsc": "A" + rand(psbA_at - 1) + gene + rand(lsc - psbA_at - len(gene) - 1) + "A",
+             "ir": rand(ir), "ssc": "A" + rand(ssc - 2) + "A"}
+    seq = parts["lsc"] + parts["ir"] + parts["ssc"] + reverse_complement(parts["ir"])
+    return seq, parts
+
+
+def _need(*exes):
+    from dnadis.utils.io_utils import have_exe
+    if not all(have_exe(e) for e in exes):
+        pytest.skip("needs " + ", ".join(exes))
+
+
+def test_organelle_layout_rotates_to_reference_start():
+    from dnadis.detection.organelle import organelle_layout
+
+    L, r = 100_000, 30_000
+    # contig = ref[r:] + ref[:r], read on the plus strand
+    rows = [_hsp("c", "chrC", 1, L - r, r + 1, L), _hsp("c", "chrC", L - r + 1, L, 1, r)]
+    lay = organelle_layout(_hsps(rows), L, L, circle=True)
+    assert (lay.reverse, lay.origin, lay.circle) == (False, L - r, True)
+    # The same contig reverse-complemented: minus-strand HSPs
+    rows = [_hsp("c", "chrC", r + 1, L, L, r + 1), _hsp("c", "chrC", 1, r, r, 1)]
+    lay = organelle_layout(_hsps(rows), L, L, circle=True)
+    assert (lay.reverse, lay.origin) == (True, L - r)
+    # A linear contig is only oriented
+    lay = organelle_layout(_hsps(rows), L, L, circle=False)
+    assert (lay.reverse, lay.origin, lay.circle) == (True, 0, False)
+
+
+def test_organelle_layout_extrapolates_over_unaligned_reference_start():
+    from dnadis.detection.organelle import organelle_layout
+
+    L, r = 100_000, 30_000
+    # The first 500 bp of the reference do not align (divergent)
+    rows = [_hsp("c", "chrC", 1, L - r, r + 1, L), _hsp("c", "chrC", L - r + 501, L, 501, r)]
+    assert organelle_layout(_hsps(rows), L, L, circle=True).origin == L - r
+
+
+def test_organelle_layout_of_a_unit_is_in_unit_coordinates():
+    from dnadis.detection.organelle import organelle_layout
+    from dnadis.models import OrganelleUnit
+
+    L = 100_000
+    # Two copies, the unit is the second one, shifted by 10 kb
+    rows = [_hsp("c", "chrC", 1, L, 1, L), _hsp("c", "chrC", L + 1, 2 * L, 1, L)]
+    unit = OrganelleUnit(L - 10_000, 2 * L - 10_000, False, 1.0, 1.0, 1.0)
+    assert organelle_layout(_hsps(rows), 2 * L, L, circle=True, unit=unit).origin == 10_000
+
+
+def test_strand_vote_ignores_repeat_cross_matches():
+    """A contig collinear on the plus strand over 60 kb and holding a repeat
+    whose copies match the reference's minus strand many times."""
+    from dnadis.detection.organelle import organelle_layout
+
+    rows = [_hsp("c", "chrM", 1, 60_000, 1, 60_000)]
+    rows += [_hsp("c", "chrM", 20_001 + i * 10_000, 30_000 + i * 10_000,
+                  200_000 + j * 10_000, 190_001 + j * 10_000)
+             for i in range(4) for j in range(3)]
+    assert organelle_layout(_hsps(rows), 60_000, CHRM, circle=False).reverse is False
+
+
+def test_inverted_repeat_pair_and_plastome_regions():
+    import random
+    from dnadis.detection.organelle import inverted_repeat_pair, plastome_regions
+
+    seq, p = _plastome(random.Random(3))
+    assert inverted_repeat_pair(seq) == (20_000, 24_000, 27_000, 31_000)
+    assert plastome_regions(seq) == ((0, 20_000), (24_000, 27_000), 4_000)
+    assert inverted_repeat_pair(p["lsc"]) is None and plastome_regions(p["lsc"]) is None
+    # Starting inside the SSC: the SSC runs across the sequence end
+    rot = seq[25_000:] + seq[:25_000]
+    assert plastome_regions(rot) == ((6_000, 26_000), (30_000, 33_000), 4_000)
+    # Starting inside an IR copy
+    rot = seq[22_000:] + seq[:22_000]
+    assert plastome_regions(rot) == ((9_000, 29_000), (2_000, 5_000), 4_000)
+
+
+def test_organelle_sequence_applies_unit_strand_and_rotation():
+    from dnadis.detection.organelle import organelle_sequence
+    from dnadis.models import OrganelleLayout
+    from dnadis.utils.sequence_utils import reverse_complement as rc
+
+    seq = "TTACGTACGGA"
+    assert organelle_sequence(seq, None, OrganelleLayout(False, 2, circle=True)) == seq[2:] + seq[:2]
+    assert organelle_sequence(seq, (2, 8, True), None) == rc(seq[2:8])
+    w = rc(seq[2:8])
+    assert organelle_sequence(seq, (2, 8, True), OrganelleLayout(True, 1, circle=True)) == w[1:] + w[:1]
+
+
+@pytest.mark.parametrize("flip,shift", [(False, 0), (True, 13_000), (False, 25_000), (True, 30_500)])
+def test_refseq_plastome_layout(tmp_path, flip, shift):
+    """Any rotation and strand of a RefSeq-layout plastome, in either isomer,
+    is put back to its start; the SSC is left as assembled."""
+    import random
+    from dnadis.detection.organelle import find_psbA, organelle_sequence, refseq_plastome_layout
+    from dnadis.utils.sequence_utils import reverse_complement as rc
+
+    _need("miniprot")
+    ref, p = _plastome(random.Random(5))
+    other = p["lsc"] + p["ir"] + rc(p["ssc"]) + rc(p["ir"])
+    for isomer in (ref, other):
+        contig = isomer[shift:] + isomer[:shift]
+        contig = rc(contig) if flip else contig
+        psbA = find_psbA({"c": contig}, tmp_path).get("c")
+        layout, note = refseq_plastome_layout(contig, psbA)
+        assert note == "" and layout.basis == "refseq"
+        assert organelle_sequence(contig, None, layout) == isomer
+
+
+def test_refseq_layout_needs_psbA_and_irs():
+    import random
+    from dnadis.detection.organelle import refseq_plastome_layout
+
+    seq, p = _plastome(random.Random(5))
+    assert refseq_plastome_layout(seq, None) == (None, "psbA not found")
+    assert refseq_plastome_layout(p["lsc"], (300, 1362, True)) == (None, "no inverted repeat pair")
+    assert refseq_plastome_layout(seq, (21_000, 22_062, True)) == (
+        None, "psbA is outside the large single-copy region")
+
+
+def test_normalize_plastome_reference(tmp_path):
+    import random
+    from dnadis.detection.organelle import normalize_plastome
+    from dnadis.utils.sequence_utils import reverse_complement as rc
+
+    _need("miniprot")
+    ref, _ = _plastome(random.Random(9))
+    assert normalize_plastome(ref, tmp_path / "a") == (ref, "already in the RefSeq layout")
+    seq, done = normalize_plastome(rc(ref[27_000:] + ref[:27_000]), tmp_path / "b")
+    assert seq == ref and "reverse strand" in done
+
+
+def _detect(tmp_path, ref, contig, name="ptg000001c", **kw):
+    from dnadis.detection.organelle import OrganelleThresholds, detect_organelles
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "chrC.fa").write_text(f">chrC\n{ref}\n")
+    (tmp_path / "q.fa").write_text(f">{name}\n{contig}\n")
+    calls = detect_organelles(
+        tmp_path / "q.fa", {name: len(contig)}, tmp_path / "chrC.fa", None,
+        tmp_path / "w", 1, circular_contigs={name}, thresholds=OrganelleThresholds(**kw))
+    return calls.hits[name]
+
+
+def test_detect_organelles_refseq_layout_keeps_the_assembled_isomer(tmp_path):
+    """Real megablast + miniprot: a contig in the other isomer, reverse
+    complemented and rotated, is written from the RefSeq start with its SSC
+    as assembled, and reported as the opposite isomer."""
+    import random
+    from dnadis.detection.organelle import organelle_sequence
+    from dnadis.utils.sequence_utils import reverse_complement as rc
+
+    _need("blastn", "makeblastdb", "miniprot")
+    ref, p = _plastome(random.Random(7))
+    other = p["lsc"] + p["ir"] + rc(p["ssc"]) + rc(p["ir"])
+    contig = rc(other[13_000:] + other[:13_000])
+    hit = _detect(tmp_path, ref, contig)
+    assert (hit.layout.basis, hit.layout.ssc_status) == ("refseq", "opposite_to_reference")
+    assert organelle_sequence(contig, None, hit.layout) == other
+
+
+def test_detect_organelles_reference_and_assembled_layouts(tmp_path):
+    """The reference layout follows a reference that starts at an IR
+    boundary; the assembled layout writes the contig as it is."""
+    import random
+    from dnadis.detection.organelle import organelle_sequence
+    from dnadis.utils.sequence_utils import reverse_complement as rc
+
+    _need("blastn", "makeblastdb", "miniprot")
+    seq, _ = _plastome(random.Random(11))
+    ref = seq[27_000:] + seq[:27_000]
+    contig = rc(seq[9_000:] + seq[:9_000])
+    hit = _detect(tmp_path / "r", ref, contig, layout="reference")
+    assert (hit.layout.basis, hit.layout.ssc_status) == ("reference", "as_reference")
+    assert organelle_sequence(contig, None, hit.layout) == ref
+    hit = _detect(tmp_path / "a", ref, contig, layout="assembled")
+    assert hit.layout.basis == "assembled"
+    assert organelle_sequence(contig, None, hit.layout) == contig
+    # The whole contig reads on the reference's minus strand; the isomer
+    # is the reference's
+    assert hit.layout.ssc_status == "as_reference"
+    hit = _detect(tmp_path / "s", ref, contig)
+    assert organelle_sequence(contig, None, hit.layout) == seq

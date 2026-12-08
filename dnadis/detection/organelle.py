@@ -7,14 +7,15 @@ using BLAST-based alignment to reference organelle sequences.
 """
 from __future__ import annotations
 
+import subprocess
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from dnadis.detection.blast import run_makeblastdb, run_blastn_megablast
-from dnadis.models import OrganelleCalls, OrganelleHit, OrganelleUnit
-from dnadis.utils.io_utils import merge_intervals, open_maybe_gzip, replace_if_changed
+from dnadis.models import OrganelleCalls, OrganelleHit, OrganelleLayout, OrganelleUnit
+from dnadis.utils.io_utils import have_exe, merge_intervals, open_maybe_gzip, replace_if_changed
 from dnadis.utils.logging_config import get_logger
 from dnadis.utils.reference_utils import (
     bare_organelle_names_allowed,
@@ -27,6 +28,7 @@ from dnadis.utils.sequence_utils import (
     write_filtered_fasta,
     is_hifiasm_circular,
     read_fasta_sequences,
+    reverse_complement,
     write_fasta,
 )
 
@@ -73,11 +75,14 @@ def _write_organelle_refs(
     chosen: Dict[Tuple[str, Optional[str]], Tuple[Path, str]],
     organelle: str,
     out_path: Path,
+    normalize: bool = False,
 ) -> Optional[Path]:
     """Write every reference of *organelle* to *out_path*, named chrC/chrC_A...
 
-    *chosen* maps (organelle, tag) to (source FASTA, sequence id).  The file
-    is replaced only when its content changes.
+    *chosen* maps (organelle, tag) to (source FASTA, sequence id).  With
+    *normalize*, each sequence is written in the RefSeq plastome layout
+    (``normalize_plastome()``).  The file is replaced only when its content
+    changes.
     """
     keys = sorted((k for k in chosen if k[0] == organelle), key=lambda k: (k[1] or ""))
     if not keys:
@@ -95,6 +100,9 @@ def _write_organelle_refs(
         logger.info(
             f"{name} reference: {seq_id} from {src.name} ({len(out[name]):,} bp)"
         )
+        if normalize:
+            out[name], done = normalize_plastome(out[name], out_path.parent / f"{name}_layout", name)
+            logger.info(f"{name} reference in the RefSeq layout: {done}")
     tmp = out_path.with_suffix(out_path.suffix + ".tmp")
     write_fasta(out, tmp)
     replace_if_changed(tmp, out_path)
@@ -107,6 +115,7 @@ def prepare_organelle_references(
     chrM_ref_arg: Optional[str],
     work_dir: Path,
     ref_norm_to_orig: Optional[Dict[str, str]] = None,
+    layout: str = "refseq",
 ) -> Tuple[Optional[Path], Optional[Path]]:
     """Prepare organelle reference FASTAs, one per organelle.
 
@@ -116,7 +125,10 @@ def prepare_organelle_references(
     NCBI-style description.  ``--chrC-ref``/``--chrM-ref`` replace the
     reference's sequences for that organelle; every sequence in such a file
     is used, tagged when its name carries a species tag.  Sequences are
-    named chrC, chrC_A, ... in the written files.
+    named chrC, chrC_A, ... in the written files.  Unless *layout* is
+    ``reference``, plastome references are rotated and oriented to the
+    RefSeq layout (``normalize_plastome()``), the layout contigs are written
+    in; mitochondrial references are used as given.
 
     Returns (chrC_fasta_path, chrM_fasta_path); None for an organelle with
     no reference.
@@ -156,7 +168,8 @@ def prepare_organelle_references(
 
     paths = []
     for organelle in ("chrC", "chrM"):
-        p = _write_organelle_refs(chosen, organelle, work_dir / f"{organelle}_ref.fa")
+        p = _write_organelle_refs(chosen, organelle, work_dir / f"{organelle}_ref.fa",
+                                  normalize=organelle == "chrC" and layout != "reference")
         if p is None:
             logger.info(f"No {organelle} reference found")
         paths.append(p)
@@ -200,6 +213,10 @@ class OrganelleThresholds:
     # nearly all of the reference.  Not chrM (repeat-graph walks).
     closed_circle: Tuple[str, ...] = ("chrC",)
     max_end_gap: int = 1000
+    # How complete organelles are written (apply_organelle_layouts()):
+    # refseq (plastid circles in the RefSeq layout, others like the
+    # reference), reference, or assembled
+    layout: str = "refseq"
     len_ratio: Tuple[Tuple[str, float, float], ...] = (
         ("chrC", 0.90, 1.50),
         ("chrM", 0.50, 3.00),
@@ -348,25 +365,15 @@ _END_MIN_HSP = 1000
 _END_MAX_FILL = 1000
 
 
-def end_join(
+def _end_pair(
     hsps: List[Tuple[int, int, float, int, int, int, bool]],
     qlen: int,
     ref_len: int,
-) -> Optional[Tuple[int, Optional[Tuple[int, int]]]]:
-    """How a linear contig's two ends meet on the circular reference.
-
-    Returns ``(gap, copy)``.  ``gap`` is the reference sequence between the
-    reference position at the contig's end and the one at its start (read
-    in the contig's direction), less the contig sequence outside those end
-    HSPs (at most ``_END_MAX_FILL``), which may fill it (down to 0);
-    negative when the ends overlap.  HSPs shorter than ``_END_MIN_HSP`` are
-    not used.
-    ``copy`` is one copy of the circle on the contig when the ends overlap:
-    from the start of the first HSP to the later contig position that
-    aligns to the same reference position (None if no HSP holds it or it
-    runs past the contig end).  Returns
-    None when no HSPs at the two ends align to the same strand.
-    """
+) -> Optional[Tuple[int, int, tuple, tuple]]:
+    """The start and end HSPs whose join on the reference leaves the
+    smallest gap: ``(gap, d, a, b)``, with ``gap`` as in ``end_join()`` and
+    ``d`` the reference bp between the two ends before any unaligned end
+    sequence fills it (negative: overlap).  None without a same-strand pair."""
     hsps = [h for h in hsps if h[1] - h[0] >= _END_MIN_HSP]
     if not hsps or qlen <= 0 or ref_len <= 0:
         return None
@@ -390,7 +397,46 @@ def end_join(
                 best = (gap, d, a, b)
     if best is None:
         return None
-    gap, d, a, b = best
+    return best
+
+
+def junction_missing_bp(
+    hsps: List[Tuple[int, int, float, int, int, int, bool]],
+    qlen: int,
+    ref_len: int,
+) -> Optional[int]:
+    """Reference bp missing where a contig's two ends meet: those between
+    the reference positions of its last and first aligned bases, whether or
+    not unaligned end sequence stands in for them (0 when the ends meet or
+    overlap; None when they do not meet on one strand)."""
+    pair = _end_pair(hsps, qlen, ref_len)
+    return None if pair is None else max(0, pair[1])
+
+
+def end_join(
+    hsps: List[Tuple[int, int, float, int, int, int, bool]],
+    qlen: int,
+    ref_len: int,
+) -> Optional[Tuple[int, Optional[Tuple[int, int]]]]:
+    """How a linear contig's two ends meet on the circular reference.
+
+    Returns ``(gap, copy)``.  ``gap`` is the reference sequence between the
+    reference position at the contig's end and the one at its start (read
+    in the contig's direction), less the contig sequence outside those end
+    HSPs (at most ``_END_MAX_FILL``), which may fill it (down to 0);
+    negative when the ends overlap.  HSPs shorter than ``_END_MIN_HSP`` are
+    not used.
+    ``copy`` is one copy of the circle on the contig when the ends overlap:
+    from the start of the first HSP to the later contig position that
+    aligns to the same reference position (None if no HSP holds it or it
+    runs past the contig end).  Returns
+    None when no HSPs at the two ends align to the same strand.
+    """
+    pair = _end_pair(hsps, qlen, ref_len)
+    if pair is None:
+        return None
+    gap, d, a, b = pair
+    hsps = [h for h in hsps if h[1] - h[0] >= _END_MIN_HSP]
     period = None
     if gap < 0:
         # Of the contig positions aligned to a's first reference base, the
@@ -457,12 +503,14 @@ def call_organelles(
     of the contig x identity): plastid-derived stretches of the mitogenome
     otherwise label chloroplast fragments as mitochondrial.
 
-    A linear contig of a ``closed_circle`` organelle (chrC) is complete only
-    when its ends meet on the reference (``end_join()``); one whose ends
-    overlap is trimmed to one copy (``hit.unit``).  Complete candidates are
-    ranked circular first, then by length (of the unit, if any) closest to
-    the reference, then by end overlap.  A candidate that is not selected
-    stays organelle debris.
+    A contig of a ``closed_circle`` organelle (chrC) is complete only when
+    its ends meet on the reference (``end_join()``), whether or not the
+    assembler marked it circular; one whose ends overlap is trimmed to one
+    copy (``hit.unit``).  Complete candidates are ranked whole circles
+    first (chrC: no reference sequence missing where the ends meet,
+    ``junction_missing_bp()``; chrM, whose ends are not tested: marked
+    circular), then by length (of the unit, if any) closest to the reference, then by end
+    overlap.  A candidate that is not selected stays organelle debris.
 
     A sample can hold the organelle genome of another species (a second
     plant in the culture, contamination), and its contigs can pass the
@@ -524,20 +572,26 @@ def call_organelles(
         members = {c: (h, ev) for c, (o, h, ev) in best.items() if o == organelle}
         lo, hi = thresholds.len_bounds(organelle)
 
-        # Linear contigs whose ends do not meet on the reference; contigs
-        # whose ends overlap get the one-copy unit
+        # Contigs whose ends do not meet on the reference; contigs whose ends
+        # overlap get the one-copy unit.  Contigs the assembler marked
+        # circular are tested too: the mark is not always right.
         open_ends: Dict[str, Optional[int]] = {}
         overlap: Dict[str, int] = {}
+        # Reference bp missing where the ends meet (junction_missing_bp())
+        missing: Dict[str, int] = {}
+        # Contigs whose ends meet with no gap or overlap: whole circles
+        closed: Set[str] = set()
         if organelle in thresholds.closed_circle:
             for c, (h, ev) in members.items():
-                if c in circular:
-                    continue
                 join = end_join(ev.hsps, query_lengths[c], ref_len_of(c))
                 if join is None:
                     open_ends[c] = None
                     continue
                 gap, copy = join
                 overlap[c] = max(0, -gap)
+                missing[c] = junction_missing_bp(ev.hsps, query_lengths[c], ref_len_of(c)) or 0
+                if gap == 0:
+                    closed.add(c)
                 fits = (copy is not None and copy[1] - copy[0] < query_lengths[c]
                         and lo <= (copy[1] - copy[0]) / ref_len_of(c) <= hi)
                 # An overlap longer than the allowed gap must hold one copy:
@@ -572,25 +626,35 @@ def call_organelles(
                     f"(> {thresholds.max_end_gap:,})" if gap > 0 else
                     f"its ends overlap by {-gap:,} bp on {members[c][0].ref_name}, "
                     f"but not by one copy")
+                + (" (marked circular by the assembler)" if c in circular else "")
             )
 
         def length_off(c: str) -> int:
             return abs(_effective(members[c][0], query_lengths[c])[2] - ref_len_of(c))
 
-        # Circular first; then those within one length step of the length
+        def incomplete(c: str) -> bool:
+            # chrC: contigs missing reference sequence where their ends meet
+            # (a gap, or unaligned end sequence in its place) rank after
+            # whole circles.  Organelles whose ends are not tested (chrM):
+            # contigs the assembler did not mark circular rank last.
+            if organelle in thresholds.closed_circle:
+                return missing.get(c, 0) > 0
+            return c not in circular
+
+        # Whole circles first; then those within one length step of the length
         # closest to the reference (trimmed copies of one genome differ by a
         # few bp), by the least sequence repeated at the ends; then the rest
         # by length closest to the reference
         best_off = {}
         for c in candidates:
-            k = c not in circular
+            k = incomplete(c)
             best_off[k] = min(best_off.get(k, length_off(c)), length_off(c))
 
         def near(c: str) -> bool:
-            return length_off(c) <= best_off[c not in circular] + _LENGTH_STEP * ref_len_of(c)
+            return length_off(c) <= best_off[incomplete(c)] + _LENGTH_STEP * ref_len_of(c)
 
         candidates.sort(key=lambda c: (
-            c not in circular,
+            incomplete(c),
             not near(c),
             overlap.get(c, 0) if near(c) else 0,
             length_off(c),
@@ -662,7 +726,17 @@ def call_organelles(
             calls.set_ref_coverage[organelle] = h.unit.ref_coverage if h.unit else h.ref_coverage
             calls.ref_name[organelle] = h.ref_name
 
-        for contig, (hit, _) in members.items():
+        for contig, (hit, ev) in members.items():
+            # A circle (circular contig, one-copy unit, or linear contig whose
+            # ends meet) is rotated to the reference start.  Partial set
+            # members hold part of the genome: written whole (never as their
+            # unit) and only oriented.
+            unit = None if contig in partial else hit.unit
+            circle = contig not in partial and (
+                contig in closed or unit is not None
+                or (contig in circular and contig not in open_ends))
+            hit.layout = organelle_layout(ev.hsps, query_lengths[contig],
+                                          ref_len_of(contig), circle, unit)
             if contig == chosen:
                 hit.status = "complete"
             elif contig in partial:
@@ -709,6 +783,441 @@ def call_organelles(
                 f"query cov={h.coverage:.3f})"
             )
     return calls
+
+
+def _window_hsps(
+    hsps: List[Tuple[int, int, float, int, int, int, bool]],
+    start: int,
+    end: int,
+    reverse: bool,
+) -> List[Tuple[int, int, float, int, int, int, bool]]:
+    """HSPs clipped to the contig window [start, end), in window coordinates
+    read on the window's strand (``reverse``: the contig's minus strand).
+    Clipped reference ends are scaled linearly (ignoring indels)."""
+    out = []
+    span = end - start
+    for qs, qe, ident, length, ss, se, minus in hsps:
+        a, b = max(qs, start), min(qe, end)
+        if a >= b or qe <= qs:
+            continue
+        scale = (se - ss) / (qe - qs)
+        if minus:
+            r = (se - round((b - qs) * scale), se - round((a - qs) * scale))
+        else:
+            r = (ss + round((a - qs) * scale), ss + round((b - qs) * scale))
+        a, b = a - start, b - start
+        if reverse:
+            a, b, minus = span - b, span - a, not minus
+        out.append((a, b, ident, b - a, r[0], r[1], minus))
+    return out
+
+
+def _minus_strand_main(hsps: List[Tuple[int, int, float, int, int, int, bool]]) -> bool:
+    """Whether most of the contig aligns to the reference's minus strand,
+    over non-overlapping HSPs taken longest first: matches between repeat
+    copies (inverted repeats, mitochondrial repeats) would otherwise vote
+    alongside the collinear alignment."""
+    taken: List[Tuple[int, int]] = []
+    plus = minus = 0
+    for qs, qe, _, length, _, _, m in sorted(hsps, key=lambda h: (-h[3], -h[2], h[0])):
+        if any(qs < e and s < qe for s, e in taken):
+            continue
+        taken.append((qs, qe))
+        if m:
+            minus += qe - qs
+        else:
+            plus += qe - qs
+    return minus > plus
+
+
+def organelle_layout(
+    hsps: List[Tuple[int, int, float, int, int, int, bool]],
+    qlen: int,
+    ref_len: int,
+    circle: bool,
+    unit: Optional[OrganelleUnit] = None,
+) -> OrganelleLayout:
+    """Strand and rotation that write a contig (or its unit) like the reference.
+
+    The strand is the one most aligned bp lie on, over non-overlapping HSPs
+    (a unit's own strand).  A
+    *circle* starts at the position aligned to the reference's first base:
+    from the reference-strand HSP that starts nearest the reference start
+    (or ends nearest its end), extrapolating over the reference sequence
+    before (after) it; HSPs shorter than ``_END_MIN_HSP`` are used only when
+    there are no others.  Plastid circles get the RefSeq layout instead
+    by default (``apply_organelle_layouts()``).
+    """
+    if unit is not None:
+        start, end, reverse = unit.start, unit.end, unit.reverse
+    else:
+        start, end = 0, qlen
+        reverse = _minus_strand_main(hsps)
+    span = end - start
+    if not circle or span <= 0 or ref_len <= 0:
+        return OrganelleLayout(reverse)
+    plus = [h for h in _window_hsps(hsps, start, end, reverse) if not h[6]]
+    usable = [h for h in plus if h[1] - h[0] >= _END_MIN_HSP] or plus
+    if not usable:
+        return OrganelleLayout(reverse, circle=True)
+    # (reference bp extrapolated over, longer HSP first, window offset)
+    options = []
+    for qs, qe, _, _, ss, se, _ in usable:
+        options.append((ss, qs - qe, (qs - ss) % span))
+        options.append((ref_len - se, qs - qe, (qe + ref_len - se) % span))
+    return OrganelleLayout(reverse, min(options)[2], circle=True)
+
+
+# k-mer size and minimum length of the inverted repeats that bound a
+# plastome's small single-copy region (IRs are typically 10-30 kb; other
+# inverted repeats in a plastome are a few hundred bp)
+_IR_KMER = 31
+_IR_MIN_LEN = 2000
+# Clusters of differences between the two IR copies (about 0.2% in some
+# assemblies) leave stretches of up to this many bp without a shared k-mer
+_IR_MAX_KMER_GAP = 1000
+# Indels between the two IR copies shift their diagonal by up to this many bp
+_IR_MAX_DIAG_SHIFT = 100
+# K-mers occurring more often than this (low-complexity runs) are not used
+_IR_MAX_KMER_COPIES = 4
+
+
+def inverted_repeat_pair(seq: str) -> Optional[Tuple[int, int, int, int]]:
+    """The longest inverted repeat pair in *seq*, from shared k-mers.
+
+    Returns the two copies as ``(start1, end1, start2, end2)``, with
+    end1 <= start2 (0-based half-open, linear in *seq*).  Returns None without
+    a pair of at least ``_IR_MIN_LEN`` bp, or when the copies overlap.
+    Diagonals up to ``_IR_MAX_DIAG_SHIFT`` apart are joined, so copies
+    differing by small indels are found whole.  Soft-masking is ignored.
+    """
+    seq = seq.upper()
+    k = _IR_KMER
+    n = len(seq) - k + 1
+    if n <= 0:
+        return None
+    index: Dict[str, List[int]] = defaultdict(list)
+    for i in range(n):
+        index[seq[i:i + k]].append(i)
+    rc = reverse_complement(seq)
+    # Forward k-mer at i equals the reverse complement of the k-mer at p:
+    # base i + t pairs with base d - i - t, where d = i + p + k - 1
+    hits_dp: List[Tuple[int, int]] = []
+    for j in range(n):
+        hits = index.get(rc[j:j + k])
+        if not hits or len(hits) > _IR_MAX_KMER_COPIES:
+            continue
+        p = len(seq) - k - j
+        hits_dp.extend((i + p + k - 1, i) for i in hits if i + k <= p)
+    # Indels between the copies shift the diagonal: neighbouring diagonals
+    # form one group
+    hits_dp.sort()
+    groups: List[List[Tuple[int, int]]] = []
+    for d, i in hits_dp:
+        if groups and d - groups[-1][-1][0] <= _IR_MAX_DIAG_SHIFT:
+            groups[-1].append((d, i))
+        else:
+            groups.append([(d, i)])
+    best: Optional[Tuple[int, int, int, int]] = None
+    for group in groups:
+        if len(group) < _IR_MIN_LEN // 2:
+            continue
+        group.sort(key=lambda x: x[1])
+        first = prev = group[0]
+        for x in group[1:] + [None]:
+            if x is not None and x[1] - prev[1] <= _IR_MAX_KMER_GAP:
+                prev = x
+                continue
+            # This copy spans [first, prev + k); the other copy pairs base
+            # for base, from d - (prev + k) + 1 to d - first + 1 (each end
+            # on its own diagonal)
+            pair = (first[1], prev[1] + k, prev[0] - prev[1] - k + 1, first[0] - first[1] + 1)
+            if (pair[1] - pair[0] >= _IR_MIN_LEN and pair[1] <= pair[2]
+                    and (best is None or pair[1] - pair[0] > best[1] - best[0])):
+                best = pair
+            if x is not None:
+                first = prev = x
+    return best
+
+
+def plastome_regions(seq: str) -> Optional[Tuple[Tuple[int, int], Tuple[int, int], int]]:
+    """Single-copy regions of a circular plastome sequence.
+
+    The inverted repeats (IRs) are searched with the circle opened at three
+    points a third apart, so that one of them falls outside both copies.
+    Returns ``(lsc, ssc, ir_len)``: the large and small single-copy regions
+    between the two IR copies, each ``(start, end)`` with 0 <= start <
+    len(seq) and start < end <= start + len(seq) (a region may run across
+    the sequence end); None without an IR pair.
+    """
+    span = len(seq)
+    best: Optional[Tuple[int, Tuple[int, int, int, int]]] = None
+    for t in (0, span // 3, 2 * span // 3):
+        pair = inverted_repeat_pair(seq[t:] + seq[:t])
+        if pair is not None and (best is None or pair[1] - pair[0] > best[1][1] - best[1][0]):
+            best = (t, pair)
+    if best is None:
+        return None
+    t, (s1, e1, s2, e2) = best
+    regions = sorted([(e1, s2), (e2, s1 + span)], key=lambda r: r[1] - r[0])
+
+    def shift(r: Tuple[int, int]) -> Tuple[int, int]:
+        start = (r[0] + t) % span
+        return start, start + (r[1] - r[0])
+    return shift(regions[1]), shift(regions[0]), e1 - s1
+
+
+# Circular sequences are searched for psbA with this much of their start
+# appended, so that a gene across the sequence end is found
+_PSBA_WRAP = 2000
+PSBA_PROTEINS = Path(__file__).resolve().parent.parent / "data" / "psba" / "psbA.faa"
+
+
+def find_psbA(
+    sequences: Dict[str, str],
+    work_dir: Path,
+    threads: int = 1,
+) -> Dict[str, Tuple[int, int, bool]]:
+    """psbA in each circular sequence, by miniprot with the bundled D1
+    proteins (``data/psba``).
+
+    Returns name -> (start, end, minus) of the best alignment (by score),
+    0-based half-open (``end`` may pass the sequence end for a gene across
+    it); sequences without a hit are left out.  Returns {} when miniprot is
+    not installed.
+    """
+    if not sequences:
+        return {}
+    if not have_exe("miniprot"):
+        logger.warning("miniprot not found: psbA is not searched")
+        return {}
+    work_dir.mkdir(parents=True, exist_ok=True)
+    target = work_dir / "plastomes.fa"
+    write_fasta({n: s + s[:_PSBA_WRAP] for n, s in sequences.items()}, target)
+    out = work_dir / "psbA.paf"
+    err = work_dir / "miniprot.err"
+    with out.open("w") as fh, err.open("w") as eh:
+        ret = subprocess.call(
+            ["miniprot", "-t", str(max(1, threads)), "-N", "1000",
+             str(target), str(PSBA_PROTEINS)],
+            stdout=fh, stderr=eh)
+    if ret != 0:
+        logger.warning(f"miniprot failed (exit {ret}, see {err}): psbA is not searched")
+        return {}
+    best: Dict[str, Tuple[int, Tuple[int, int, bool]]] = {}
+    with out.open() as fh:
+        for line in fh:
+            f = line.rstrip("\n").split("\t")
+            if len(f) < 12 or f[5] not in sequences:
+                continue
+            score = next((int(x[5:]) for x in f[12:] if x.startswith("AS:i:")), 0)
+            span = len(sequences[f[5]])
+            start = int(f[7]) % span
+            hit = (start, start + int(f[8]) - int(f[7]), f[4] == "-")
+            if f[5] not in best or (score, -start) > (best[f[5]][0], -best[f[5]][1][0]):
+                best[f[5]] = (score, hit)
+    return {n: h for n, (_, h) in best.items()}
+
+
+def refseq_plastome_layout(
+    seq: str,
+    psbA: Optional[Tuple[int, int, bool]],
+) -> Tuple[Optional[OrganelleLayout], str]:
+    """The RefSeq layout of a circular plastome sequence.
+
+    RefSeq plastomes start at the first base of the large single-copy region
+    (LSC) after an inverted repeat copy and read LSC, IRb, SSC, IRa, with
+    psbA on the minus strand near the start.  Here the start is the LSC end
+    nearest psbA, from the sequence's own IR copies (``plastome_regions()``),
+    and the strand reads from there into the LSC.  The SSC is left as
+    assembled: either orientation is a real isomer.
+
+    Returns ``(layout, note)``; layout None (with the reason) without an IR
+    pair or psbA, or with psbA outside the LSC.  The note says when psbA ends up on the plus strand (an
+    LSC rearranged relative to most plastomes).
+    """
+    span = len(seq)
+    if psbA is None:
+        return None, "psbA not found"
+    regions = plastome_regions(seq)
+    if regions is None:
+        return None, "no inverted repeat pair"
+    (ls, le), _, _ = regions
+    mid = ((psbA[0] + psbA[1]) // 2) % span
+    if (mid - ls) % span >= le - ls:
+        # psbA in the inverted repeats (some ferns): a copy lies at each LSC
+        # end, so it does not tell them apart
+        return None, "psbA is outside the large single-copy region"
+
+    def dist(x: int) -> int:
+        d = (mid - x) % span
+        return min(d, span - d)
+    if dist(ls) <= dist(le % span):
+        layout = OrganelleLayout(False, ls, circle=True, basis="refseq")
+        psbA_minus = psbA[2]
+    else:
+        # Read the reverse complement from the last LSC base
+        layout = OrganelleLayout(True, (span - le) % span, circle=True, basis="refseq")
+        psbA_minus = not psbA[2]
+    note = "" if psbA_minus else "psbA is on the plus strand"
+    return layout, note
+
+
+def _window(seq: str, unit: Optional[OrganelleUnit]) -> Tuple[int, int]:
+    return (unit.start, unit.end) if unit is not None else (0, len(seq))
+
+
+def _rotated_strand_bp(
+    hsps: List[Tuple[int, int, float, int, int, int, bool]],
+    span: int,
+    origin: int,
+    start: int,
+    end: int,
+) -> Tuple[int, int]:
+    """Plus- and minus-strand aligned bp within [start, end) of a window of
+    *span* bp rotated to start at *origin* (HSPs in window coordinates)."""
+    plus = minus = 0
+    for qs, qe, *_, m in hsps:
+        a, b = qs - origin, qe - origin
+        for x, y in ((a, b), (a + span, b + span), (a - span, b - span)):
+            ov = min(y, end) - max(x, start)
+            if ov > 0:
+                if m:
+                    minus += ov
+                else:
+                    plus += ov
+    return plus, minus
+
+
+def ssc_orientation(
+    written: str,
+    hsps: List[Tuple[int, int, float, int, int, int, bool]],
+    layout: OrganelleLayout,
+    window: Tuple[int, int],
+) -> str:
+    """Whether the written plastome holds the reference's isomer.
+
+    A plastome exists as two isomers, with the small single-copy region
+    (SSC) between its inverted repeats in either orientation relative to
+    the large one; an assembly holds one of them.  The SSC and LSC are the
+    shorter and longer regions between the IR copies of the *written*
+    sequence; the isomer is ``opposite_to_reference`` when most of the SSC
+    aligns to the other strand of the reference than most of the LSC
+    (*hsps* in contig coordinates), whichever strand the sequence is
+    written on.  The sequence is not changed.
+    """
+    regions = plastome_regions(written)
+    if regions is None:
+        return "no_inverted_repeats"
+    lsc, ssc, _ = regions
+    oriented = _window_hsps(hsps, *window, layout.reverse)
+
+    def minus_main(region: Tuple[int, int]) -> bool:
+        plus, minus = _rotated_strand_bp(oriented, len(written), layout.origin, *region)
+        return minus > plus
+    return "opposite_to_reference" if minus_main(ssc) != minus_main(lsc) else "as_reference"
+
+
+def apply_organelle_layouts(
+    calls: OrganelleCalls,
+    pairs: Dict[Tuple[str, str], _PairEvidence],
+    sequences: Dict[str, str],
+    work_dir: Path,
+    mode: str = "refseq",
+    plastid: Tuple[str, ...] = ("chrC",),
+    threads: int = 1,
+) -> None:
+    """Final layouts of the organelle contigs that can be written whole.
+
+    ``call_organelles()`` gives every hit the reference layout.  With
+    *mode* ``assembled`` they are written as assembled.  With ``refseq``,
+    circular *plastid* contigs (complete, or candidates for the read-depth
+    re-pick) get ``refseq_plastome_layout()``, keeping the reference layout
+    when psbA or the IRs are not found; other organelles and linear contigs
+    keep the reference layout.  The SSC orientation of plastid circles is
+    then recorded (``ssc_orientation()``).  *sequences* holds the contigs
+    of those circles.
+    """
+    def writable(contig: str, hit: OrganelleHit) -> bool:
+        return hit.is_complete or contig in calls.complete_candidates.get(hit.organelle_type, ())
+
+    if mode == "assembled":
+        for hit in calls.hits.values():
+            if hit.layout is not None:
+                hit.layout = OrganelleLayout(False, 0, circle=hit.layout.circle, basis="assembled")
+    circles = {c: h for c, h in calls.hits.items()
+               if h.organelle_type in plastid and h.layout is not None and h.layout.circle
+               and writable(c, h) and c in sequences}
+    windows = {}
+    for c, h in circles.items():
+        a, b = _window(sequences[c], h.unit)
+        windows[c] = sequences[c][a:b]
+    if mode == "refseq" and circles:
+        psbA = find_psbA(windows, work_dir / "psbA", threads)
+        for c, h in circles.items():
+            layout, note = refseq_plastome_layout(windows[c], psbA.get(c))
+            if layout is None:
+                logger.info(f"{h.organelle_type}: {c} keeps the reference layout ({note})")
+                continue
+            if note:
+                logger.warning(f"{h.organelle_type}: {c}: {note} in the RefSeq layout")
+            h.layout = layout
+    for c, h in circles.items():
+        ev = pairs.get((c, h.ref_name))
+        if ev is None:
+            continue
+        written = organelle_sequence(sequences[c], (h.unit.start, h.unit.end, h.unit.reverse)
+                                     if h.unit else None, h.layout)
+        h.layout.ssc_status = ssc_orientation(written, ev.hsps, h.layout, _window(sequences[c], h.unit))
+    for c, h in calls.hits.items():
+        lay = h.layout
+        if not h.is_complete or lay is None:
+            continue
+        how = {"refseq": "in the RefSeq layout", "assembled": "as assembled"}.get(
+            lay.basis, f"in the layout of {h.ref_name}")
+        logger.info(
+            f"{h.organelle_type}: writing {c} {how}"
+            + (" (reverse-complemented)" if lay.reverse else "")
+            + (f", from offset {lay.origin:,}" if lay.origin else "")
+            + {"as_reference": "; small single-copy region as in the reference",
+               "opposite_to_reference": "; small single-copy region opposite to the "
+                                        "reference (the other isomer)",
+               "no_inverted_repeats": "; no inverted repeats found"}.get(lay.ssc_status, ""))
+
+
+def normalize_plastome(seq: str, work_dir: Path, name: str = "chrC") -> Tuple[str, str]:
+    """A plastome reference rotated and oriented to the RefSeq layout
+    (``refseq_plastome_layout()``).  Returns (sequence, what was done); the
+    sequence is unchanged when psbA or the IRs are not found."""
+    psbA = find_psbA({name: seq}, work_dir).get(name)
+    layout, note = refseq_plastome_layout(seq, psbA)
+    if layout is None:
+        return seq, f"left as is ({note})"
+    out = organelle_sequence(seq, None, layout)
+    if out == seq:
+        return seq, "already in the RefSeq layout"
+    done = (f"rotated to start at base {(len(seq) - layout.origin if layout.reverse else layout.origin + 1):,}"
+            f"{' of the reverse strand' if layout.reverse else ''}")
+    return out, done + (f"; {note}" if note else "")
+
+
+def organelle_sequence(
+    seq: str,
+    unit: Optional[Tuple[int, int, bool]],
+    layout: Optional[OrganelleLayout],
+) -> str:
+    """The sequence written for an organelle contig: its unit (when one was
+    cut or trimmed) or the whole contig, oriented and rotated as *layout*
+    says (a unit's own strand without a layout)."""
+    if unit is not None:
+        seq = seq[unit[0]:unit[1]]
+    reverse = layout.reverse if layout is not None else bool(unit and unit[2])
+    if reverse:
+        seq = reverse_complement(seq)
+    if layout is not None and seq and layout.origin % len(seq):
+        o = layout.origin % len(seq)
+        seq = seq[o:] + seq[:o]
+    return seq
 
 
 # Reference positions used to measure the repeat period of a concatemer.
@@ -795,8 +1304,9 @@ def find_concatemer_unit(
     same reference positions along the contig (on its main strand).  Windows
     of one period that start at the reference start are tested like a
     complete contig: reference coverage, aligned fraction, length ratio, and
-    collinearity (most of the window on the main strand).  The window with
-    the highest reference coverage is returned.  With *one_to_one*, the
+    collinearity (most of the window on the main strand); when none fits in
+    the contig, windows starting at the other anchor positions are.  The
+    window with the highest reference coverage is returned.  With *one_to_one*, the
     window's reference coverage counts each window position once
     (``one_to_one_ref_intervals()``).
     """
@@ -828,23 +1338,32 @@ def find_concatemer_unit(
     if sum(abs(d - period) <= 0.01 * period for d in diffs) < len(diffs) / 2:
         return None
 
+    def best_window(starts: List[int]) -> Optional[OrganelleUnit]:
+        best: Optional[Tuple[Tuple[float, float], OrganelleUnit]] = None
+        for start in starts:
+            end = start + period
+            if start < 0 or end > qlen:
+                continue
+            ref_cov, query_cov, plus_cov, identity = _window_stats(
+                oriented, start, end, ref_len, one_to_one)
+            if (ref_cov < min_ref_cov or query_cov < min_query_cov
+                    or plus_cov < _UNIT_MIN_PLUS_COV):
+                continue
+            a, b = (qlen - end, qlen - start) if reverse else (start, end)
+            unit = OrganelleUnit(a, b, reverse, ref_cov, query_cov, identity)
+            if best is None or (ref_cov, identity) > best[0]:
+                best = ((ref_cov, identity), unit)
+        return best[1] if best else None
+
+    # Windows starting at the reference start; when none fits in the contig
+    # (fewer than two copies, the reference start late in a copy), windows
+    # starting at the other anchor positions
     x0 = int(_PERIOD_ANCHORS[0] * ref_len)
-    best: Optional[Tuple[Tuple[float, float], OrganelleUnit]] = None
-    for occ in occurrences(x0):
-        start, end = occ - x0, occ - x0 + period
-        if start < 0 or end > qlen:
-            continue
-        ref_cov, query_cov, plus_cov, identity = _window_stats(
-            oriented, start, end, ref_len, one_to_one)
-        if (ref_cov < min_ref_cov or query_cov < min_query_cov
-                or plus_cov < _UNIT_MIN_PLUS_COV):
-            continue
-        if reverse:
-            start, end = qlen - end, qlen - start
-        unit = OrganelleUnit(start, end, reverse, ref_cov, query_cov, identity)
-        if best is None or (ref_cov, identity) > best[0]:
-            best = ((ref_cov, identity), unit)
-    return best[1] if best else None
+    unit = best_window([occ - x0 for occ in occurrences(x0)])
+    if unit is None:
+        unit = best_window(sorted({occ for f in _PERIOD_ANCHORS
+                                   for occ in occurrences(int(f * ref_len))}))
+    return unit
 
 
 def _greedy_organelle_set(
@@ -943,8 +1462,9 @@ def detect_organelles(
         err_path=work_dir / "blastn.err",
     )
 
-    return call_organelles(
-        parse_organelle_blast(blast_out),
+    pairs = parse_organelle_blast(blast_out)
+    calls = call_organelles(
+        pairs,
         query_lengths,
         ref_lengths,
         thresholds=thresholds,
@@ -954,6 +1474,19 @@ def detect_organelles(
             min_identity=thresholds.same_genome_identity,
         ),
     )
+    # Plastid circles (the organelles whose IRs count once for coverage) get
+    # the RefSeq layout from their own IRs and psbA
+    ir_circles = {
+        c for c, h in calls.hits.items()
+        if h.organelle_type in thresholds.one_to_one and h.layout is not None
+        and h.layout.circle
+        and (h.is_complete or c in calls.complete_candidates.get(h.organelle_type, ()))
+    }
+    apply_organelle_layouts(
+        calls, pairs,
+        _read_selected_sequences(query_fasta, ir_circles) if ir_circles else {},
+        work_dir, mode=thresholds.layout, plastid=thresholds.one_to_one, threads=threads)
+    return calls
 
 
 def blast_genome_grouper(

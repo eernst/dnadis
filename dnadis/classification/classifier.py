@@ -2351,7 +2351,8 @@ def organelle_fields(hit: Optional[OrganelleHit], classification: str,
                      qlen: int) -> Dict[str, object]:
     """``organelle_*`` ContigClassification fields of a contig.  For a
     complete contig with a unit (cut from a concatemer or trimmed of
-    overlapping ends), they describe the unit written as the organelle."""
+    overlapping ends), they describe the unit written as the organelle.
+    Complete and partial contigs carry the layout they are written with."""
     unit = hit.unit if hit is not None and classification == "organelle_complete" else None
     if unit is not None:
         ref_len = qlen / hit.length_ratio if hit.length_ratio else 0
@@ -2368,6 +2369,8 @@ def organelle_fields(hit: Optional[OrganelleHit], classification: str,
         organelle_identity=identity,
         organelle_len_ratio=len_ratio,
         organelle_unit=(unit.start, unit.end, unit.reverse) if unit is not None else None,
+        organelle_layout=(hit.layout if hit is not None and classification in (
+            "organelle_complete", "organelle_partial") else None),
         organelle_ref=hit.ref_name if hit is not None else None,
         organelle_ref_margin=hit.ref_margin if hit is not None else None,
     )

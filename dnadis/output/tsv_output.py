@@ -151,6 +151,9 @@ def write_contig_summary_tsv(
         "organelle_identity",
         "organelle_len_ratio",
         "organelle_unit",
+        "organelle_origin",
+        "organelle_layout",
+        "organelle_ssc",
         "organelle_ref",
         "organelle_ref_margin",
         "depth_mean",
@@ -328,9 +331,20 @@ def write_contig_summary_tsv(
             cobiont_score = f"{clf.cobiont_score:.3f}" if clf and clf.cobiont_score is not None else ""
             cobiont_coverage = f"{clf.cobiont_coverage:.3f}" if clf and clf.cobiont_coverage is not None else ""
             unit = clf.organelle_unit if clf else None
+            layout = clf.organelle_layout if clf else None
+            # The strand the unit is written on (the layout's, when it has one)
+            unit_minus = layout.reverse if layout is not None else bool(unit and unit[2])
             organelle_unit = (
-                f"{unit[0] + 1}-{unit[1]}{'(-)' if unit[2] else '(+)'}" if unit else ""
+                f"{unit[0] + 1}-{unit[1]}{'(-)' if unit_minus else '(+)'}" if unit else ""
             )
+            organelle_origin = organelle_layout = organelle_ssc = ""
+            if layout is not None:
+                start, end = (unit[0], unit[1]) if unit else (0, clf.contig_len)
+                o = layout.origin % (end - start) if end > start else 0
+                first = end - o if layout.reverse else start + o + 1
+                organelle_origin = f"{first}{'(-)' if layout.reverse else '(+)'}"
+                organelle_layout = layout.basis
+                organelle_ssc = layout.ssc_status
             organelle_cols = [
                 f"{v:.4f}" if clf and v is not None else ""
                 for v in ((clf.organelle_ref_cov, clf.organelle_query_cov,
@@ -400,6 +414,9 @@ def write_contig_summary_tsv(
                         cobiont_coverage,
                         *organelle_cols,
                         organelle_unit,
+                        organelle_origin,
+                        organelle_layout,
+                        organelle_ssc,
                         (clf.organelle_ref or "") if clf else "",
                         (f"{clf.organelle_ref_margin:.4f}"
                          if clf and clf.organelle_ref_margin is not None else ""),

@@ -586,3 +586,23 @@ def test_contig_with_overlapping_ends_goes_to_debris_as_untrimmed(tmp_path):
     paths = write_classified_fastas(q, clfs, {}, tmp_path / "asm")
     assert read_fasta_sequences(paths["organelles"]) == {"chrC": reverse_complement(unit)}
     assert read_fasta_sequences(paths["debris"]) == {"chrC_untrimmed": seq}
+
+
+def test_organelles_written_with_their_layout(tmp_path):
+    """Complete organelles are rotated to the reference start on its strand;
+    partial set members are only oriented."""
+    from dnadis.models import OrganelleLayout
+
+    circ = "ACGTTGCAAGGCTTAC" * 5
+    part = "GGGCCCATTA" * 4
+    q = tmp_path / "q.fa"
+    q.write_text(f">c\n{circ}\n>p\n{part}\n")
+    clfs = [
+        _clf("c", "chrC", "organelle_complete", "chrC",
+             organelle_layout=OrganelleLayout(True, 7, circle=True)),
+        _clf("p", "chrM_1", "organelle_partial", "chrM", organelle_layout=OrganelleLayout(True)),
+    ]
+    paths = write_classified_fastas(q, clfs, {}, tmp_path / "asm")
+    rc = reverse_complement(circ)
+    assert read_fasta_sequences(paths["organelles"]) == {
+        "chrC": rc[7:] + rc[:7], "chrM_1": reverse_complement(part)}
