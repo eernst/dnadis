@@ -35,9 +35,13 @@ def _contigs(unit: str = "TTTAGGG") -> dict:
     def body():
         return _random_seq(rng, 30000)
 
+    # Folded back at both ends: the outward array, then its other strand
+    # running to the end
+    fold5, fold3 = g * 400 + out5, out3 + c * 400
     return {
         "both": out5 + body() + out3,
         "inward": out3 + body() + out5,
+        "folded": fold5 + body() + fold3,
         "inset": pad + out5 + body() + out3 + pad,
         "none": body(),
         "one": out5 + body(),
@@ -58,6 +62,7 @@ def test_tidk_and_builtin_calls_agree(tmp_path):
     assert statuses == {
         "both": ("present", "present"),
         "inward": ("wrong_strand", "wrong_strand"),
+        "folded": ("fold_back", "fold_back"),
         "inset": ("not_terminal", "not_terminal"),
         "none": ("absent", "absent"),
         "one": ("present", "absent"),
@@ -69,6 +74,8 @@ def test_tidk_and_builtin_calls_agree(tmp_path):
         assert tidk[name].has_3p_telomere == builtin[name].has_3p_telomere
     assert tidk["both"].telomere_3p_bp >= 1000
     assert tidk["inset"].has_5p_telomere and not tidk["inward"].has_5p_telomere
+    assert tidk["folded"].has_5p_telomere and tidk["folded"].telomere_3p_outward
+    assert tidk["folded"].telomere_5p_bp == 1050
 
     # Restricted to the contigs asked for
     some = tm.detect_telomeres(fasta, {"both"}, motif="TTTAGGG", caller="tidk",
@@ -322,3 +329,75 @@ def test_builtin_inward_array_beyond_offset_is_absent():
 def test_builtin_one_base_sequence_has_empty_windows():
     r = tm.detect_telomeres_single("A")
     assert (r.telomere_5p_status, r.telomere_3p_status) == ("absent", "absent")
+
+
+# --- fold-backs ----------------------------------------------------------------
+
+def test_fold_back_at_either_end():
+    rng = random.Random(11)
+    g, c = "TTTAGGG", "CCCTAAA"
+    body = _random_seq(rng, 20000)
+    # 5' end: inward (G-rich) arm, then the outward C-rich array
+    assert tm.fold_back(g * 400 + c * 150 + body, True, g, 200, 10000) == (2800, 1050)
+    # 3' end: outward G-rich array, then the inward C-rich arm to the end
+    assert tm.fold_back(body + g * 150 + c * 400, False, g, 200, 10000) == (2800, 1050)
+    # A short stretch between the arms is bridged
+    assert tm.fold_back(g * 400 + "ACGT" * 100 + c * 150 + body, True, g, 200, 10000) \
+        == (3200, 1050)
+
+
+def test_inward_array_without_an_outward_one_is_not_a_fold_back():
+    rng = random.Random(12)
+    g, c = "TTTAGGG", "CCCTAAA"
+    body = _random_seq(rng, 20000)
+    assert tm.fold_back(g * 400 + body, True, g, 200, 10000) is None
+    # Outward array too far behind the inward one
+    far = g * 400 + _random_seq(rng, tm.FOLD_MAX_GAP + 500) + c * 150 + body
+    assert tm.fold_back(far, True, g, 200, 10000) is None
+    # Outward array too short
+    assert tm.fold_back(g * 400 + c * 20 + body, True, g, 200, 10000) is None
+    # Outward array nearest the end: not a fold-back (a present telomere)
+    assert tm.fold_back(c * 150 + g * 400 + body, True, g, 200, 10000) is None
+
+
+def test_fold_backs_are_telomeres_with_the_builtin_caller(tmp_path):
+    fasta = tmp_path / "asm.fa"
+    _write_fasta(fasta, _contigs())
+    res = tm.detect_telomeres(fasta, motif="TTTAGGG", caller="builtin", min_bp=200)
+    r = res["folded"]
+    assert (r.telomere_5p_status, r.telomere_3p_status) == ("fold_back", "fold_back")
+    assert r.has_5p_telomere and r.has_3p_telomere
+    assert r.telomere_5p_outward and r.telomere_3p_outward
+    assert r.telomere_3p_bp == 1050 and r.telomere_3p_count == 150
+    assert res["inward"].telomere_5p_status == "wrong_strand"
+
+    cache = tmp_path / "ref.tsv"
+    _, calls = tm.reference_telomeres(fasta, cache, motif="TTTAGGG", caller="builtin")
+    assert calls["folded"] == (True, True) and calls["inward"] == (False, False)
+
+
+def test_fold_back_beyond_the_end_window(tmp_path):
+    """Arms longer than the end window: tidk and the built-in caller see only
+    the inward arm, the fold-back search reaches the outward array."""
+    rng = random.Random(13)
+    g, c = "TTTAGGG", "CCCTAAA"
+    seq = g * 3000 + c * 300 + _random_seq(rng, 60000)
+    fasta = tmp_path / "asm.fa"
+    _write_fasta(fasta, {"long_arm": seq})
+    r = tm.detect_telomeres(fasta, motif=g, caller="builtin", window_size=10000)["long_arm"]
+    assert r.telomere_5p_status == "fold_back" and r.telomere_5p_bp == 2100
+
+
+def test_fold_back_inward_arm_must_begin_in_the_end_window(tmp_path):
+    rng = random.Random(14)
+    g, c = "TTTAGGG", "CCCTAAA"
+    arms = g * 400 + c * 150
+    assert tm.fold_back(_random_seq(rng, 3000) + arms + _random_seq(rng, 20000),
+                        True, g, 200, 10000) == (5800, 1050)
+    assert tm.fold_back(_random_seq(rng, 12000) + arms + _random_seq(rng, 20000),
+                        True, g, 200, 10000) is None
+    # An absent end (inward arm beyond max_offset) inside the window folds back
+    fasta = tmp_path / "asm.fa"
+    _write_fasta(fasta, {"x": _random_seq(rng, 3000) + arms + _random_seq(rng, 30000)})
+    r = tm.detect_telomeres(fasta, motif=g, caller="builtin")["x"]
+    assert r.telomere_5p_status == "fold_back"
