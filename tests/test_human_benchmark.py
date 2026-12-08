@@ -224,12 +224,36 @@ def test_subgenome_sets_follow_name_prefix(tmp_path):
         ("none_x", "h", "chrX", "ref", "", "", "subgenome", 0, "subgenome:none", "hard", "yes"),
         ("none_1", "h", "chr1", "ref", "", "", "subgenome", 0, "subgenome:none", "hard", "yes"),
         ("empty", "h", "chr3", "ref", "", "", "subgenome", 0, "subgenome:none", "hard", "yes"),
+        ("all", "h", "*", "ref", "", "", "subgenome", 0, "subgenome:hsa_=s1,ptr_=s2", "scored", "yes"),
     ])
     out = {o.exp.id: o for o in ev.evaluate(res, inv)}
     assert {k: o.status for k, o in out.items()} == {
-        "sg1": "pass", "sg2": "fail", "none_x": "pass", "none_1": "fail", "empty": "fail"}
+        "sg1": "pass", "sg2": "fail", "none_x": "pass", "none_1": "fail", "empty": "fail",
+        "all": "fail"}
+    assert "hsa_chrX_MATERNAL(chrX)=none" in out["all"].observed
     assert out["sg1"].observed == "s1:1, s2:1"
     assert out["sg2"].observed == "hsa_chr2_MATERNAL(chr2)=s2@0.997"
+
+
+def test_malformed_subgenome_spec_is_an_error(tmp_path):
+    res = _hybrid(tmp_path, [("c", "hsa_chr1", "chrom_assigned", "chr1", "", 0.997)])
+    inv = _inv(tmp_path, [("typo", "h", "chr1", "ref", "", "", "subgenome", 0, "subgenome:hsa_s1", "hard", "yes")])
+    with pytest.raises(ValueError, match="typo"):
+        ev.evaluate(res, inv)
+
+
+def test_typed_call_prefix_and_any_chromosome(tmp_path):
+    rows = [("chr2_p1", "hsa_chr2_MATERNAL", "chrom_assigned", "chr2", "s1", 0.997)]
+    human_fission = ("chr2_p1", "hsa_chr2_MATERNAL", "chr2", "fission", "", 0, 100, 0, 100, 100, "+", "high")
+    res = _hybrid(tmp_path, rows, [human_fission])
+    inv = _inv(tmp_path, [
+        ("ptr", "h", "chr2", "ref", "", "", "fission", 0, "call:fission@ptr_", "scored", "yes"),
+        ("any", "h", "*", "ref", "", "", "fission", 0, "call:fission", "scored", "yes"),
+    ])
+    out = {o.exp.id: o.status for o in ev.evaluate(res, inv)}
+    assert out == {"ptr": "fail", "any": "pass"}
+    # Only the prefixed row: the human-copy fission stays a candidate false positive.
+    assert len(ev.unmatched_calls(inv[:1], ev.read_results(res, ["h"]))) == 1
 
 
 def test_typed_call_matches_type_chromosome_and_confidence(tmp_path):
@@ -262,11 +286,16 @@ def test_make_hybrid_keeps_maternal_and_renames(tmp_path, monkeypatch):
         fh.write(">chr1_MATERNAL desc\nACGT\nAC\n>chr1_PATERNAL\nTTTT\n>chrX_MATERNAL\nGG\n>chrM\nCC\n")
     with gzip.open(chimp, "wt") as fh:
         fh.write(">chr12_hap1_hsa2a\nAAAA\n>chrX_hap1_hsaX\nCCCC\n")
+    monkeypatch.setattr(mh, "source_files", lambda: {mh.HUMAN: human.name, mh.CHIMP: chimp.name})
     out = tmp_path / "hyb.fa"
-    mh.build(human, chimp, out)
+    assert mh.main([str(tmp_path), out.name]) == 0
     assert out.read_text() == (">hsa_chr1_MATERNAL\nACGT\nAC\n>hsa_chrX_MATERNAL\nGG\n>hsa_chrM\nCC\n"
                                ">ptr_chr12_hap1_hsa2a\nAAAA\n>ptr_chrX_hap1_hsaX\nCCCC\n")
     assert mh.is_current(out, human, chimp)
+    # A changed input (or builder) invalidates the record.
+    st = chimp.stat()
+    os.utime(chimp, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    assert not mh.is_current(out, human, chimp)
     monkeypatch.setattr(mh, "N_CHIMP", 3)
     with pytest.raises(SystemExit):
         mh.build(human, chimp, tmp_path / "bad.fa")
@@ -288,6 +317,8 @@ def test_shipped_inventory_parses():
             assert e.start is not None and e.end is not None and e.start < e.end, e.id
         if e.check != "info":
             assert e.verified, f"{e.id}: unverified rows must be check=info"
+        if kind == "subgenome":
+            ev._subgenome_sets(e)  # raises on a malformed spec
 
 
 @pytest.mark.integration

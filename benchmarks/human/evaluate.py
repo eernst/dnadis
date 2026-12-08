@@ -30,12 +30,14 @@ Each inventory row names one expectation (``expected``):
     ``contig_summary.tsv`` classification of the contig whose
     ``original_name`` is ``chrom`` (``*_random``-style globs allowed with
     ``not_class``: every matching contig must pass).
-``call:<TYPE>``
+``call:<TYPE>`` / ``call:<TYPE>@<PREFIX>``
     A ``medium``/``high`` ``rearrangements.tsv`` row of that
     ``rearrangement_type`` (e.g. ``fission``) whose assigned reference is
-    ``chrom``; no coordinates.
+    ``chrom`` (``*``: any), on a contig whose ``original_name`` starts with
+    ``PREFIX`` when one is given; no coordinates.
 ``subgenome:<PREFIX>=<SET>,...`` / ``subgenome:none``
-    Every ``chrom_assigned`` contig assigned to one of ``chrom`` has the
+    Every ``chrom_assigned`` contig assigned to one of ``chrom`` (``*``: any
+    chromosome) has the
     ``query_subgenome`` that the prefix of its ``original_name`` maps to
     (``hsa_=s1,ptr_=s2``); with ``none``, an empty one (the chromosome was
     not split).
@@ -249,25 +251,41 @@ def _check_class(qr: QueryResults, exp: Expectation) -> Tuple[bool, str]:
     return True, f"{len(rows)} contigs"
 
 
+def _on_chroms(exp: Expectation, ref_id: Optional[str]) -> bool:
+    """Whether *ref_id* is one of the row's chromosomes (``*``: any)."""
+    return bool(ref_id) and (exp.chrom == "*" or ref_id in _expand_chroms(exp.chrom))
+
+
 def _typed_calls(qr: QueryResults, exp: Expectation) -> List[Dict[str, str]]:
-    """Medium/high calls of the ``call:<TYPE>`` row's type on its chromosome."""
-    want = exp.expected.split(":", 1)[1]
-    chroms = set(_expand_chroms(exp.chrom))
+    """Medium/high calls of the ``call:<TYPE>[@PREFIX]`` row's type on its
+    chromosome, on contigs named with PREFIX when one is given."""
+    want, _, prefix = exp.expected.split(":", 1)[1].partition("@")
     return [c for c in qr.calls
             if c["rearrangement_type"] == want and c["confidence"] in CALL_CONFIDENCES
-            and c.get("assigned_ref_id") in chroms]
+            and _on_chroms(exp, c.get("assigned_ref_id"))
+            and c.get("original_name", "").startswith(prefix)]
+
+
+def _subgenome_sets(exp: Expectation) -> Dict[str, str]:
+    """``PREFIX -> SET`` of a ``subgenome:`` row (empty for ``none``)."""
+    want = exp.expected.split(":", 1)[1]
+    if want == "none":
+        return {}
+    sets: Dict[str, str] = {}
+    for part in want.split(","):
+        prefix, eq, sg = part.partition("=")
+        if not eq or not prefix.strip() or not sg.strip():
+            raise ValueError(f"{exp.id}: expected subgenome:<PREFIX>=<SET>,... or "
+                             f"subgenome:none, got {exp.expected!r}")
+        sets[prefix.strip()] = sg.strip()
+    return sets
 
 
 def _check_subgenome(qr: QueryResults, exp: Expectation) -> Tuple[bool, str]:
-    want = exp.expected.split(":", 1)[1]
-    sets: Dict[str, str] = {}
-    if want != "none":
-        for part in want.split(","):
-            prefix, _, sg = part.partition("=")
-            sets[prefix.strip()] = sg.strip()
-    chroms = set(_expand_chroms(exp.chrom))
+    sets = _subgenome_sets(exp)
     rows = [r for r in qr.contigs
-            if r.get("classification") == "chrom_assigned" and r.get("assigned_ref_id") in chroms]
+            if r.get("classification") == "chrom_assigned"
+            and _on_chroms(exp, r.get("assigned_ref_id"))]
     if not rows:
         return False, "no chrom_assigned contig"
     bad = []

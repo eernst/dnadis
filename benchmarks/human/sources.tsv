@@ -1,6 +1,6 @@
 # Inputs of the human-assembly benchmark. fetch_data.sh downloads each row
 # to DEST_DIR/<file>, checks the size and (where published) the md5, and
-# writes DEST_DIR/assemblies.tsv from the query rows.
+# writes DEST_DIR/assemblies.tsv from the query and derived rows.
 # md5 "-" = none published; size is checked instead. The hg002v1.1 md5 is
 # not published either: it is the one computed on the first download.
 # The mPanTro3_hap1 md5 is not published either (multipart S3 ETag): it is

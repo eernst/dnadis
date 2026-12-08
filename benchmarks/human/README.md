@@ -7,7 +7,8 @@ human × chimpanzee hybrid, against T2T-CHM13v2.0 and scores the outputs
 against those published differences and the hybrid's known composition
 (`expected_differences.tsv`). Only scripts and the inventory are in the
 repository; the data (about 6.4 GB) are downloaded and checksummed by
-`fetch_data.sh`, which then builds the hybrid (6 GB, plain FASTA).
+`fetch_data.sh`, which then builds the hybrid (6 GB, plain FASTA;
+rebuilt when `make_hybrid.py` or an input changes, per `hsa_ptr_hybrid.fa.inputs`).
 
 | Name | Role | Assembly | What it tests |
 |---|---|---|---|
@@ -109,7 +110,7 @@ Columns:
 | `start`, `end` | 0-based half-open interval in the named coordinate system; empty for whole sequences |
 | `type` | what the difference is (`inversion`, `rdna_model`, `par`, `false_duplication`, `satellite`, `chromosome`, `absent_chromosome`, `organelle`, `unplaced`, `negative_control`, `subgenome`, `fission`, ...) |
 | `size_bp` | size of the difference |
-| `expected` | the dnadis output that should show it (see `evaluate.py`: `inversion`, `no_call`, `state:`, `copies:`, `class:`, `not_class:`, `call:` (a call type on the chromosome, e.g. `call:fission`), `subgenome:` (`hsa_=s1,ptr_=s2`: `query_subgenome` by name prefix; `none`: not split), `none`) |
+| `expected` | the dnadis output that should show it (see `evaluate.py`: `inversion`, `no_call`, `state:`, `copies:`, `class:`, `not_class:`, `call:` (a call type on the chromosome, optionally on contigs with a name prefix: `call:fission@ptr_`), `subgenome:` (`hsa_=s1,ptr_=s2`: `query_subgenome` by name prefix; `none`: not split), `none`) |
 | `check` | `hard` (must pass), `scored` (counts towards recall), `info` (reported only) |
 | `verified` | `yes` when the coordinates and the direction of the difference come from the cited source; unverified rows are always `info` |
 | `source` | citation (DOI, table) |
