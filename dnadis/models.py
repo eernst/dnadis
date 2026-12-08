@@ -104,9 +104,11 @@ class TelomereResult:
             the motif itself, which point out of the contig at its right end
         telomere_5p_status, telomere_3p_status: ``present``,
             ``not_terminal`` (an outward array beginning further than
-            --telomere-max-offset from the end), ``wrong_strand`` (the array
-            points into the contig) or ``absent``; ``present`` and
-            ``not_terminal`` are telomeres
+            --telomere-max-offset from the end), ``fold_back`` (an inward
+            array at the end right behind an outward one: the assembly
+            folded back at the telomere), ``wrong_strand`` (the array points
+            into the contig) or ``absent``; ``present``, ``not_terminal``
+            and ``fold_back`` are telomeres
     """
     has_5p_telomere: bool
     has_3p_telomere: bool
@@ -241,7 +243,7 @@ class ContigClassification:
     chromosome_scale_basis: Optional[str] = None
     has_5p_telomere: Optional[bool] = None  # Telomere at 5' end
     has_3p_telomere: Optional[bool] = None  # Telomere at 3' end
-    # Telomere call per end: present / wrong_strand / not_terminal / absent
+    # Telomere call per end: present / not_terminal / fold_back / wrong_strand / absent
     telomere_5p_status: Optional[str] = None
     telomere_3p_status: Optional[str] = None
     # Query subgenome inference (when multiple contigs map to same ref)

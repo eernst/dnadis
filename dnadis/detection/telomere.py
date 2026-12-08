@@ -24,8 +24,17 @@ rules), per end:
 - ``wrong_strand``: the array points inward (an assembly break inside an
   interstitial array in head-to-tail orientation) and begins within
   max_offset of the end
+- ``fold_back``: an inward array at the end lies right behind an outward
+  array, the two pointing at each other: the assembly folded back on itself
+  at the chromosome end and continued along the other strand of its
+  telomere (the end is the fold).  Searched for at ``wrong_strand`` and
+  ``absent`` ends, over arrays of runs of exact copies up to FOLD_SEARCH_BP
+  from the end; the inward array must begin within the end window.  A
+  contig broken inside the second array of an end-to-end fusion's
+  interstitial telomeres looks the same.
 - ``absent``: no array
-``present`` and ``not_terminal`` are telomeres: the sequence beyond a
+``present``, ``not_terminal`` and ``fold_back`` are telomeres: the sequence
+beyond a
 not_terminal array is usually an assembly tail (kb-long homopolymer runs,
 degenerate repeat variants, short unrelated sequence).  tidk tolerates
 sequencing errors within runs; the built-in caller sums runs of min_repeats
@@ -55,14 +64,23 @@ logger = get_logger("telomere")
 DEFAULT_TELOMERE_MOTIF = "TTTAGGG"  # Plant telomere (forward strand)
 # Version of the telomere calling rules, recorded with cached reference calls;
 # bump it when detect_telomeres_single() or the tidk call changes what it calls.
-TELOMERE_RULES_VERSION = 2
+TELOMERE_RULES_VERSION = 3
 VERTEBRATE_TELOMERE_MOTIF = "TTAGGG"  # Vertebrate telomere
 DEFAULT_MAX_OFFSET = 1000
 # First tidk release with the `ends` subcommand
 TIDK_MIN_VERSION = (0, 5, 0)
-TELOMERE_STATUSES = ("present", "not_terminal", "wrong_strand", "absent")
+TELOMERE_STATUSES = ("present", "not_terminal", "fold_back", "wrong_strand", "absent")
 # Statuses that are a telomere: an outward array at the end
-TELOMERE_CALLS = ("present", "not_terminal")
+TELOMERE_CALLS = ("present", "not_terminal", "fold_back")
+# Fold-backs: sequence searched from the end, and the largest distance
+# between the two arms (exact-copy runs are broken by variant repeats and
+# sequencing errors, which tidk's error-tolerant arrays bridge).  Arms of
+# 5-35 kb occur.
+FOLD_SEARCH_BP = 100_000
+FOLD_MAX_GAP = 2000
+# Calls searched for a fold-back (an inward arm beginning past max_offset
+# is absent)
+_FOLD_CANDIDATES = ("wrong_strand", "absent")
 # Units tried when the unit found from the reference ends is at few of them
 COMMON_TELOMERE_MOTIFS = (DEFAULT_TELOMERE_MOTIF, VERTEBRATE_TELOMERE_MOTIF)
 CALLERS = ("auto", "tidk", "builtin")
@@ -185,6 +203,67 @@ def _runs(sequence: str, motif: str, min_repeats: int) -> List[Tuple[int, int]]:
     """(start, end) of runs of >= min_repeats exact copies of *motif*."""
     return [m.span() for m in
             re.finditer(f"(?:{re.escape(motif)}){{{min_repeats},}}", sequence)]
+
+
+def fold_back(
+    end_seq: str,
+    at_start: bool,
+    motif: str,
+    min_bp: int,
+    max_start: int,
+    min_repeats: int = 3,
+) -> Optional[Tuple[int, int]]:
+    """(fold position from the end, outward array bp) when the end of a
+    sequence folds back at a telomere, else None.
+
+    *end_seq* is the sequence's first (*at_start*) or last bases.  Arrays of
+    >= *min_bp* (runs of *min_repeats* exact copies joined across
+    FOLD_MAX_GAP) are taken in order from the end: the first must point
+    into the sequence and begin within *max_start* of the end, the next
+    must point out of it, begin within FOLD_MAX_GAP of the first and hold
+    >= *min_bp*.
+    """
+    arrays = [a for a in telomere_arrays(end_seq, motif, min_repeats,
+                                         max_gap=FOLD_MAX_GAP)
+              if a[2] >= min_bp]
+    n = len(end_seq)
+    # (outer edge, inner edge, bp, points outward) as distances from the end
+    if at_start:
+        arms = sorted((s, e, bp, strand == "-") for s, e, bp, strand in arrays)
+    else:
+        arms = sorted((n - e, n - s, bp, strand == "+") for s, e, bp, strand in arrays)
+    if len(arms) < 2 or arms[0][3] or not arms[1][3] or arms[0][0] > max_start:
+        return None
+    inward, outward = arms[0], arms[1]
+    if outward[0] - inward[1] > FOLD_MAX_GAP:
+        return None
+    return outward[0], outward[2]
+
+
+def _fold_backs(
+    fasta: Path,
+    ends: Dict[str, Tuple[bool, bool]],
+    motif: str,
+    min_bp: int,
+    max_start: int,
+) -> Dict[Tuple[str, int], Tuple[int, int]]:
+    """Fold-backs (:func:`fold_back`) at the ends asked for: *ends* maps a
+    sequence to whether its (5', 3') ends are to be searched.  Returns
+    {(name, 0 for 5' / 1 for 3'): (fold position, outward bp)}."""
+    found: Dict[Tuple[str, int], Tuple[int, int]] = {}
+    if not any(a or b for a, b in ends.values()):
+        return found
+    for name, seq in _fasta_ends(fasta, FOLD_SEARCH_BP, names=set(ends)):
+        want = ends[name]
+        # Each end searches at most half of a short sequence
+        w = min(FOLD_SEARCH_BP, len(seq) // 2)
+        for side, (wanted, end_seq) in enumerate(
+                ((want[0], seq[:w]), (want[1], seq[len(seq) - w:]))):
+            if wanted:
+                hit = fold_back(end_seq.upper(), side == 0, motif, min_bp, max_start)
+                if hit:
+                    found[(name, side)] = hit
+    return found
 
 
 def _end_status(
@@ -357,6 +436,16 @@ def _tidk_result(calls: Tuple[Tuple[str, int], Tuple[str, int]],
     )
 
 
+def _set_fold_back(r: TelomereResult, side: int, bp: int, unit_len: int) -> None:
+    """Make one end of *r* (0 = 5', 1 = 3') a fold-back telomere of *bp*."""
+    end = "5p" if side == 0 else "3p"
+    setattr(r, f"has_{end}_telomere", True)
+    setattr(r, f"telomere_{end}_outward", True)
+    setattr(r, f"telomere_{end}_status", "fold_back")
+    setattr(r, f"telomere_{end}_bp", bp)
+    setattr(r, f"telomere_{end}_count", bp // unit_len)
+
+
 def _n_telomere_ends(ends: TidkEnds, names: Optional[set]) -> int:
     """Ends called as telomeres, over *names* (None = all)."""
     return sum(c[0] in TELOMERE_CALLS
@@ -462,6 +551,14 @@ def detect_telomeres(
                 seq_ends, motif=unit, window_size=window_size,
                 min_repeats=min_repeats, min_bp=min_bp, max_offset=max_offset,
             )
+    folds = _fold_backs(
+        query_fasta,
+        {name: (r.telomere_5p_status in _FOLD_CANDIDATES,
+                r.telomere_3p_status in _FOLD_CANDIDATES)
+         for name, r in results.items()},
+        unit, min_bp, window_size)
+    for (name, side), (_, bp) in folds.items():
+        _set_fold_back(results[name], side, bp, len(unit))
     logger.info(
         f"Detected telomeres ({caller}; repeat {unit}, window={window_size}bp, "
         f"min_bp={min_bp}, max_offset={max_offset}bp)"
@@ -475,24 +572,30 @@ def detect_telomeres(
                           for r in results.values())
         inward = Counter(st for r in results.values()
                          for st in (r.telomere_5p_status, r.telomere_3p_status)
-                         if st in ("wrong_strand", "not_terminal"))
+                         if st in ("wrong_strand", "not_terminal", "fold_back"))
         logger.info(
             f"Telomere detection: {n_with_5p}/{n_total} with 5' telomere, "
             f"{n_with_3p}/{n_total} with 3' telomere, "
             f"{n_with_both}/{n_total} with both"
             + (f"; {inward['not_terminal']} telomere(s) > {max_offset} bp from "
-               f"the end, {inward['wrong_strand']} array(s) pointing inward "
+               f"the end, {inward['fold_back']} folded back, "
+               f"{inward['wrong_strand']} array(s) pointing inward "
                "(not telomeres)" if inward else "")
         )
+        for (name, side), (pos, _) in sorted(folds.items()):
+            logger.info(f"Telomere fold-back at the {'5' if side == 0 else '3'}' "
+                        f"end of {name}: the sequence folds back {pos:,} bp "
+                        "from the end")
 
     return results
 
 
-def _fasta_ends(fasta_path: Path, window_size: int) -> Iterator[Tuple[str, str]]:
-    """Yield (name, ends) per sequence, streaming: *ends* is the whole
-    sequence when it is at most 2 * window_size long, else its first and last
-    window_size bases joined, which detect_telomeres_single() reads the same
-    way as the whole sequence."""
+def _fasta_ends(fasta_path: Path, window_size: int,
+                names: Optional[set] = None) -> Iterator[Tuple[str, str]]:
+    """Yield (name, ends) per sequence (of *names*, None = all), streaming:
+    *ends* is the whole sequence when it is at most 2 * window_size long,
+    else its first and last window_size bases joined, which
+    detect_telomeres_single() reads the same way as the whole sequence."""
     name: Optional[str] = None
     head: List[str] = []
     head_len = 0
@@ -501,6 +604,7 @@ def _fasta_ends(fasta_path: Path, window_size: int) -> Iterator[Tuple[str, str]]
     tail: List[str] = []
     tail_len = 0
     for_head = True
+    wanted = True
 
     def _ends() -> str:
         return "".join(head) + "".join(tail)[-window_size:]
@@ -508,11 +612,14 @@ def _fasta_ends(fasta_path: Path, window_size: int) -> Iterator[Tuple[str, str]]
     with open_maybe_gzip(fasta_path, "rt") as fh:
         for line in fh:
             if line.startswith(">"):
-                if name is not None:
+                if name is not None and wanted:
                     yield name, _ends()
                 fields = line[1:].split()
                 name = fields[0] if fields else ""
+                wanted = names is None or name in names
                 head, head_len, tail, tail_len, for_head = [], 0, [], 0, True
+                continue
+            if not wanted:
                 continue
             seq = line.strip()
             if not seq:
@@ -531,7 +638,7 @@ def _fasta_ends(fasta_path: Path, window_size: int) -> Iterator[Tuple[str, str]]
             if tail_len > 2 * window_size:
                 kept = "".join(tail)[-window_size:]
                 tail, tail_len = [kept], len(kept)
-    if name is not None:
+    if name is not None and wanted:
         yield name, _ends()
 
 
@@ -543,6 +650,16 @@ def _reference_calls_tidk(
                          window_size, min_bp, max_offset)
     calls = {name: (c5[0] in TELOMERE_CALLS, c3[0] in TELOMERE_CALLS)
              for name, (c5, c3) in ends.calls.items()}
+    unit = canonical_motif(motif) if motif else _canonical_or_none(ends.unit)
+    if unit:
+        folds = _fold_backs(
+            ref_fasta,
+            {name: (c5[0] in _FOLD_CANDIDATES, c3[0] in _FOLD_CANDIDATES)
+             for name, (c5, c3) in ends.calls.items()},
+            unit, min_bp, window_size)
+        for name, side in folds:
+            five, three = calls[name]
+            calls[name] = (True, three) if side == 0 else (five, True)
     return ends.unit, calls
 
 
@@ -686,12 +803,19 @@ def reference_telomeres(
         unit = canonical_motif(motif) if motif else DEFAULT_TELOMERE_MOTIF
         source = "--telomere-motif" if motif else "default"
         calls = {}
+        inward = {}
         for name, ends in _fasta_ends(Path(ref_fasta), window_size):
             r = detect_telomeres_single(
                 ends, motif=unit, window_size=window_size, min_repeats=min_repeats,
                 min_bp=min_bp, max_offset=max_offset,
             )
             calls[name] = (r.has_5p_telomere, r.has_3p_telomere)
+            inward[name] = (r.telomere_5p_status in _FOLD_CANDIDATES,
+                            r.telomere_3p_status in _FOLD_CANDIDATES)
+        for name, side in _fold_backs(Path(ref_fasta), inward, unit, min_bp,
+                                      window_size):
+            five, three = calls[name]
+            calls[name] = (True, three) if side == 0 else (five, True)
 
     n_ends = _n_ends(calls)
     n_both = sum(a and b for a, b in calls.values())
