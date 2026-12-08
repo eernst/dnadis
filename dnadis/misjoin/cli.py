@@ -37,9 +37,16 @@ def _telomere_motif(given: Optional[str], results_dir: Path) -> str:
     from dnadis.detection.telomere import (
         DEFAULT_TELOMERE_MOTIF, canonical_motif, recorded_motif,
     )
-    if given is not None:
-        return canonical_motif(given) if given else ""
-    return recorded_motif(results_dir) or DEFAULT_TELOMERE_MOTIF
+    if given is not None and not given:
+        return ""
+    unit = given if given is not None else recorded_motif(results_dir)
+    if unit is None:
+        return DEFAULT_TELOMERE_MOTIF
+    try:
+        return canonical_motif(unit)
+    except ValueError as e:
+        source = "--telomere-motif" if given is not None else "recorded telomere unit"
+        raise SystemExit(f"[error] {source}: {e}")
 
 
 def _identify_parser(sub) -> None:

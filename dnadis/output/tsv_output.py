@@ -127,8 +127,6 @@ def write_contig_summary_tsv(
         "seq_identity_vs_ref",
         "has_5p_telomere",
         "has_3p_telomere",
-        "telomere_5p_status",
-        "telomere_3p_status",
         "is_circular",
         "depth_ratio",
         "redundancy_target",
@@ -186,6 +184,8 @@ def write_contig_summary_tsv(
         "scaffold_location_confidence",
         "scaffold_orientation_confidence",
         "scaffold_exclusion",
+        "telomere_5p_status",
+        "telomere_3p_status",
     ]
 
     def fetch_metrics(q: str, ref_id: str):
@@ -379,8 +379,6 @@ def write_contig_summary_tsv(
                         seq_identity,
                         has_5p_telo,
                         has_3p_telo,
-                        telo_5p_status,
-                        telo_3p_status,
                         is_circular,
                         depth_ratio,
                         redundancy_target,
@@ -439,6 +437,8 @@ def write_contig_summary_tsv(
                             scaffold_confidences.get(q) if scaffold_confidences else None
                         ),
                         (clf.scaffold_exclusion or "") if clf else "",
+                        telo_5p_status,
+                        telo_3p_status,
                     ]
                 )
                 + "\n"

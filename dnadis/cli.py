@@ -108,6 +108,17 @@ def _positive_int(value: str) -> int:
         raise argparse.ArgumentTypeError(f"Value must be positive, got {value}")
     return ivalue
 
+
+def _nonneg_int(value: str) -> int:
+    """argparse type for a non-negative integer (distances that may be 0)."""
+    try:
+        ivalue = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"Invalid integer value: {value}")
+    if ivalue < 0:
+        raise argparse.ArgumentTypeError(f"Value must be 0 or more, got {value}")
+    return ivalue
+
 from dnadis.utils.io_utils import file_exists_and_valid, output_is_current, replace_if_changed
 from dnadis.utils.sequence_utils import (
     calculate_gc_content_fasta,
@@ -292,8 +303,8 @@ def prepare_reference(args, ref_outprefix: Path) -> ReferenceContext:
     # Telomere calls at reference sequence ends, for the reference pills of
     # the comparison synteny plot (same rules and motif as the contig calls)
     from dnadis.detection.telomere import (
-        DEFAULT_TELOMERE_MOTIF, canonical_motif, reference_telomeres,
-        resolve_telomere_caller,
+        DEFAULT_TELOMERE_MOTIF, canonical_motif, record_telomere_unit,
+        reference_telomeres, resolve_telomere_caller,
     )
     ref_telomeres = None
     telomere_caller = "builtin"
@@ -305,10 +316,13 @@ def prepare_reference(args, ref_outprefix: Path) -> ReferenceContext:
     if not args.skip_telomeres:
         # Without --telomere-motif, tidk finds the repeat unit from the
         # reference sequence ends; the assemblies are searched with it.
+        if args.telomere_max_offset < 0:
+            sys.exit(f"[error] --telomere-max-offset must be 0 or more, "
+                     f"got {args.telomere_max_offset}")
         try:
             telomere_caller = resolve_telomere_caller(args.telomere_caller)
-        except RuntimeError as e:
-            sys.exit(f"[error] {e}")
+        except (RuntimeError, ValueError) as e:
+            sys.exit(f"[error] --telomere-caller: {e}")
         telomere_motif, ref_telomeres = reference_telomeres(
             ref,
             Path(str(ref_outprefix) + ".ref_telomeres.tsv"),
@@ -319,6 +333,9 @@ def prepare_reference(args, ref_outprefix: Path) -> ReferenceContext:
             max_offset=args.telomere_max_offset,
             caller=telomere_caller,
         )
+    # Read by `dnadis misjoin` for its telomere arrays, also with --skip-telomeres
+    record_telomere_unit(Path(str(ref_outprefix) + ".telomere_unit.json"),
+                         telomere_motif, given=bool(args.telomere_motif))
     # Write reference lengths TSV
     # Rewritten every run (cheap; lengths are in hand) so its kind column
     # follows the current nuclear-chromosome patterns; kept when unchanged.
@@ -1250,6 +1267,8 @@ def run_assembly(
             max_offset=args.telomere_max_offset,
             caller=ref_ctx.telomere_caller,
             work_dir=work_dir / "telomeres",
+            # The assembly's own end repeat may beat a distant reference's
+            discover=not args.telomere_motif,
         )
     else:
         logger.info("Phase 10: Skipping telomere detection (--skip-telomeres)")
@@ -2635,7 +2654,7 @@ def main():
              "when installed) [auto]",
     )
     fl_grp.add_argument(
-        "--telomere-max-offset", type=int, default=1000,
+        "--telomere-max-offset", type=_nonneg_int, default=1000,
         help="Telomere arrays beginning further than this from the contig end "
              "are reported as not_terminal in contig_summary.tsv (still "
              "telomeres; the sequence beyond is usually an assembly tail) [1000]",

@@ -9,7 +9,11 @@ precedence over reference coverage for chromosome-scale classification.
 Telomere repeat unit:
 - --telomere-motif, in any rotation or orientation
 - otherwise found from the reference sequence ends by ``tidk ends`` (the most
-  abundant repeat unit at the ends); TTTAGGG when tidk is not installed
+  abundant repeat unit at the ends); when that unit is at fewer than half of
+  the nuclear chromosome ends, TTTAGGG and TTAGGG are tried too and the unit
+  at the most ends is kept.  Each assembly's own unit is found the same way,
+  and used for that assembly when it gives more telomeres than the
+  reference's.  TTTAGGG when tidk is not installed or fails.
 
 Calls (``tidk ends`` when installed, else the built-in caller with the same
 rules), per end:
@@ -18,7 +22,8 @@ rules), per end:
 - ``not_terminal``: an outward array beginning further than max_offset from
   the end
 - ``wrong_strand``: the array points inward (an assembly break inside an
-  interstitial array in head-to-tail orientation)
+  interstitial array in head-to-tail orientation) and begins within
+  max_offset of the end
 - ``absent``: no array
 ``present`` and ``not_terminal`` are telomeres: the sequence beyond a
 not_terminal array is usually an assembly tail (kb-long homopolymer runs,
@@ -58,6 +63,9 @@ TIDK_MIN_VERSION = (0, 5, 0)
 TELOMERE_STATUSES = ("present", "not_terminal", "wrong_strand", "absent")
 # Statuses that are a telomere: an outward array at the end
 TELOMERE_CALLS = ("present", "not_terminal")
+# Units tried when the unit found from the reference ends is at few of them
+COMMON_TELOMERE_MOTIFS = (DEFAULT_TELOMERE_MOTIF, VERTEBRATE_TELOMERE_MOTIF)
+CALLERS = ("auto", "tidk", "builtin")
 
 
 @functools.lru_cache(maxsize=None)
@@ -80,6 +88,9 @@ def resolve_telomere_caller(requested: str) -> str:
     ``auto`` uses tidk when a version with ``tidk ends`` is installed;
     ``tidk`` raises RuntimeError when it is not.
     """
+    if requested not in CALLERS:
+        raise ValueError(f"telomere caller must be one of {', '.join(CALLERS)}, "
+                         f"got {requested!r}")
     if requested == "builtin":
         return "builtin"
     version = tidk_version()
@@ -110,6 +121,19 @@ def canonical_motif(unit: str) -> str:
     unit = _g_rich_strand(unit.strip())
     rotations = {unit[i:] + unit[:i] for i in range(len(unit))}
     return max(sorted(rotations), key=lambda r: len(r) - len(r.rstrip("G")))
+
+
+def _canonical_or_none(unit: Optional[str]) -> Optional[str]:
+    """:func:`canonical_motif` of a unit tidk found, or None when there is
+    none or it holds other characters than A/C/G/T."""
+    if not unit:
+        return None
+    try:
+        return canonical_motif(unit)
+    except ValueError:
+        logger.warning(f"tidk reported the repeat unit {unit!r}, which is not "
+                       "A/C/G/T only; it is not used")
+        return None
 
 
 def _g_rich_strand(motif: str) -> str:
@@ -182,11 +206,14 @@ def _end_status(
     out_bp = sum(e - s for s, e in out_runs)
     in_bp = sum(e - s for s, e in in_runs)
     longest = max((e - s for s, e in out_runs + in_runs), default=0) // len(outward)
+
+    def offset(runs):
+        return (min(s for s, _ in runs) if at_start
+                else len(window) - max(e for _, e in runs))
+
     if out_bp >= min_bp and out_bp > in_bp:
-        offset = (min(s for s, _ in out_runs) if at_start
-                  else len(window) - max(e for _, e in out_runs))
-        status = "present" if offset <= max_offset else "not_terminal"
-    elif in_bp >= min_bp:
+        status = "present" if offset(out_runs) <= max_offset else "not_terminal"
+    elif in_bp >= min_bp and offset(in_runs) <= max_offset:
         status = "wrong_strand"
     else:
         status = "absent"
@@ -237,7 +264,7 @@ def detect_telomeres_single(
     seq_len = len(sequence)
     window = min(window_size, seq_len // 2)  # Don't overlap windows
     five_prime = sequence[:window]
-    three_prime = sequence[-window:] if seq_len > window else sequence[window:]
+    three_prime = sequence[seq_len - window:]
 
     g_rich = canonical_motif(motif)
     c_rich = reverse_complement(g_rich)
@@ -285,19 +312,28 @@ def run_tidk_ends(
     if motif:
         cmd += ["-s", motif]
     cmd.append(str(fasta))
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError as e:
+        raise RuntimeError(f"tidk ends could not be run: {e}") from e
     if proc.returncode != 0:
         raise RuntimeError(
             f"tidk ends failed (exit {proc.returncode}): {proc.stderr.strip()[-2000:]}")
-    meta = json.loads((out_dir / f"{prefix}.ends.json").read_text())
-    unit = meta.get("unit") or None
-    result = TidkEnds(unit=unit)
     rows: Dict[str, Dict[str, Tuple[str, int]]] = {}
-    with (out_dir / f"{prefix}.ends.tsv").open() as fh:
-        for row in csv.DictReader(fh, delimiter="\t"):
-            length = row.get("telomere_length", "NA")
-            bp = int(length) if length not in ("", "NA") else 0
-            rows.setdefault(row["id"], {})[row["side"]] = (row["status"], bp)
+    try:
+        meta = json.loads((out_dir / f"{prefix}.ends.json").read_text())
+        unit = meta.get("unit") or None
+        with (out_dir / f"{prefix}.ends.tsv").open() as fh:
+            for row in csv.DictReader(fh, delimiter="\t"):
+                length = row.get("telomere_length", "NA")
+                bp = int(length) if length not in ("", "NA") else 0
+                status = row["status"]
+                if status not in TELOMERE_STATUSES:
+                    raise ValueError(f"unknown status {status!r}")
+                rows.setdefault(row["id"], {})[row["side"]] = (status, bp)
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, csv.Error) as e:
+        raise RuntimeError(f"tidk ends output in {out_dir} could not be read: {e}") from e
+    result = TidkEnds(unit=unit if isinstance(unit, str) else None)
     for name, sides in rows.items():
         result.calls[name] = (sides.get("start", ("absent", 0)),
                               sides.get("end", ("absent", 0)))
@@ -321,6 +357,54 @@ def _tidk_result(calls: Tuple[Tuple[str, int], Tuple[str, int]],
     )
 
 
+def _n_telomere_ends(ends: TidkEnds, names: Optional[set]) -> int:
+    """Ends called as telomeres, over *names* (None = all)."""
+    return sum(c[0] in TELOMERE_CALLS
+               for name, sides in ends.calls.items()
+               if names is None or name in names
+               for c in sides)
+
+
+def _tidk_calls(
+    query_fasta: Path,
+    contig_names: Optional[set],
+    motif: str,
+    window_size: int,
+    min_bp: int,
+    max_offset: int,
+    work_dir: Path,
+    discover: bool,
+) -> Tuple[str, TidkEnds]:
+    """(unit, calls) from ``tidk ends``: with *motif*, or with the
+    assembly's own unit when *discover* and it gives more telomeres.
+    Writes the calls used to ``<work_dir>/telomeres.ends.*``."""
+    unit = canonical_motif(motif)
+    ends = run_tidk_ends(query_fasta, work_dir, "telomeres", unit,
+                         window_size, min_bp, max_offset)
+    if not discover:
+        return unit, ends
+    own = run_tidk_ends(query_fasta, work_dir, "telomeres.discovery", None,
+                        window_size, min_bp, max_offset)
+    own_unit = _canonical_or_none(own.unit)
+    if not own_unit or own_unit == unit:
+        return unit, ends
+    n_ref = _n_telomere_ends(ends, contig_names)
+    n_own = _n_telomere_ends(own, contig_names)
+    if n_own <= n_ref:
+        logger.info(f"The assembly's most abundant end repeat {own_unit} gives "
+                    f"{n_own} telomere end(s), {unit} {n_ref}; keeping {unit}")
+        return unit, ends
+    logger.warning(
+        f"The assembly's own end repeat {own_unit} gives {n_own} telomere "
+        f"end(s), the reference's {unit} {n_ref}; using {own_unit} for this "
+        "assembly. Pass --telomere-motif to use one repeat for all.")
+    for ext in ("tsv", "bed", "json"):
+        src = work_dir / f"telomeres.discovery.ends.{ext}"
+        if src.exists():
+            shutil.copyfile(src, work_dir / f"telomeres.ends.{ext}")
+    return own_unit, own
+
+
 def detect_telomeres(
     query_fasta: Path,
     contig_names: Optional[set] = None,
@@ -331,6 +415,7 @@ def detect_telomeres(
     max_offset: int = DEFAULT_MAX_OFFSET,
     caller: str = "builtin",
     work_dir: Optional[Path] = None,
+    discover: bool = False,
 ) -> Dict[str, TelomereResult]:
     """Detect telomeres in all contigs from a FASTA file.
 
@@ -342,34 +427,45 @@ def detect_telomeres(
         min_repeats: Minimum consecutive repeats in a run (built-in caller)
         min_bp: Minimum bp of an array at an end to call a telomere
         max_offset: Largest distance of the array from the end (bp)
-        caller: ``tidk`` (``tidk ends``) or ``builtin``
+        caller: ``tidk`` (``tidk ends``) or ``builtin``; when tidk fails,
+            the built-in caller is used
         work_dir: Folder for the tidk output (``telomeres.ends.*``)
+        discover: With tidk, also find the assembly's own repeat unit from
+            its sequence ends, and use it when it gives more telomere ends
+            (among *contig_names*) than *motif*
 
     Returns:
         Dict mapping contig name -> TelomereResult
     """
-    logger.info(
-        f"Detecting telomeres ({caller}; motif={motif}, window={window_size}bp, "
-        f"min_bp={min_bp}, max_offset={max_offset}bp)"
-    )
+    motif = canonical_motif(motif)
     results: Dict[str, TelomereResult] = {}
     if caller == "tidk":
         if work_dir is None:
             raise ValueError("the tidk caller needs a work_dir")
-        ends = run_tidk_ends(query_fasta, work_dir, "telomeres", motif,
-                             window_size, min_bp, max_offset)
-        names = contig_names if contig_names is not None else set(ends.calls)
-        absent = (("absent", 0), ("absent", 0))
-        for name in names:
-            results[name] = _tidk_result(ends.calls.get(name, absent), len(motif))
-    else:
-        for name, ends in _fasta_ends(query_fasta, window_size):
+        try:
+            unit, ends = _tidk_calls(query_fasta, contig_names, motif, window_size,
+                                     min_bp, max_offset, work_dir, discover)
+        except RuntimeError as e:
+            logger.warning(f"{e}; calling telomeres with the built-in caller")
+            caller = "builtin"
+        else:
+            names = contig_names if contig_names is not None else set(ends.calls)
+            absent = (("absent", 0), ("absent", 0))
+            for name in names:
+                results[name] = _tidk_result(ends.calls.get(name, absent), len(unit))
+    if caller != "tidk":
+        unit = motif
+        for name, seq_ends in _fasta_ends(query_fasta, window_size):
             if contig_names is not None and name not in contig_names:
                 continue
             results[name] = detect_telomeres_single(
-                ends, motif=motif, window_size=window_size,
+                seq_ends, motif=unit, window_size=window_size,
                 min_repeats=min_repeats, min_bp=min_bp, max_offset=max_offset,
             )
+    logger.info(
+        f"Detected telomeres ({caller}; repeat {unit}, window={window_size}bp, "
+        f"min_bp={min_bp}, max_offset={max_offset}bp)"
+    )
 
     n_total = len(results)
     if n_total > 0:
@@ -441,13 +537,72 @@ def _fasta_ends(fasta_path: Path, window_size: int) -> Iterator[Tuple[str, str]]
 
 def _reference_calls_tidk(
     ref_fasta: Path, out_dir: Path, motif: Optional[str],
-    window_size: int, min_bp: int, max_offset: int,
+    window_size: int, min_bp: int, max_offset: int, prefix: str = "reference",
 ) -> Tuple[Optional[str], Dict[str, Tuple[bool, bool]]]:
-    ends = run_tidk_ends(ref_fasta, out_dir, "reference", motif,
+    ends = run_tidk_ends(ref_fasta, out_dir, prefix, motif,
                          window_size, min_bp, max_offset)
     calls = {name: (c5[0] in TELOMERE_CALLS, c3[0] in TELOMERE_CALLS)
              for name, (c5, c3) in ends.calls.items()}
     return ends.unit, calls
+
+
+def _nuclear_calls(calls: Dict[str, Tuple[bool, bool]]) -> List[Tuple[bool, bool]]:
+    """Calls of nuclear chromosomes (all sequences when none is nuclear)."""
+    from dnadis.utils.reference_utils import is_nuclear_chromosome
+    return ([c for name, c in calls.items() if is_nuclear_chromosome(name)]
+            or list(calls.values()))
+
+
+def _n_ends(calls: Dict[str, Tuple[bool, bool]]) -> int:
+    """Nuclear chromosome ends with a telomere."""
+    return sum(a + b for a, b in _nuclear_calls(calls))
+
+
+def _reference_unit_tidk(
+    ref_fasta: Path, out_dir: Path, motif: Optional[str],
+    window_size: int, min_bp: int, max_offset: int,
+) -> Tuple[str, Dict[str, Tuple[bool, bool]], str]:
+    """(unit, calls, source) for the reference from ``tidk ends``.
+
+    Without *motif*, the unit tidk finds at the reference ends is kept when
+    it is at half of the nuclear chromosome ends or more; otherwise (or
+    when tidk finds none) the common units are tried too and the one at the
+    most ends is used.
+    """
+    if motif:
+        unit = canonical_motif(motif)
+        _, calls = _reference_calls_tidk(ref_fasta, out_dir, unit,
+                                         window_size, min_bp, max_offset)
+        return unit, calls, "--telomere-motif"
+    found, calls = _reference_calls_tidk(ref_fasta, out_dir, None,
+                                         window_size, min_bp, max_offset)
+    unit = _canonical_or_none(found)
+    n_possible = 2 * len(_nuclear_calls(calls))
+    if unit and 2 * _n_ends(calls) >= n_possible:
+        return unit, calls, "found from the reference sequence ends by tidk"
+    tried = {unit: calls} if unit else {}
+    for cand in COMMON_TELOMERE_MOTIFS:
+        if cand not in tried:
+            _, tried[cand] = _reference_calls_tidk(
+                ref_fasta, out_dir, cand, window_size, min_bp, max_offset,
+                prefix=f"reference.{cand}")
+    # Ties keep the found unit, then the order of COMMON_TELOMERE_MOTIFS
+    best = max(tried, key=lambda u: _n_ends(tried[u]))
+    counts = ", ".join(f"{u} {_n_ends(c)}" for u, c in tried.items())
+    if unit:
+        logger.warning(
+            f"The repeat {unit} found from the reference ends is at "
+            f"{_n_ends(calls)} of {n_possible} chromosome ends; telomere ends "
+            f"by repeat: {counts}; using {best}. Pass --telomere-motif if the "
+            "species' telomere repeat is known.")
+    else:
+        logger.warning(
+            f"tidk found no repeat unit at the reference sequence ends; telomere "
+            f"ends by repeat: {counts}; using {best}. Pass --telomere-motif if "
+            "the species has another repeat.")
+    source = ("found from the reference sequence ends by tidk" if best == unit
+              else "the common repeat at the most reference ends")
+    return best, tried[best], source
 
 
 def reference_telomeres(
@@ -518,22 +673,18 @@ def reference_telomeres(
             logger.info(f"Reference telomere cache incomplete, recomputing: {cache_tsv}")
 
     if caller == "tidk":
-        out_dir = cache_tsv.parent / "tidk"
-        found, calls = _reference_calls_tidk(
-            ref_fasta, out_dir, motif, window_size, min_bp, max_offset)
-        if motif:
-            unit = canonical_motif(motif)
-        elif found:
-            unit = canonical_motif(found)
-        else:
-            unit = DEFAULT_TELOMERE_MOTIF
-            logger.warning(
-                f"tidk found no repeat unit at the reference sequence ends; using "
-                f"{unit}. Pass --telomere-motif if the species has another repeat.")
-            _, calls = _reference_calls_tidk(
-                ref_fasta, out_dir, unit, window_size, min_bp, max_offset)
-    else:
+        try:
+            unit, calls, source = _reference_unit_tidk(
+                ref_fasta, cache_tsv.parent / "tidk", motif,
+                window_size, min_bp, max_offset)
+        except RuntimeError as e:
+            logger.warning(f"{e}; calling reference telomeres with the built-in caller")
+            # Recorded as built-in calls, so the next run tries tidk again
+            caller = "builtin"
+            metadata.update(caller="builtin", tidk_version=None)
+    if caller != "tidk":
         unit = canonical_motif(motif) if motif else DEFAULT_TELOMERE_MOTIF
+        source = "--telomere-motif" if motif else "default"
         calls = {}
         for name, ends in _fasta_ends(Path(ref_fasta), window_size):
             r = detect_telomeres_single(
@@ -542,14 +693,8 @@ def reference_telomeres(
             )
             calls[name] = (r.has_5p_telomere, r.has_3p_telomere)
 
-    from dnadis.utils.reference_utils import is_nuclear_chromosome
-    nuclear = [c for name, c in calls.items() if is_nuclear_chromosome(name)] \
-        or list(calls.values())
-    n_ends = sum(a + b for a, b in nuclear)
+    n_ends = _n_ends(calls)
     n_both = sum(a and b for a, b in calls.values())
-    source = ("--telomere-motif" if motif else
-              "found from the reference sequence ends by tidk" if caller == "tidk"
-              else "default")
     logger.info(
         f"Telomere repeat {unit} ({source}); reference: {n_both}/{len(calls)} "
         f"sequences with telomeres at both ends")
@@ -558,12 +703,6 @@ def reference_telomeres(
             f"No reference sequence end has {unit} telomere repeats; reference "
             "pills will be drawn without telomeres. If the reference species uses "
             "another repeat than --telomere-motif, its telomeres are not detected.")
-    elif not motif and caller == "tidk" and nuclear and n_ends < len(nuclear):
-        logger.warning(
-            f"The repeat {unit} found from the reference ends is at only "
-            f"{n_ends} of {2 * len(nuclear)} chromosome ends; it may be another "
-            "end-enriched repeat. Pass --telomere-motif if the species' "
-            "telomere repeat is known.")
     # Drop the old record first, so an interrupted write leaves no record
     # that would validate the new calls under the old settings
     meta_path.unlink(missing_ok=True)
@@ -578,11 +717,28 @@ def reference_telomeres(
     return unit, calls
 
 
+TELOMERE_UNIT_RECORD = Path("reference") / "reference.telomere_unit.json"
+
+
+def record_telomere_unit(path: Path, unit: str, given: bool) -> None:
+    """Record the telomere repeat unit of a run in *path*
+    (``reference/reference.telomere_unit.json`` under the results folder,
+    read by :func:`recorded_motif`), also when telomere calling is skipped."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"unit": unit, "given": given}, indent=2) + "\n")
+
+
 def recorded_motif(results_dir: Path) -> Optional[str]:
-    """The telomere repeat unit a dnadis run used, from its reference
+    """The telomere repeat unit a dnadis run used: from
+    ``reference/reference.telomere_unit.json``, else from the reference
     telomere record (``reference/reference.ref_telomeres.tsv.json``)."""
-    path = Path(results_dir) / "reference" / "reference.ref_telomeres.tsv.json"
-    try:
-        return json.loads(path.read_text()).get("unit") or None
-    except (OSError, json.JSONDecodeError, AttributeError):
-        return None
+    for rel in (TELOMERE_UNIT_RECORD,
+                Path("reference") / "reference.ref_telomeres.tsv.json"):
+        try:
+            unit = json.loads((Path(results_dir) / rel).read_text()).get("unit")
+        except (OSError, json.JSONDecodeError, AttributeError):
+            continue
+        if isinstance(unit, str) and unit:
+            return unit
+    return None

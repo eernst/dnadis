@@ -817,3 +817,22 @@ def test_cut_concatemer_bp_accounting(tmp_path):
     )
     assert r.classification_bp["organelle_complete"] == 140_000
     assert r.classification_bp["debris"] == 860_000
+
+
+def test_contig_summary_writes_telomere_status_columns_last(tmp_path):
+    """Per-end telomere statuses are the last contig_summary columns."""
+    from dnadis.output.tsv_output import write_contig_summary_tsv
+
+    c = _make_classification("t", "chrom_assigned", 1_000)
+    c.telomere_5p_status, c.telomere_3p_status = "present", "wrong_strand"
+    out = tmp_path / "x.contig_summary.tsv"
+    write_contig_summary_tsv(
+        out, [c], {}, {"t": 1_000},
+        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+        chr_like_minlen=500, chimera_primary_frac=0.8, chimera_secondary_frac=0.2,
+        assign_min_frac=0.1, assign_min_ratio=1.0,
+    )
+    header, row = (l.split("\t") for l in out.read_text().strip().split("\n"))
+    assert header[-2:] == ["telomere_5p_status", "telomere_3p_status"]
+    assert row[-2:] == ["present", "wrong_strand"]
+    assert len(row) == len(header)

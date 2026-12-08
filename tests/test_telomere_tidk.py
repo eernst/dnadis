@@ -101,6 +101,8 @@ def test_tidk_finds_the_repeat_unit_from_reference_ends(tmp_path):
 
 
 def test_resolve_telomere_caller(monkeypatch, caplog):
+    with pytest.raises(ValueError):
+        tm.resolve_telomere_caller("tdik")
     monkeypatch.setattr(tm, "tidk_version", lambda: None)
     assert tm.resolve_telomere_caller("builtin") == "builtin"
     with caplog.at_level("WARNING"):
@@ -129,6 +131,15 @@ def test_recorded_motif_missing(tmp_path):
     assert tm.recorded_motif(tmp_path) is None
 
 
+def test_recorded_motif_prefers_the_unit_record(tmp_path):
+    ref = tmp_path / "reference"
+    ref.mkdir()
+    (ref / "reference.ref_telomeres.tsv.json").write_text(json.dumps({"unit": "TTAGGG"}))
+    assert tm.recorded_motif(tmp_path) == "TTAGGG"
+    tm.record_telomere_unit(ref / "reference.telomere_unit.json", "TTTAGGG", given=False)
+    assert tm.recorded_motif(tmp_path) == "TTTAGGG"
+
+
 def test_misjoin_motif_defaults_to_the_recorded_unit(tmp_path):
     from dnadis.misjoin.cli import _telomere_motif
 
@@ -139,3 +150,175 @@ def test_misjoin_motif_defaults_to_the_recorded_unit(tmp_path):
     assert _telomere_motif(None, tmp_path) == "TTAGGG"
     assert _telomere_motif("CCCTAAA", tmp_path) == "TTTAGGG"
     assert _telomere_motif("", tmp_path) == ""
+    with pytest.raises(SystemExit):
+        _telomere_motif("TTNAGGG", tmp_path)
+
+
+# --- tidk paths with run_tidk_ends replaced -------------------------------
+
+def _fake_ends(table):
+    """A run_tidk_ends stand-in: *table* maps the -s unit (None = discovery)
+    to (reported unit, {name: (start status, end status)})."""
+    seen = []
+
+    def run(fasta, out_dir, prefix, motif, window_size, min_bp, max_offset):
+        seen.append((prefix, motif))
+        unit, calls = table[motif]
+        return tm.TidkEnds(unit=unit, calls={
+            n: ((a, 300 if a != "absent" else 0), (b, 300 if b != "absent" else 0))
+            for n, (a, b) in calls.items()})
+    return run, seen
+
+
+def _ref_fasta(tmp_path, names):
+    fasta = tmp_path / "ref.fa"
+    _write_fasta(fasta, {n: "ACGT" * 50 for n in names})
+    return fasta
+
+
+def test_weak_reference_unit_is_checked_against_common_units(tmp_path, monkeypatch, caplog):
+    names = [f"chr{i}" for i in range(1, 5)]
+    fasta = _ref_fasta(tmp_path, names)
+    one = {n: ("absent", "absent") for n in names}
+    one["chr1"] = ("present", "absent")
+    all_ends = {n: ("present", "present") for n in names}
+    run, seen = _fake_ends({
+        None: ("AAAAAAC", one),             # an end-enriched repeat, 1 of 8 ends
+        "TTTAGGG": ("TTTAGGG", {n: ("absent", "absent") for n in names}),
+        "TTAGGG": ("TTAGGG", all_ends),
+    })
+    monkeypatch.setattr(tm, "run_tidk_ends", run)
+    with caplog.at_level("WARNING"):
+        unit, calls = tm.reference_telomeres(fasta, tmp_path / "t.tsv", motif=None,
+                                             caller="tidk")
+    assert unit == "TTAGGG"
+    assert calls == {n: (True, True) for n in names}
+    assert "1 of 8" in caplog.text
+    assert {m for _, m in seen} == {None, "TTTAGGG", "TTAGGG"}
+
+
+def test_strong_reference_unit_is_kept(tmp_path, monkeypatch):
+    names = ["chr1", "chr2"]
+    fasta = _ref_fasta(tmp_path, names)
+    run, seen = _fake_ends({None: ("CCCTAA", {n: ("present", "absent") for n in names})})
+    monkeypatch.setattr(tm, "run_tidk_ends", run)
+    unit, _ = tm.reference_telomeres(fasta, tmp_path / "t.tsv", motif=None, caller="tidk")
+    assert unit == "TTAGGG" and seen == [("reference", None)]
+
+
+def test_non_acgt_unit_from_tidk_is_not_used(tmp_path, monkeypatch):
+    names = ["chr1", "chr2"]
+    fasta = _ref_fasta(tmp_path, names)
+    none = {n: ("absent", "absent") for n in names}
+    run, _ = _fake_ends({None: ("TTNAGGG", none), "TTTAGGG": ("TTTAGGG", none),
+                         "TTAGGG": ("TTAGGG", none)})
+    monkeypatch.setattr(tm, "run_tidk_ends", run)
+    unit, _ = tm.reference_telomeres(fasta, tmp_path / "t.tsv", motif=None, caller="tidk")
+    assert unit == tm.DEFAULT_TELOMERE_MOTIF
+
+
+def test_given_motif_goes_to_tidk_canonical(tmp_path, monkeypatch):
+    fasta = _ref_fasta(tmp_path, ["chr1"])
+    run, seen = _fake_ends({"TTTAGGG": ("TTTAGGG", {"chr1": ("present", "present")})})
+    monkeypatch.setattr(tm, "run_tidk_ends", run)
+    unit, _ = tm.reference_telomeres(fasta, tmp_path / "t.tsv", motif="AAACCCT",
+                                     caller="tidk")
+    assert unit == "TTTAGGG" and seen == [("reference", "TTTAGGG")]
+
+
+def _failing(*args, **kwargs):
+    raise RuntimeError("tidk ends failed (exit 1): boom")
+
+
+def test_tidk_failure_falls_back_to_builtin(tmp_path, monkeypatch, caplog):
+    fasta = tmp_path / "asm.fa"
+    _write_fasta(fasta, _contigs())
+    monkeypatch.setattr(tm, "run_tidk_ends", _failing)
+    with caplog.at_level("WARNING"):
+        res = tm.detect_telomeres(fasta, motif="TTTAGGG", caller="tidk",
+                                  work_dir=tmp_path / "w", min_bp=200)
+    assert "built-in caller" in caplog.text
+    assert (res["both"].telomere_5p_status, res["both"].telomere_3p_status) == \
+        ("present", "present")
+    assert res["inward"].telomere_5p_status == "wrong_strand"
+
+    cache = tmp_path / "r" / "t.tsv"
+    cache.parent.mkdir()
+    unit, calls = tm.reference_telomeres(fasta, cache, motif=None, caller="tidk")
+    assert unit == tm.DEFAULT_TELOMERE_MOTIF and calls["both"] == (True, True)
+    meta = json.loads(Path(str(cache) + ".json").read_text())
+    assert meta["caller"] == "builtin"
+    # The next run asks for tidk again rather than reusing the fallback calls
+    seen = []
+    monkeypatch.setattr(tm, "run_tidk_ends",
+                        lambda *a, **k: seen.append(a) or _failing())
+    tm.reference_telomeres(fasta, cache, motif=None, caller="tidk")
+    assert seen
+
+
+def test_unreadable_tidk_output_is_a_runtime_error(tmp_path, monkeypatch):
+    import subprocess
+
+    class Done:
+        returncode, stderr = 0, ""
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: Done())
+    (tmp_path / "x.ends.json").write_text("{not json")
+    with pytest.raises(RuntimeError):
+        tm.run_tidk_ends(tmp_path / "a.fa", tmp_path, "x", None, 10000, 200, 1000)
+
+
+def test_assembly_unit_replaces_the_reference_unit_when_it_finds_more(tmp_path, monkeypatch):
+    fasta = tmp_path / "asm.fa"
+    _write_fasta(fasta, {"a": "ACGT" * 50, "b": "ACGT" * 50})
+    run, seen = _fake_ends({
+        "TTTAGGG": ("TTTAGGG", {"a": ("present", "absent"), "b": ("absent", "absent")}),
+        None: ("CCCTAA", {"a": ("present", "present"), "b": ("present", "absent")}),
+    })
+    monkeypatch.setattr(tm, "run_tidk_ends", run)
+    res = tm.detect_telomeres(fasta, motif="TTTAGGG", caller="tidk",
+                              work_dir=tmp_path / "w", discover=True)
+    assert res["a"].has_3p_telomere and res["b"].has_5p_telomere
+    assert res["a"].telomere_5p_count == 300 // 6
+    # Without discovery, or with fewer ends from the own unit, the reference unit stays
+    res = tm.detect_telomeres(fasta, motif="TTTAGGG", caller="tidk",
+                              work_dir=tmp_path / "w", discover=False)
+    assert not res["a"].has_3p_telomere
+    res = tm.detect_telomeres(fasta, {"a"}, motif="TTTAGGG", caller="tidk",
+                              work_dir=tmp_path / "w", discover=True)
+    assert res["a"].has_3p_telomere  # 2 ends vs 1 among the contigs asked for
+    run, _ = _fake_ends({
+        "TTTAGGG": ("TTTAGGG", {"a": ("present", "present")}),
+        None: ("CCCTAA", {"a": ("present", "absent")}),
+    })
+    monkeypatch.setattr(tm, "run_tidk_ends", run)
+    res = tm.detect_telomeres(fasta, motif="TTTAGGG", caller="tidk",
+                              work_dir=tmp_path / "w", discover=True)
+    assert res["a"].telomere_5p_count == 300 // 7
+
+
+# --- built-in caller edge cases ----------------------------------------------
+
+def test_builtin_sums_runs_broken_by_variant_repeats():
+    rng = random.Random(5)
+    # Runs of 20 exact copies split by a variant copy: 140 bp each, 700 bp in all
+    array = ("CCCTAAA" * 20 + "CCCTGAA") * 5
+    r = tm.detect_telomeres_single(array + _random_seq(rng, 20000), min_bp=500)
+    assert r.telomere_5p_status == "present" and r.telomere_5p_bp == 700
+
+
+def test_builtin_inward_array_beyond_offset_is_absent():
+    rng = random.Random(9)
+    inward = "TTTAGGG" * 60
+    near = _random_seq(rng, 200) + inward + _random_seq(rng, 20000)
+    far = _random_seq(rng, 3000) + inward + _random_seq(rng, 20000)
+    assert tm.detect_telomeres_single(near).telomere_5p_status == "wrong_strand"
+    assert tm.detect_telomeres_single(far).telomere_5p_status == "absent"
+    # The same at the 3' end
+    far3 = _random_seq(rng, 20000) + "CCCTAAA" * 60 + _random_seq(rng, 3000)
+    assert tm.detect_telomeres_single(far3).telomere_3p_status == "absent"
+
+
+def test_builtin_one_base_sequence_has_empty_windows():
+    r = tm.detect_telomeres_single("A")
+    assert (r.telomere_5p_status, r.telomere_3p_status) == ("absent", "absent")
