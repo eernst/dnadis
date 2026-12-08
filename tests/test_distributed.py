@@ -528,7 +528,7 @@ class TestEstimatePairwiseResources:
         assert spec.time_minutes <= 10
 
     def test_memory_holds_whole_query_batch(self, tmp_path):
-        from dnadis.utils.resource_estimation import minimap2_memory_gb
+        from dnadis.utils.resource_estimation import minimap2_request_gb
         left = tmp_path / "left.fa.gz"
         right = tmp_path / "right.fa.gz"
         with left.open("wb") as fh:
@@ -537,13 +537,16 @@ class TestEstimatePairwiseResources:
             fh.truncate(1_600_000_000)  # ~6.4 Gb query
         cfg = ClusterConfig(max_threads=32, max_mem_gb=1000.0)
         spec = estimate_pairwise_resources(left, right, cfg)
-        expected = minimap2_memory_gb(3_200_000_000, 6_400_000_000)
+        expected = minimap2_request_gb(3_200_000_000, 6_400_000_000)
         assert spec.memory_gb == pytest.approx(expected)
         # Index of the target plus more than the query itself.
         assert spec.memory_gb > 3.2 * 8 + 6.4
         # The cap still applies; the job then runs with a smaller batch.
         capped = estimate_pairwise_resources(left, right, ClusterConfig(max_mem_gb=64.0))
         assert capped.memory_gb == 64.0
+        # Protein mode (miniprot) holds no minimap2 batch.
+        protein = estimate_pairwise_resources(left, right, cfg, protein=True)
+        assert protein.memory_gb == pytest.approx(6.4 * 8 + 2.0)
 
     def test_nonexistent_files(self):
         cfg = ClusterConfig()

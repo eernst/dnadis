@@ -58,15 +58,57 @@ _MM2_INDEX_BYTES_PER_BP = 8
 _MM2_FIXED_GB = 2.0
 _MM2_BATCH_BYTES_PER_BP = 15
 _MM2_DEFAULT_BATCH_BP = 500_000_000  # minimap2's own -K
-# FASTA sizes are estimates; -K gets a margin so that the whole query fits.
-_MM2_BATCH_MARGIN = 1.25
+# FASTA sizes are estimates; -K gets a margin so that the whole query fits
+# (an estimate short by more only leaves a small second batch).
+_MM2_BATCH_MARGIN = 1.1
 _MM2_MEMORY_HEADROOM = 0.9  # share of the available memory a batch may plan to use
 
 
-def available_memory_gb() -> Optional[float]:
-    """Memory this process may use, in GB: the SLURM allocation, else RAM.
+def _cgroup_memory_limits() -> list[int]:
+    """Memory limits (bytes) of this process's cgroups, v2 and v1; [] if none."""
+    paths = [
+        Path("/sys/fs/cgroup/memory.max"),
+        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    ]
+    try:
+        for line in Path("/proc/self/cgroup").read_text().splitlines():
+            _, controllers, rel = line.split(":", 2)
+            rel = rel.lstrip("/")
+            if controllers == "" and rel:
+                paths.append(Path("/sys/fs/cgroup") / rel / "memory.max")
+            elif "memory" in controllers.split(",") and rel:
+                paths.append(Path("/sys/fs/cgroup/memory") / rel / "memory.limit_in_bytes")
+    except (OSError, ValueError):
+        pass
+    limits = []
+    for path in paths:
+        try:
+            value = path.read_text().strip()
+        except OSError:
+            continue
+        if value.isdigit():
+            limits.append(int(value))  # "max" (v2) is no limit
+    return limits
 
-    None when neither is known.
+
+def _mem_available_bytes() -> Optional[int]:
+    """MemAvailable from /proc/meminfo (bytes), or None."""
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def available_memory_gb() -> Optional[float]:
+    """Memory this process may use, in GB.
+
+    The SLURM allocation when there is one; else the smallest of physical
+    RAM, the process's cgroup limits (containers, systemd slices) and the
+    memory currently available (other processes on a shared host).  None
+    when none of these is known.
     """
     per_node = os.environ.get("SLURM_MEM_PER_NODE")
     if per_node and per_node.isdigit() and int(per_node) > 0:
@@ -75,17 +117,23 @@ def available_memory_gb() -> Optional[float]:
     cpus = os.environ.get("SLURM_CPUS_ON_NODE")
     if per_cpu and per_cpu.isdigit() and cpus and cpus.isdigit():
         return int(per_cpu) * int(cpus) / 1024
+    candidates = list(_cgroup_memory_limits())
     try:
-        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
+        candidates.append(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
     except (ValueError, OSError, AttributeError):
-        return None
+        pass
+    available = _mem_available_bytes()
+    if available is not None:
+        candidates.append(available)
+    candidates = [c for c in candidates if c > 0]
+    return min(candidates) / 1e9 if candidates else None
 
 
-def minimap2_memory_gb(target_bp: int, query_bp: int) -> float:
-    """Memory (GB) of a minimap2 whole-assembly alignment with *query_bp*
-    bases of the query in one mini-batch (at least minimap2's default batch).
+def minimap2_memory_gb(target_bp: int, batch_bp: int) -> float:
+    """Memory (GB) of a minimap2 whole-assembly alignment with a mini-batch
+    of *batch_bp* query bases (at least minimap2's default batch).
     """
-    batch_bp = max(_MM2_DEFAULT_BATCH_BP, query_bp)
+    batch_bp = max(_MM2_DEFAULT_BATCH_BP, batch_bp)
     return (
         target_bp * _MM2_INDEX_BYTES_PER_BP / 1e9
         + batch_bp * _MM2_BATCH_BYTES_PER_BP / 1e9
@@ -93,22 +141,37 @@ def minimap2_memory_gb(target_bp: int, query_bp: int) -> float:
     )
 
 
+def minimap2_whole_batch_bp(query_bp: int) -> int:
+    """-K (bases) that holds all of a query of about *query_bp* bases."""
+    return max(_MM2_DEFAULT_BATCH_BP, int(query_bp * _MM2_BATCH_MARGIN))
+
+
+def minimap2_request_gb(target_bp: int, query_bp: int) -> float:
+    """Memory (GB) to request for a job that aligns the whole query in one
+    batch: :func:`minimap2_batch_bp` given this much picks the whole batch.
+    """
+    return minimap2_memory_gb(
+        target_bp, minimap2_whole_batch_bp(query_bp),
+    ) / _MM2_MEMORY_HEADROOM
+
+
 def minimap2_batch_bp(
     target_bp: int, query_bp: int, memory_gb: Optional[float],
 ) -> int:
     """Mini-batch size (-K, bases) for a query of about *query_bp* bases.
 
-    The whole query (with a margin) when its alignment fits *memory_gb*
-    (:func:`minimap2_memory_gb`) or the memory is unknown; else the largest
-    batch that fits, never below minimap2's default (500M).
+    The whole query (:func:`minimap2_whole_batch_bp`) when a batch of that
+    size fits *memory_gb* (:func:`minimap2_memory_gb`) or the memory is
+    unknown; else the largest batch that fits, never below minimap2's
+    default (500M), which then may not fit either.
     """
-    whole = max(_MM2_DEFAULT_BATCH_BP, int(query_bp * _MM2_BATCH_MARGIN))
+    whole = minimap2_whole_batch_bp(query_bp)
     if memory_gb is None:
         return whole
-    budget = memory_gb * _MM2_MEMORY_HEADROOM
-    if minimap2_memory_gb(target_bp, query_bp) <= budget:
-        return whole
-    spare_gb = budget - target_bp * _MM2_INDEX_BYTES_PER_BP / 1e9 - _MM2_FIXED_GB
+    spare_gb = (
+        memory_gb * _MM2_MEMORY_HEADROOM
+        - target_bp * _MM2_INDEX_BYTES_PER_BP / 1e9 - _MM2_FIXED_GB
+    )
     fits = int(spare_gb * 1e9 / _MM2_BATCH_BYTES_PER_BP)
     return max(_MM2_DEFAULT_BATCH_BP, min(whole, fits))
 
@@ -153,7 +216,7 @@ def estimate_synteny_resources(
         # minimap2 whole-genome: reference index plus the whole query in
         # one mini-batch (external_tools.query_batch_option); a smaller
         # allocation gets a smaller batch.
-        mem_gb = max(4.0, minimap2_memory_gb(ref_bp, qry_bp))
+        mem_gb = max(4.0, minimap2_request_gb(ref_bp, qry_bp))
         time_min = _scale_time(60, max(ref_bp, qry_bp))
 
     cores = min(32, config.max_threads)
@@ -228,16 +291,25 @@ def estimate_pairwise_resources(
     left_fasta: Path,
     right_fasta: Path,
     config: ClusterConfig,
+    *,
+    protein: bool = False,
 ) -> ResourceSpec:
-    """Estimate resources for pairwise assembly-vs-assembly synteny alignment."""
+    """Estimate resources for pairwise assembly-vs-assembly synteny alignment.
+
+    *protein*: miniprot against each assembly in turn, rather than minimap2.
+    """
     left_bp = estimate_fasta_bp(left_fasta)
     right_bp = estimate_fasta_bp(right_fasta)
     max_bp = max(left_bp, right_bp)
 
-    # minimap2 whole-genome: target (left) index plus the whole query (right)
-    # in one mini-batch (external_tools.query_batch_option); a smaller
-    # allocation gets a smaller batch.
-    mem_gb = max(4.0, minimap2_memory_gb(left_bp, right_bp))
+    if protein:
+        # miniprot: one assembly's index at a time
+        mem_gb = max(4.0, max_bp * 8 / 1e9 + 2.0)
+    else:
+        # minimap2 whole-genome: target (left) index plus the whole query
+        # (right) in one mini-batch (external_tools.query_batch_option); a
+        # smaller allocation gets a smaller batch.
+        mem_gb = max(4.0, minimap2_request_gb(left_bp, right_bp))
     time_min = _scale_time(30, max_bp)
     cores = min(32, config.max_threads)
 
