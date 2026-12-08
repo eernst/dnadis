@@ -520,27 +520,47 @@ def test_filter_overlapping_hits_higher_identity_wins():
 # ----------------------------
 # Telomere detection tests
 # ----------------------------
-def test_telomere_detection_plant_motif():
-    """Test telomere detection with plant telomere motif TTTAGGG."""
-    from dnadis.detection.telomere import _telomere_runs
+def test_canonical_motif_takes_any_rotation_or_strand():
+    from dnadis.detection.telomere import canonical_motif
 
-    # Plant telomere motif: TTTAGGG (forward) / CCCTAAA (reverse)
-    motif = "TTTAGGG"
+    for unit in ("TTTAGGG", "AAACCCT", "CCCTAAA", "GGGTTTA", "tttaggg"):
+        assert canonical_motif(unit) == "TTTAGGG"
+    assert canonical_motif("CCCTAA") == "TTAGGG"
+    assert canonical_motif("AACCT") == "TTAGG"
+    with pytest.raises(ValueError):
+        canonical_motif("TTNAGGG")
 
-    # Sequence with 5 forward repeats
-    seq_with_telomere = "TTTAGGGTTTAGGGTTTAGGGTTTAGGGTTTAGGG"
-    assert _telomere_runs(seq_with_telomere, motif, min_repeats=3) == (35, 5)
 
-    # Sequence with reverse complement repeats
-    seq_with_rc_telomere = "CCCTAAACCCTAAACCCTAAACCCTAAA"
-    assert _telomere_runs(seq_with_rc_telomere, motif, min_repeats=3) == (28, 4)
+@pytest.mark.parametrize("motif", ["TTTAGGG", "CCCTAAA", "AGGGTTT"])
+def test_telomere_end_status(motif):
+    """Only an outward array near the end is a telomere, whichever strand or
+    rotation the motif is given in."""
+    from dnadis.detection.telomere import detect_telomeres_single
 
-    # Sequence with only 2 repeats (below run length)
-    assert _telomere_runs("TTTAGGGTTTAGGG", motif, min_repeats=3) == (0, 0)
+    body = "ACGT" * 3000
+    out5, out3 = "CCCTAAA" * 60, "TTTAGGG" * 60
 
-    # Runs broken by variant repeats are summed
-    broken = ("TTTAGGG" * 5 + "TTAGGG") * 3
-    assert _telomere_runs(broken, motif, min_repeats=3) == (105, 5)
+    r = detect_telomeres_single(out5 + body + out3, motif=motif, window_size=2000)
+    assert (r.telomere_5p_status, r.telomere_3p_status) == ("present", "present")
+    assert r.has_5p_telomere and r.has_3p_telomere
+    assert r.telomere_5p_outward and r.telomere_3p_outward
+
+    # Arrays pointing into the contig (a break inside an interstitial array)
+    r = detect_telomeres_single(out3 + body + out5, motif=motif, window_size=2000)
+    assert (r.telomere_5p_status, r.telomere_3p_status) == ("wrong_strand", "wrong_strand")
+    assert not r.has_5p_telomere and not r.has_3p_telomere
+    assert r.telomere_5p_bp == 420
+
+    # Outward arrays starting 1.2 kb from the ends: still telomeres
+    pad = "ACGT" * 300
+    r = detect_telomeres_single(pad + out5 + body + out3 + pad, motif=motif,
+                                window_size=3000)
+    assert (r.telomere_5p_status, r.telomere_3p_status) == ("not_terminal", "not_terminal")
+    assert r.has_5p_telomere and r.has_3p_telomere
+    assert r.telomere_5p_outward and r.telomere_3p_outward
+    r = detect_telomeres_single(pad + out5 + body + out3 + pad, motif=motif,
+                                window_size=3000, max_offset=1500)
+    assert (r.telomere_5p_status, r.telomere_3p_status) == ("present", "present")
 
 
 def test_telomere_detection_at_contig_ends():
@@ -601,6 +621,7 @@ def test_telomere_detection_ignores_short_runs():
     result = detect_telomeres_single(contig, motif="TTTAGGG", window_size=10000)
 
     assert not result.has_5p_telomere
+    assert result.telomere_5p_status == "absent"
     assert result.telomere_5p_bp == 21
     assert result.has_3p_telomere
     assert result.telomere_3p_bp == 2100
@@ -628,7 +649,8 @@ def test_reference_telomeres_streams_ends_and_caches(tmp_path, caplog):
                 fh.write(seq[i:i + 61] + "\n")
     cache = tmp_path / "ref.ref_telomeres.tsv"
 
-    calls = reference_telomeres(fasta, cache, motif="TTTAGGG", window_size=1000)
+    unit, calls = reference_telomeres(fasta, cache, motif="CCCTAAA", window_size=1000)
+    assert unit == "TTTAGGG"
     for name, seq in seqs.items():
         r = detect_telomeres_single(seq, motif="TTTAGGG", window_size=1000)
         assert calls[name] == (r.has_5p_telomere, r.has_3p_telomere)
@@ -637,7 +659,7 @@ def test_reference_telomeres_streams_ends_and_caches(tmp_path, caplog):
 
     caplog.clear()
     with caplog.at_level("INFO"):
-        assert reference_telomeres(fasta, cache, motif="TTTAGGG", window_size=1000) == calls
+        assert reference_telomeres(fasta, cache, motif="CCCTAAA", window_size=1000) == (unit, calls)
     assert "Reusing cached reference telomere calls" in caplog.text
 
     caplog.clear()
@@ -648,8 +670,8 @@ def test_reference_telomeres_streams_ends_and_caches(tmp_path, caplog):
     def reused():
         caplog.clear()
         with caplog.at_level("INFO"):
-            out = reference_telomeres(fasta, cache, motif="TTTAGGG", window_size=1000)
-        assert out == calls
+            out = reference_telomeres(fasta, cache, motif="CCCTAAA", window_size=1000)
+        assert out == (unit, calls)
         return "Reusing cached reference telomere calls" in caplog.text
 
     assert not reused()  # settings changed back: recomputed

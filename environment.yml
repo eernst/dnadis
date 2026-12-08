@@ -37,6 +37,9 @@ dependencies:
   - mosdepth
   - rasusa
 
+  # --- Telomeres ---
+  - tidk>=0.5.0  # tidk ends: telomere calls and repeat discovery
+
   # --- Contaminant & rDNA detection ---
   - centrifuger
   - taxonkit
