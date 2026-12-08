@@ -2,11 +2,12 @@
 
 Successive human genome assemblies are the best-documented case of known
 structural differences between assemblies: each release paper lists what
-changed. This benchmark runs dnadis on four of them against
-T2T-CHM13v2.0 and scores the outputs against those published differences
+changed. This benchmark runs dnadis on four of them, and on a synthetic
+human × chimpanzee hybrid, against T2T-CHM13v2.0 and scores the outputs
+against those published differences and the hybrid's known composition
 (`expected_differences.tsv`). Only scripts and the inventory are in the
-repository; the data (about 5.5 GB) are downloaded and checksummed by
-`fetch_data.sh`.
+repository; the data (about 6.4 GB) are downloaded and checksummed by
+`fetch_data.sh`, which then builds the hybrid (6 GB, plain FASTA).
 
 | Name | Role | Assembly | What it tests |
 |---|---|---|---|
@@ -15,6 +16,28 @@ repository; the data (about 5.5 GB) are downloaded and checksummed by
 | `chm13v2.0_noY` | query | T2T-CHM13v2.0 without chrY (= v1.1) | strict negative control: the reference minus chrY |
 | `hg002v1.1` | query | HG002 Q100 v1.1, both haplotypes in one query | two copies per autosome, one X and one Y, rDNA gaps on nine acrocentric homologs, inversions HG002 carries |
 | `grch38` | query | GRCh38 no-alt analysis set | gapped chromosomes without telomeres, unplaced scaffolds, chrEBV, misorientations and false duplications |
+| `mPanTro3_hap1` | component | chimpanzee T2T mPanTro3 v2.0, haplotype 1 | (part of the hybrid) |
+| `hsa_ptr_hybrid` | derived | HG002 maternal haplotype + chrM (`hsa_<name>`) and chimpanzee haplotype 1 (`ptr_<name>`), built by `make_hybrid.py` | query subgenome sets: every chromosome has a human and a chimpanzee copy; a fission (chimpanzee chr12 and chr13 tile human chr2) |
+
+### The hybrid
+
+dnadis sorts the copies of each reference chromosome into query subgenome
+sets (`query_subgenome`, `_s1`/`_s2`) by clustering the contigs' identity to
+the reference. HG002 cannot test that: its haplotypes are labelled maternal
+and paternal, but both are about equally close to CHM13 (gap-compressed
+identity 0.997), so its correct result is no split
+(`hg002_no_subgenome_split`). GRCh38 and CHM13 have one copy per
+chromosome. In the hybrid each chromosome has one human copy (about 0.997)
+and one chimpanzee copy (about 0.985–0.99), so the human copies should form
+`s1` and the chimpanzee copies `s2`; the `hsa_`/`ptr_` prefixes give the
+truth. The chimpanzee haplotypes were phased with Hi-C, so their parental
+origin is not known; the hybrid needs only the species. Chimpanzee chr12
+(hsa2a) and chr13 (hsa2b) are complete chromosomes that together tile human
+chr2, which dnadis should call a `fission` and count as one copy. The large
+inversions between the chimpanzee and human karyotypes are not inventoried,
+so their calls are listed in `unmatched_calls.tsv`. Chimpanzee assembly:
+Yoo et al. 2025, Complete sequencing of ape genomes, Nature 641:401–418,
+doi:10.1038/s41586-025-08816-3 (GenomeArk, marbl/Primates).
 
 ## Running
 
@@ -84,9 +107,9 @@ Columns:
 | `query` | assembly name in `sources.tsv` |
 | `chrom` | reference chromosome (`coord_system=ref`), query sequence name (`coord_system=query`, globs allowed for `class` checks), `autosomes`, a comma-separated list, or `*` (whole query) |
 | `start`, `end` | 0-based half-open interval in the named coordinate system; empty for whole sequences |
-| `type` | what the difference is (`inversion`, `rdna_model`, `par`, `false_duplication`, `satellite`, `chromosome`, `absent_chromosome`, `organelle`, `unplaced`, `negative_control`, ...) |
+| `type` | what the difference is (`inversion`, `rdna_model`, `par`, `false_duplication`, `satellite`, `chromosome`, `absent_chromosome`, `organelle`, `unplaced`, `negative_control`, `subgenome`, `fission`, ...) |
 | `size_bp` | size of the difference |
-| `expected` | the dnadis output that should show it (see `evaluate.py`: `inversion`, `no_call`, `state:`, `copies:`, `class:`, `not_class:`, `none`) |
+| `expected` | the dnadis output that should show it (see `evaluate.py`: `inversion`, `no_call`, `state:`, `copies:`, `class:`, `not_class:`, `call:` (a call type on the chromosome, e.g. `call:fission`), `subgenome:` (`hsa_=s1,ptr_=s2`: `query_subgenome` by name prefix; `none`: not split), `none`) |
 | `check` | `hard` (must pass), `scored` (counts towards recall), `info` (reported only) |
 | `verified` | `yes` when the coordinates and the direction of the difference come from the cited source; unverified rows are always `info` |
 | `source` | citation (DOI, table) |

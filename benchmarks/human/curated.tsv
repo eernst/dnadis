@@ -22,6 +22,7 @@ hg002_acrocentrics_gapped	hg002v1.1	chr13,chr14,chr15,chr21,chr22	ref			gap		sta
 hg002_sex_t2t	hg002v1.1	chrX,chrY	ref			chromosome		state:T2T	hard	yes	Hansen et al. 2026; Rhie et al. 2023	Needs chrX/chrY treated as nuclear chromosomes
 hg002_chrM	hg002v1.1	chrM	query			organelle		class:organelle_complete	hard	yes	Hansen et al. 2026
 hg002_chr9_hsat3	hg002v1.1	chr9	ref			satellite		none	info	no	sequence lengths (chm13v2.0 vs hg002v1.1 .fai)	chr9_PATERNAL about 19 Mb shorter than CHM13 chr9 (9q12 HSat3 array size); arrays are not seeded with -f1
+hg002_no_subgenome_split	hg002v1.1	autosomes	ref			subgenome		subgenome:none	hard	yes	Hansen et al. 2026	Both haplotypes are about equally close to CHM13 (gap-compressed identity 0.997), so the copies are not split into query subgenome sets
 grch38_autosomes_state	grch38	autosomes	ref			chromosome		state:single|gapped	hard	yes	GRC; Nurk et al. 2022	Gapped scaffolds; chromosome ends are N runs, so telomeres are mostly not found
 grch38_autosomes_copies	grch38	autosomes	ref			chromosome		copies:1	hard	yes	GRC
 grch38_chrX_state	grch38	chrX	ref			chromosome		state:single|gapped	hard	yes	GRC	Needs chrX treated as a nuclear chromosome
@@ -31,3 +32,11 @@ grch38_random_not_chrom	grch38	chr*_random	query			unplaced		not_class:chrom_ass
 grch38_chrUn_not_chrom	grch38	chrUn_*	query			unplaced		not_class:chrom_assigned	hard	yes	GRC
 grch38_chrEBV_not_chrom	grch38	chrEBV	query			extra_sequence		not_class:chrom_assigned	hard	yes	NCBI analysis set README	Epstein-Barr virus decoy (171 kb)
 grch38_acro_short_arms	grch38	chr13,chr14,chr15,chr21,chr22	ref			new_sequence		none	info	yes	Nurk et al. 2022	Short arms (10-17 Mb each) are N or partly modelled in GRCh38; their reference footprint is short of the CHM13 chromosome
+hyb_autosomes_copies	hsa_ptr_hybrid	autosomes	ref			chromosome		copies:2	hard	yes	make_hybrid.py; Yoo et al. 2025 Nature doi:10.1038/s41586-025-08816-3	One human (HG002 maternal) and one chimpanzee (mPanTro3 hap1) copy; chimpanzee chr12 (hsa2a) and chr13 (hsa2b) are one fission copy of chr2
+hyb_chrX_copies	hsa_ptr_hybrid	chrX	ref			chromosome		copies:2	hard	yes	make_hybrid.py	hsa_chrX_MATERNAL and ptr_chrX_hap1_hsaX
+hyb_chrY_absent	hsa_ptr_hybrid	chrY	ref			absent_chromosome		state:absent	hard	yes	make_hybrid.py	Neither component carries chrY
+hyb_chrM	hsa_ptr_hybrid	hsa_chrM	query			organelle		class:organelle_complete	hard	yes	make_hybrid.py	HG002 mitogenome; chimpanzee hap1 has none
+hyb_subgenome_autosomes	hsa_ptr_hybrid	autosomes	ref			subgenome		subgenome:hsa_=s1,ptr_=s2	scored	yes	make_hybrid.py	Human copies (gap-compressed identity about 0.997 to CHM13) in s1, chimpanzee copies (about 0.985-0.99) in s2
+hyb_subgenome_chrX	hsa_ptr_hybrid	chrX	ref			subgenome		subgenome:hsa_=s1,ptr_=s2	scored	yes	make_hybrid.py	As for the autosomes
+hyb_chr2_fission	hsa_ptr_hybrid	chr2	ref			fission		call:fission	scored	yes	Yoo et al. 2025 Nature doi:10.1038/s41586-025-08816-3	Chimpanzee chr12 (hsa2a) and chr13 (hsa2b) are telomere-to-telomere chromosomes that tile human chr2 (the human fusion is ancestral to the split)
+hyb_chimp_inversions	hsa_ptr_hybrid	*	ref			inversion		none	info	no	Yoo et al. 2025 Nature doi:10.1038/s41586-025-08816-3	Large inversions between the chimpanzee and human karyotypes (pericentric ones on chimpanzee chromosomes homologous to human 1, 4, 5, 9, 12, 15, 16, 17, 18) are not inventoried; their calls are listed in unmatched_calls.tsv

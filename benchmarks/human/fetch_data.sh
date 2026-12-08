@@ -8,9 +8,13 @@
 # where one is published, its md5, then renamed into place. A verified file
 # leaves DEST_DIR/<file>.ok holding its size, md5 and mtime, so reruns skip
 # it while it is unchanged and sources.tsv still gives that size and md5.
-# Writes DEST_DIR/assemblies.tsv (FOFN for dnadis --fofn) from the query rows.
+# Rows with role `derived` are built from downloaded rows by the script named
+# in their url column (next to this script) once every download is verified;
+# the script skips the build while its output is current.
+# Writes DEST_DIR/assemblies.tsv (FOFN for dnadis --fofn) from the query and
+# derived rows.
 #
-# About 5.5 GB in total.
+# About 6.4 GB downloaded, plus 6 GB built (the hybrid query).
 set -euo pipefail
 
 if [[ $# -ne 1 ]]; then
@@ -78,8 +82,13 @@ fetch() {
 fofn="$dest/assemblies.tsv.part"
 printf 'path\tname\n' > "$fofn"
 failed=0
+derived=()
 while IFS=$'\t' read -r name role file url md5 size _desc || [[ -n "${name:-}" ]]; do
     [[ -z "$name" || "$name" == \#* || "$name" == "name" ]] && continue
+    if [[ "$role" == "derived" ]]; then
+        derived+=("$name"$'\t'"$file"$'\t'"$url")
+        continue
+    fi
     if ! fetch "$file" "$url" "$md5" "$size"; then
         failed=1
         continue
@@ -95,6 +104,15 @@ if [[ "$failed" -ne 0 ]]; then
     echo "[error] some downloads failed; rerun to resume" >&2
     exit 1
 fi
+for row in ${derived[@]+"${derived[@]}"}; do
+    IFS=$'\t' read -r name file builder <<< "$row"
+    if ! python3 -I "$here/$builder" "$dest" "$file"; then
+        rm -f "$fofn"
+        echo "[error] $file: $builder failed" >&2
+        exit 1
+    fi
+    printf '%s\t%s\n' "$dest/$file" "$name" >> "$fofn"
+done
 mv "$fofn" "$dest/assemblies.tsv"
 [[ -e "$dest/reference.fa.gz" ]] && echo "[done] reference: $dest/reference.fa.gz"
 echo "[done] queries:   $dest/assemblies.tsv"

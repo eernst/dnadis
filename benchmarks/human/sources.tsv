@@ -3,13 +3,19 @@
 # writes DEST_DIR/assemblies.tsv from the query rows.
 # md5 "-" = none published; size is checked instead. The hg002v1.1 md5 is
 # not published either: it is the one computed on the first download.
-# role: reference | query | truth (small files that expected_differences.tsv is built from)
+# The mPanTro3_hap1 md5 is not published either (multipart S3 ETag): it is
+# the one computed on the first download.
+# role: reference | query | component (downloaded input of a derived query) |
+#   derived (built by the script in the url column, next to this file, after
+#   the downloads) | truth (small files that expected_differences.tsv is built from)
 name	role	file	url	md5	size_bytes	description
 chm13v2.0	reference	chm13v2.0.fa.gz	https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/CHM13/assemblies/analysis_set/chm13v2.0.fa.gz	06caded0055ec647a69acb708e13beff	981185361	T2T-CHM13v2.0 analysis set: CHM13 autosomes + chrX + chrM, HG002 T2T-Y v2.7 (Nurk et al. 2022; Rhie et al. 2023)
 chm13v1.0	query	chm13.draft_v1.0.fasta.gz	https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/CHM13/assemblies/chm13.draft_v1.0.fasta.gz	6d827b6512562630137008830c46e1ac	890102223	T2T-CHM13 v1.0: no chrY; rDNA arrays before the v1.1 model sequences
 chm13v2.0_noY	query	chm13v2.0_noY.fa.gz	https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/CHM13/assemblies/analysis_set/chm13v2.0_noY.fa.gz	db44930f8db1d70f50c8eb130dbc0713	968808586	T2T-CHM13v2.0 without chrY (same sequence as v1.1)
 hg002v1.1	query	hg002v1.1.fasta.gz	https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/HG002/assemblies/hg002v1.1.fasta.gz	151b2eb3657cc5c3559e7cecb86303f4	1769801343	HG002 Q100 v1.1 diploid: chrN_MATERNAL/chrN_PATERNAL, chrX_MATERNAL, chrY_PATERNAL, chrM (Hansen et al. 2026)
 grch38	query	GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz	https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/000/001/405/GCA_000001405.15_GRCh38/seqs_for_alignment_pipelines.ucsc_ids/GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz	a08035b6a6e31780e96a34008ff21bd6	872949833	GRCh38 no-alt analysis set: UCSC names, unlocalized/unplaced scaffolds, chrEBV, chrM (rCRS)
+mPanTro3_hap1	component	mPanTro3.hap1.cur.20231122.fasta.gz	https://genomeark.s3.amazonaws.com/species/Pan_troglodytes/mPanTro3/assembly_curated/mPanTro3.hap1.cur.20231122.fasta.gz	2232b8e80e0e0f7e2573d5721ab194fc	918551263	Chimpanzee T2T mPanTro3 v2.0 haplotype 1 (Hi-C phased): chrN_hap1_hsaM (M = human homolog), chrX; no chrY or chrM (Yoo et al. 2025)
+hsa_ptr_hybrid	derived	hsa_ptr_hybrid.fa	make_hybrid.py	-	-	Synthetic human x chimpanzee hybrid: hg002v1.1 *_MATERNAL + chrM as hsa_<name>, mPanTro3_hap1 as ptr_<name>
 chm13v2.0_par	truth	chm13v2.0_PAR.bed	https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/CHM13/assemblies/analysis_set/chm13v2.0_PAR.bed	42102cbad868d1a72896bd1b7e0d6cc1	78	Pseudoautosomal regions of chrX and chrY in CHM13v2.0
 chm13v1.0_rdna_patch	truth	v1.0_replaced_wi_rDNA_patch.bed	https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/CHM13/assemblies/changes/v1.0_to_v1.1/v1.0_replaced_wi_rDNA_patch.bed	b404a2ddc6dd2f5a0ca8d1cd9c5c1ee5	146	CHM13 v1.0 rDNA arrays replaced by model sequence in v1.1
 grch38_false_dups	truth	GCA_000001405.15_GRCh38_GRC_exclusions_T2Tv2.bed	https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/references/GRCh38/GCA_000001405.15_GRCh38_GRC_exclusions_T2Tv2.bed	26059746d70848ac153d877bfbb82587	296	GRCh38 falsely duplicated regions (GRC exclusions; Aganezov et al. 2022)
