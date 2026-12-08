@@ -208,6 +208,9 @@ class ContigClassification:
     # half-open on the contig; written to the organelles FASTA instead of the
     # whole contig, which goes to the debris FASTA
     organelle_unit: Optional[Tuple[int, int, bool]] = None
+    # How a complete or partial organelle is written: strand and rotation
+    # (OrganelleLayout)
+    organelle_layout: Optional["OrganelleLayout"] = None
     # Organelle reference matched best (chrC, chrC_A, ...) and the identity
     # margin over the next species' reference of the same organelle
     organelle_ref: Optional[str] = None
@@ -364,6 +367,28 @@ class OrganelleUnit:
 
 
 @dataclass
+class OrganelleLayout:
+    """How an organelle contig (or its unit) is written.
+
+    The sequence (the unit when one was cut or trimmed, else the contig) is
+    read on the contig's minus strand when ``reverse`` and rotated so that
+    the written sequence starts at offset ``origin`` of that oriented
+    sequence (0 for a linear contig).  ``circle``: the sequence is a whole
+    circle (rotation applies).  ``basis``: ``refseq`` (plastome start and
+    strand from its own inverted repeats and psbA), ``reference`` (the
+    reference's strand and start) or ``assembled``.  ``ssc_status``: for
+    plastid circles, ``as_reference``, ``opposite_to_reference`` (the other
+    isomer; the sequence is not changed) or ``no_inverted_repeats``; empty
+    otherwise.
+    """
+    reverse: bool
+    origin: int = 0
+    circle: bool = False
+    basis: str = "reference"
+    ssc_status: str = ""
+
+
+@dataclass
 class OrganelleHit:
     """Organelle detection result for a contig.
 
@@ -384,6 +409,8 @@ class OrganelleHit:
     # species' reference of the same organelle (None with one reference)
     ref_name: str = ""
     ref_margin: Optional[float] = None
+    # How the contig is written to the organelles FASTA (set for every hit)
+    layout: Optional[OrganelleLayout] = None
 
     def __post_init__(self) -> None:
         if not self.ref_name:

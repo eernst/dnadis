@@ -227,6 +227,7 @@ def organelle_thresholds_from_args(args) -> OrganelleThresholds:
         set_min_ref_cov=args.organelle_set_min_ref_cov,
         same_genome_identity=args.organelle_same_genome_identity,
         max_end_gap=args.chrC_max_end_gap,
+        layout=args.organelle_layout,
         len_ratio=(
             ("chrC", args.chrC_min_len_ratio, args.chrC_max_len_ratio),
             ("chrM", args.chrM_min_len_ratio, args.chrM_max_len_ratio),
@@ -402,6 +403,7 @@ def prepare_reference(args, ref_outprefix: Path) -> ReferenceContext:
             chrM_ref_arg=getattr(args, 'chrM_ref', None),
             work_dir=ref_work_dir / "organelles",
             ref_norm_to_orig=ref_norm_to_orig,
+            layout=args.organelle_layout,
         )
 
     # --- Prepare rDNA reference ---
@@ -2506,6 +2508,18 @@ def main():
         help="Max reference bp between the two ends of a linear chrC contig "
              "for a complete chrC; contigs whose ends overlap are trimmed to "
              "one copy [1000]",
+    )
+    org_thresh.add_argument(
+        "--organelle-layout", choices=("refseq", "reference", "assembled"), default="refseq",
+        help="How complete organelles are written. refseq: a circular plastome "
+             "starts at the first base of its large single-copy region, at the end "
+             "next to psbA, and reads into it (psbA on the minus strand), as RefSeq "
+             "plastomes do, from its own inverted repeats and psbA (found with "
+             "miniprot); the plastome reference is put in that layout too; other "
+             "organelles and linear contigs take the reference's strand and start. "
+             "reference: the reference's strand and start, reference used as given. "
+             "assembled: as the assembler wrote them. The small single-copy "
+             "region is never inverted [refseq]",
     )
     org_thresh.add_argument(
         "--chrM-min-len-ratio", type=float, default=0.50,

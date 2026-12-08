@@ -119,6 +119,7 @@ CONFIG_SCHEMA: Dict[str, Dict[str, str]] = {
         "chrC_min_len_ratio": "chrC_min_len_ratio",
         "chrC_max_len_ratio": "chrC_max_len_ratio",
         "chrC_max_end_gap": "chrC_max_end_gap",
+        "organelle_layout": "organelle_layout",
         "chrM_min_len_ratio": "chrM_min_len_ratio",
         "chrM_max_len_ratio": "chrM_max_len_ratio",
         "organelle_same_genome_identity": "organelle_same_genome_identity",

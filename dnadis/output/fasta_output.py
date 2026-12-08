@@ -7,6 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
+from dnadis.detection.organelle import organelle_sequence
 from dnadis.models import ContigClassification
 from dnadis.utils.io_utils import symlink_if_needed
 from dnadis.utils.logging_config import get_logger
@@ -102,11 +103,11 @@ def write_classified_fastas(
             orig_seq = sequences.get(clf.original_name, "")
             if not orig_seq:
                 continue
-            if clf.organelle_unit is not None:
-                # One unit cut from a tandem concatemer
-                start, end, reverse = clf.organelle_unit
-                unit_seq = orig_seq[start:end]
-                out_seqs[clf.new_name] = reverse_complement(unit_seq) if reverse else unit_seq
+            if clf.organelle_unit is not None or clf.organelle_layout is not None:
+                # The unit cut from a concatemer (or the contig), on the
+                # reference's strand, rotated to its start
+                out_seqs[clf.new_name] = organelle_sequence(
+                    orig_seq, clf.organelle_unit, clf.organelle_layout)
                 continue
             if contig_orientations.get(clf.original_name, False):
                 orig_seq = reverse_complement(orig_seq)
