@@ -1611,6 +1611,26 @@ def apply_circular_reclassification(
 # ----------------------------
 # Classification pipeline
 # ----------------------------
+# Chain identity floors and confidence cutoffs, by synteny mode.  Nucleotide
+# chains are measured gap-compressed (1 - de), protein chains by amino-acid
+# matches / aln_len.  Against a sister-species reference, whole chromosomes
+# reach 0.84-0.96 gap-compressed identity, so the nucleotide containment floor
+# sits above that band: only a copy of the reference's own genotype reaches it.
+FRAGMENT_DEBRIS_MIN_IDENTITY = {"nucleotide": 0.98, "protein": 0.90}
+# chrom_debris (containment route) is high confidence at this identity
+_FRAGMENT_DEBRIS_HIGH_IDENTITY = {"nucleotide": 0.995, "protein": 0.95}
+# chrom_fragment / chrom_assigned identity below which confidence drops
+_LOW_IDENTITY = {"nucleotide": 0.80, "protein": 0.5}
+_MEDIUM_IDENTITY = {"nucleotide": 0.85, "protein": 0.8}
+
+
+def fragment_debris_min_identity_for(synteny_mode: str, value=None) -> float:
+    """The --fragment-debris-min-identity floor: *value* when set, else the mode default."""
+    if value is None or value == "":
+        return FRAGMENT_DEBRIS_MIN_IDENTITY.get(synteny_mode, 0.90)
+    return float(value)
+
+
 def classify_all_contigs(
     query_fasta: Path,
     query_lengths: Dict[str, int],
@@ -1646,7 +1666,7 @@ def classify_all_contigs(
     rearrangement_density_frac: float = 0.10,
     synteny_mode: str = "protein",
     fragment_containment_frac: float = 0.80,
-    fragment_debris_min_identity: float = 0.90,
+    fragment_debris_min_identity: Optional[float] = None,
     circular_contigs: Optional[Set[str]] = None,
     circular_known: bool = False,
 ) -> List[ContigClassification]:
@@ -1832,7 +1852,7 @@ def classify_all_contigs(
                 confidence = "medium"
             # Identity penalty: low identity suggests spurious assignment
             best_ident = ev.qr_best_chain_ident.get((contig, ref_id), 0.0)
-            if best_ident > 0 and best_ident < 0.5:
+            if best_ident > 0 and best_ident < _LOW_IDENTITY["nucleotide"]:
                 confidence = "low"
         else:
             # Protein mode: use gene proportion
@@ -2132,6 +2152,8 @@ def classify_all_contigs(
     ]
     frag_candidates.sort(key=lambda c: query_lengths.get(c, 0), reverse=True)
 
+    fragment_debris_min_identity = fragment_debris_min_identity_for(
+        synteny_mode, fragment_debris_min_identity)
     n_fragment = 0
     n_fragment_debris = 0
     for contig in frag_candidates:
@@ -2152,7 +2174,8 @@ def classify_all_contigs(
             # Redundant duplicate of already-placed chromosomal sequence.
             # Use the assembly GC baseline, as for other non-keeper categories.
             gc_dev = _gc_deviation_vs_asm(contig)
-            confidence = "high" if (ident >= 0.95 and containment >= 0.90) else "medium"
+            high_ident = _FRAGMENT_DEBRIS_HIGH_IDENTITY.get(synteny_mode, 0.95)
+            confidence = "high" if (ident >= high_ident and containment >= 0.90) else "medium"
             classifications.append(ContigClassification(
                 original_name=contig,
                 new_name="",
@@ -2180,9 +2203,9 @@ def classify_all_contigs(
                 if ref_len > 0:
                     ref_cov = ref_span / ref_len
             confidence = "high"
-            if ident and ident < 0.5:
+            if ident and ident < _LOW_IDENTITY.get(synteny_mode, 0.5):
                 confidence = "low"
-            elif ident and ident < 0.8:
+            elif ident and ident < _MEDIUM_IDENTITY.get(synteny_mode, 0.8):
                 confidence = "medium"
             if gc_dev is not None and gc_dev > 3.0:
                 confidence = "low"
@@ -2220,7 +2243,7 @@ def classify_all_contigs(
         logger.info(
             f"Chromosome fragments: {n_fragment} chrom_fragment, "
             f"{n_fragment_debris} reclassified as chrom_debris (contained "
-            f"≥{fragment_containment_frac:.0%}, identity ≥{fragment_debris_min_identity:.0%})"
+            f"≥{fragment_containment_frac:.0%}, identity ≥{fragment_debris_min_identity:.1%})"
         )
 
     # 6. Other debris (from reference/protein alignment detection)

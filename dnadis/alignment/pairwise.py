@@ -69,6 +69,17 @@ def _cached_ref_ids_match(macro_blocks_tsv: Path) -> bool:
     return True
 
 
+# Appended to the options in a pairwise macro_blocks TSV's record: TSVs
+# written before chain identity was gap-compressed hold matches / aln_len in
+# their identity column and are recomputed.
+PAIRWISE_TSV_RECORD_TAG = "identity=gap_compressed"
+
+
+def pairwise_tsv_record(options: List[str]) -> List[str]:
+    """Record contents of a nucleotide pairwise macro_blocks TSV made with *options*."""
+    return [*options, PAIRWISE_TSV_RECORD_TAG]
+
+
 def pairwise_minimap2_options(
     preset: Optional[str], kmer: Optional[int], window: Optional[int],
 ) -> List[str]:
@@ -87,7 +98,8 @@ def pairwise_cache_is_current(
     """True if a cached pairwise macro_blocks TSV can be reused as is.
 
     With *minimap2_options* (nucleotide mode), the TSV's options record
-    (``<tsv>.args``, written with the TSV) must equal them.  A TSV without
+    (``<tsv>.args``, written with the TSV) must equal them plus
+    :data:`PAIRWISE_TSV_RECORD_TAG`.  A TSV without
     a record was made by an earlier version, or in protein mode, and is
     recomputed.  With *protein*, a TSV that has a record was made in
     nucleotide mode and is recomputed.  The record sits beside the TSV
@@ -98,7 +110,7 @@ def pairwise_cache_is_current(
     if protein and synteny_options_record(macro_blocks_tsv).exists():
         return False
     if minimap2_options is not None and not synteny_options_match(
-        macro_blocks_tsv, minimap2_options,
+        macro_blocks_tsv, pairwise_tsv_record(minimap2_options),
     ):
         return False
     return output_is_current(
@@ -210,12 +222,13 @@ def compute_pairwise_synteny(
         synteny_mode != "protein"
         and file_exists_and_valid(macro_blocks_tsv)
         and not synteny_options_match(
-            macro_blocks_tsv, pairwise_minimap2_options(preset, kmer, window),
+            macro_blocks_tsv,
+            pairwise_tsv_record(pairwise_minimap2_options(preset, kmer, window)),
         )
     ):
         logger.info(
-            f"Pairwise {left_name} vs {right_name}: minimap2 options changed "
-            f"since {macro_blocks_tsv}; recomputing"
+            f"Pairwise {left_name} vs {right_name}: minimap2 options or chain "
+            f"identity changed since {macro_blocks_tsv}; recomputing"
         )
         macro_blocks_tsv.unlink()
     if (
@@ -391,7 +404,7 @@ def _compute_pairwise_synteny_nucleotide(
 
     write_macro_blocks_tsv(macro_blocks_tsv, ev.macro_block_rows, ref_norm_to_orig=None)
     synteny_options_record(macro_blocks_tsv).write_text(
-        " ".join(pairwise_minimap2_options(preset, kmer, window)) + "\n"
+        " ".join(pairwise_tsv_record(pairwise_minimap2_options(preset, kmer, window))) + "\n"
     )
     logger.info(
         f"Pairwise macro_blocks: {macro_blocks_tsv} "

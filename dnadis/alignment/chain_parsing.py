@@ -59,16 +59,32 @@ def _finalize_chain(chain: Chain):
     return merged, qbp, chain.matches_sum, chain.alnlen_sum
 
 
-def _chain_weight(qbp: int, matches: int, alnlen: int, mode: str) -> float:
+def _identity(matches: int, alnlen: int, gc_ident_sum: float, gc_bp: int,
+              n_no_de: int) -> float:
+    """Alignment identity of a set of blocks.
+
+    Gap-compressed (1 - de, weighted by aligned query bp) when every block
+    carries a minimap2 ``de`` tag: an indel counts once, not once per base,
+    so chains aligned through kb-scale indels by the permissive chaining keep
+    their substitution identity.  Otherwise (miniprot) matches / aln_len.
+    """
+    if gc_bp > 0 and n_no_de == 0:
+        return gc_ident_sum / gc_bp
+    return (float(matches) / float(alnlen)) if alnlen > 0 else 0.0
+
+
+def _chain_weight(qbp: int, matches: int, alnlen: int, mode: str,
+                  ident: Optional[float] = None) -> float:
     """Calculate chain weight/score based on the specified scoring mode.
 
-    All arithmetic uses float to avoid potential integer overflow on
-    very large alignments.
+    *ident* is the chain identity (see :func:`_identity`); matches / aln_len
+    when not given.  All arithmetic uses float to avoid potential integer
+    overflow on very large alignments.
     """
     if alnlen <= 0:
         return 0.0
-    # Ensure float arithmetic throughout
-    ident = float(matches) / float(alnlen)
+    if ident is None:
+        ident = float(matches) / float(alnlen)
     if mode == "matches":
         return float(matches)
     if mode == "qbp_ident":
@@ -76,6 +92,16 @@ def _chain_weight(qbp: int, matches: int, alnlen: int, mode: str) -> float:
     if mode == "matches_ident":
         return float(matches) * ident
     raise ValueError(f"Unknown chain score mode: {mode}")
+
+
+def _add_block_identity(chain: Chain, b: Block) -> None:
+    """Add *b*'s gap-compressed identity (aligned query bp × (1 - de)) to *chain*."""
+    if b.de is None:
+        chain.n_no_de += 1
+        return
+    bp = b.qe - b.qs
+    chain.gc_ident_sum += bp * (1.0 - b.de)
+    chain.gc_bp += bp
 
 
 def _infer_chain_strand_from_coords(blocks: list[Block]) -> str:
@@ -312,7 +338,7 @@ def parse_paf_chain_evidence_and_segments(
         chain_q_gap: Max query gap between blocks in chain
         chain_r_gap: Max reference gap between blocks in chain
         chain_diag_slop: Max diagonal drift allowed in chain
-        assign_min_ident: Minimum identity (matches/aln_len) threshold
+        assign_min_ident: Minimum chain identity (gap-compressed with de tags, else matches/aln_len)
         assign_chain_topk: Number of top-scoring chains to consider per contig-ref pair
         assign_chain_score: Chain scoring method (matches/qbp_ident/matches_ident)
         assign_chain_min_bp: Minimum chain union-bp to keep
@@ -378,6 +404,19 @@ def parse_paf_chain_evidence_and_segments(
             if re_ < rs:
                 rs, re_ = re_, rs
 
+            # Gap-compressed divergence counts an indel once, not per base, so it
+            # separates diverged copies that matches/aln_len blurs
+            de_val: Optional[float] = None
+            de = paf_tag_value(fields, "de:f:")
+            if de is not None:
+                try:
+                    de_val = float(de)
+                except ValueError:
+                    de_val = None
+            if de_val is not None:
+                gc_ident_sum[(qname, ref_id)] += (qe - qs) * (1.0 - de_val)
+                gc_ident_bp[(qname, ref_id)] += qe - qs
+
             qlens_from_paf.setdefault(qname, qlen)
             blocks[(qname, ref_id, strand)].append(
                 Block(
@@ -390,17 +429,9 @@ def parse_paf_chain_evidence_and_segments(
                     mapq=mapq,
                     strand=strand,
                     gene_id=None,
+                    de=de_val,
                 )
             )
-            # Gap-compressed divergence counts an indel once, not per base, so it
-            # separates diverged copies that matches/aln_len blurs
-            de = paf_tag_value(fields, "de:f:")
-            if de is not None:
-                try:
-                    gc_ident_sum[(qname, ref_id)] += (qe - qs) * (1.0 - float(de))
-                    gc_ident_bp[(qname, ref_id)] += qe - qs
-                except ValueError:
-                    pass
 
     # Warn if no alignments were found
     if not blocks:
@@ -539,7 +570,7 @@ def parse_miniprot_synteny_evidence_and_segments(
         chain_q_gap: Max query gap between blocks in chain
         chain_r_gap: Max reference gap between blocks in chain
         chain_diag_slop: Max diagonal drift allowed in chain
-        assign_min_ident: Minimum identity (matches/aln_len) threshold
+        assign_min_ident: Minimum chain identity (gap-compressed with de tags, else matches/aln_len)
         assign_chain_topk: Number of top-scoring chains to consider per contig-ref pair
         assign_chain_score: Chain scoring method (matches/qbp_ident/matches_ident)
         assign_chain_min_bp: Minimum chain union-bp to keep
@@ -695,6 +726,9 @@ def _chains_to_evidence_and_segments(
     qr_ref_intervals = defaultdict(list)  # (q, ref_id) -> list[(rs,re)] for reference coverage
     qr_matches = defaultdict(int)
     qr_alnlen = defaultdict(int)
+    qr_gc_sum = defaultdict(float)
+    qr_gc_bp = defaultdict(int)
+    qr_no_de = defaultdict(int)
     qr_gene_ids = defaultdict(set)  # (q, ref_id) -> set(gene_id)
 
     # Assignment weights
@@ -752,6 +786,7 @@ def _chains_to_evidence_and_segments(
                         gene_ids=gset,
                     )
                 )
+                _add_block_identity(chains[-1], b)
                 chain_blocks.append([b])  # Start new block list for this chain
             else:
                 ch = chains[best_i]
@@ -762,6 +797,7 @@ def _chains_to_evidence_and_segments(
                 ch.q_intervals.append((b.qs, b.qe))
                 ch.matches_sum += b.matches
                 ch.alnlen_sum += b.aln_len
+                _add_block_identity(ch, b)
                 chain_blocks[best_i].append(b)  # Add block to existing chain
 
         qlen = int(contig_lengths.get(q, 0) or qlens_from_paf.get(q, 0) or 0)
@@ -776,11 +812,12 @@ def _chains_to_evidence_and_segments(
             if qbp < assign_chain_min_bp:
                 continue
 
-            ident = msum / alnsum
+            ident = _identity(msum, alnsum, ch.gc_ident_sum, ch.gc_bp, ch.n_no_de)
             if ident < assign_min_ident:
                 continue
 
-            w = _chain_weight(qbp=qbp, matches=msum, alnlen=alnsum, mode=assign_chain_score)
+            w = _chain_weight(qbp=qbp, matches=msum, alnlen=alnsum,
+                              mode=assign_chain_score, ident=ident)
             if w <= 0:
                 continue
 
@@ -837,6 +874,9 @@ def _chains_to_evidence_and_segments(
             qr_intervals[key_qr].extend(merged)
             qr_matches[key_qr] += msum
             qr_alnlen[key_qr] += alnsum
+            qr_gc_sum[key_qr] += ch.gc_ident_sum
+            qr_gc_bp[key_qr] += ch.gc_bp
+            qr_no_de[key_qr] += ch.n_no_de
 
             # Track reference intervals for reference coverage calculation
             ch_blocks = chain_blocks[chain_idx]
@@ -950,12 +990,18 @@ def _chains_to_evidence_and_segments(
             second_ref[q] = ref_id
             second_bp[q] = ubp
 
+    qr_ident = {
+        key: _identity(qr_matches[key], qr_alnlen[key], qr_gc_sum[key],
+                       qr_gc_bp[key], qr_no_de[key])
+        for key in qr_union_bp
+    }
+
     chain_summary_rows = []
     for (q, ref_id), _ubp in qr_union_bp.items():
         ubp = int(qr_union_bp.get((q, ref_id), 0) or 0)
         msum = int(qr_matches.get((q, ref_id), 0) or 0)
         alnsum = int(qr_alnlen.get((q, ref_id), 0) or 0)
-        ident = (msum / alnsum) if alnsum > 0 else 0.0
+        ident = qr_ident[(q, ref_id)]
         gene_count_ref = len(qr_gene_ids.get((q, ref_id), set()))
 
         w_all = float(qr_weight_all.get((q, ref_id), 0.0) or 0.0)
@@ -1012,6 +1058,7 @@ def _chains_to_evidence_and_segments(
         chain_summary_rows=chain_summary_rows,
         qr_ref_span_bp=dict(qr_ref_span_bp),
         qr_best_chain_ident=dict(qr_best_chain_ident),
+        qr_ident=qr_ident,
         qr_ref_ranges=qr_ref_ranges,
         qr_collinearity=qr_collinearity if qr_collinearity else None,
     )

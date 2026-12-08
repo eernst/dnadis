@@ -63,7 +63,7 @@ These columns describe how much of a chromosome a contig represents, from refere
 | `subgenome_basis` | string | How `query_subgenome` was decided on a split chromosome: `copy` (chromosome-scale copy, by clustering), `footprint` (the only set whose chromosome-scale copies do not already cover the fragment's reference region), `score` (fragment joined the nearest cluster), `extra_copy` (every set's copies already cover the fragment's reference region; no set, excluded from scaffolding and phylogeny set leaves). Empty when the chromosome was not split |
 | `ref_copy` | integer | For `chrom_assigned` contigs: the copy of the assigned reference chromosome the contig belongs to. Contigs whose reference footprints overlap (by at least half of the smaller footprint) are separate copies; contigs that tile the reference are pieces of one copy and share a value. Copy 1 holds the largest footprint. Empty for all other classes, and for a `chrom_assigned` contig with no alignment to its reference (e.g. placed there by sister anchoring), whose position cannot be compared |
 | `ref_piece` | integer | For a piece of a fission copy: its place along the reference (1 = the piece whose footprint starts first). A fission copy is a copy (`ref_copy`) held by two or more contigs, each with telomeres at both ends, whose footprints tile the reference (see `fission` in [rearrangements.tsv](#rearrangementstsv)). Empty for all other contigs |
-| `seq_identity_vs_ref` | float | Best-chain alignment identity to the assigned reference chromosome (0.0-1.0) |
+| `seq_identity_vs_ref` | float | Identity of the best chain to the assigned reference chromosome (0.0-1.0): gap-compressed (1 − minimap2 `de`) in nucleotide mode, `matches / aln_len` in protein mode (see [Alignment Identity](#alignment-identity)) |
 | `has_5p_telomere` | yes/no | Telomere at the **start** (first `--telomere-window`, 10 kb) of the **raw input** contig: `telomere_5p_status` is `present` or `not_terminal`. Set for contigs with a reference assignment |
 | `has_3p_telomere` | yes/no | Telomere at the **end** (last `--telomere-window`, 10 kb) of the **raw input** contig: `telomere_3p_status` is `present` or `not_terminal` |
 | `is_circular` | yes/no | Contig is circular per assembler evidence (`--circular-fasta`/`--circular-list`, an auto-detected `*.circ.fasta*` sibling, or the hifiasm `ptg*c`/`h1tg*c` circular name suffix). Blank when circularity could not be determined from any source. Drives the `circular_element` classification. |
@@ -190,7 +190,7 @@ These depth metrics are useful for:
 |--------|------|-------------|
 | `best_matches` | integer | Total matching bases in alignments to best reference |
 | `best_aln_len` | integer | Total alignment length to best reference |
-| `best_identity` | float | Alignment identity to best reference (`best_matches / best_aln_len`) |
+| `best_identity` | float | Identity over all kept chains to the best reference: gap-compressed in nucleotide mode, `best_matches / best_aln_len` in protein mode |
 | `best_distance` | float | Alignment distance to best reference (`1 - best_identity`) |
 
 ### Second-Best Reference Alignment Metrics
@@ -201,7 +201,7 @@ These depth metrics are useful for:
 | `second_ref_union_bp` | integer | Total aligned base pairs to second-best reference |
 | `second_matches` | integer | Total matching bases in alignments to second-best reference |
 | `second_aln_len` | integer | Total alignment length to second-best reference |
-| `second_identity` | float | Alignment identity to second-best reference |
+| `second_identity` | float | Identity to the second-best reference, measured as `best_identity` |
 | `second_distance` | float | Alignment distance to second-best reference |
 
 ### Classification Categories
@@ -209,7 +209,7 @@ These depth metrics are useful for:
 | Category | Description |
 |----------|-------------|
 | `chrom_assigned` | Chromosome-length contig assigned to a reference chromosome |
-| `chrom_fragment` | Sub-chromosome-length contig with a passing reference assignment, representing unique chromosomal sequence too short to be called a full chromosome. Included with chromosomes in `chrs.fasta.gz`, the per-subgenome FASTAs, and the compleasm `chrs` subset. Distinguished from `chrom_debris` by reference-footprint containment: a fragment is reclassified as `chrom_debris` only if its reference footprint is largely contained (≥80%) within a longer placed contig's footprint AND its chain identity to the reference is ≥ `--fragment-debris-min-identity` (0.90). |
+| `chrom_fragment` | Sub-chromosome-length contig with a passing reference assignment, representing unique chromosomal sequence too short to be called a full chromosome. Included with chromosomes in `chrs.fasta.gz`, the per-subgenome FASTAs, and the compleasm `chrs` subset. Distinguished from `chrom_debris` by reference-footprint containment: a fragment is reclassified as `chrom_debris` only if its reference footprint is largely contained (≥80%) within a longer placed contig's footprint AND its chain identity to the reference is ≥ `--fragment-debris-min-identity` (0.98 gap-compressed in nucleotide mode, 0.90 amino-acid in protein mode). Against a sister-species reference, whole chromosomes reach 0.84–0.96 gap-compressed identity, so the nucleotide floor admits only copies of the reference's own genotype. Fragment confidence drops to `medium` below 0.85 and `low` below 0.80 chain identity in nucleotide mode (0.8 and 0.5 in protein mode). |
 | `chrom_unassigned` | Chromosome-length contig without reference assignment (novel or failed synteny gates) |
 | `organelle_complete` | One contig holds the organelle genome (chrC or chrM): it covers ≥ `--organelle-min-ref-cov` of the reference, ≥ `--organelle-min-cov` of the contig aligns, and its length is within the organelle's min/max ratio to the reference; a chrC contig's ends must also meet on the reference (`--chrC-max-end-gap`), whether or not the assembler marked it circular. Candidates are ranked whole circles first (chrC: no reference sequence missing where the ends meet; chrM: marked circular), then by length closest to the reference; the others become `organelle_debris` |
 | `organelle_partial` | When no single contig passes, the fewest contigs (each ≥ `--organelle-min-cov` aligned) that together cover ≥ `--organelle-set-min-ref-cov` of the reference, named `chrM_1`, `chrM_2`, … in selection order. Written to `*.organelles.fasta.gz` |
@@ -308,14 +308,14 @@ Synteny evidence aggregated per contig × reference chromosome pair. Use this to
 | `union_bp` | integer | Union of aligned base pairs (non-overlapping) |
 | `matches` | integer | Total matching bases across all chains |
 | `aln_len` | integer | Total alignment length across all chains |
-| `identity` | float | Overall alignment identity (`matches / aln_len`) |
+| `identity` | float | Identity over all kept chains: gap-compressed in nucleotide mode, `matches / aln_len` in protein mode |
 | `gene_count` | integer | Number of unique reference genes with alignments |
 | `n_chains_kept` | integer | Number of synteny chains retained after filtering |
 | `score_topk` | float | Sum of top-K chain scores (controlled by `--assign-chain-topk`) |
 | `score_all` | float | Sum of all chain scores |
 | `best_chain_weight` | float | Score of the best individual chain |
 | `best_chain_qbp` | integer | Query base pairs in best chain |
-| `best_chain_identity` | float | Identity of best chain |
+| `best_chain_identity` | float | Identity of the best chain, measured as `identity` |
 | `collinearity` | float | Fraction of aligned bp in reference coordinate order (0.0-1.0). Measures how well chains maintain collinear order when sorted by query position. |
 
 ---
@@ -356,7 +356,7 @@ Aggregated synteny chains (macro-blocks). Each row represents one collinear chai
 | `union_bp` | integer | Union of aligned bases within chain |
 | `matches` | integer | Total matching bases in chain |
 | `aln_len` | integer | Total alignment length in chain |
-| `identity` | float | Chain alignment identity |
+| `identity` | float | Chain identity: gap-compressed in nucleotide mode, `matches / aln_len` in protein mode. In pairwise macro_blocks TSVs, gap-compressed |
 | `score` | float | Chain score (used for ranking) |
 | `n_segments` | integer | Number of segments in this chain |
 | `gene_count_chain` | integer | Number of unique genes in this chain |
@@ -632,20 +632,14 @@ This section explains how key metrics are computed from alignment data.
 
 ### Alignment Identity
 
-The tool computes alignment identity as `matches / aln_len` from PAF alignment fields:
-- **matches** (PAF column 10): Number of matching bases in the alignment
-- **aln_len** (PAF column 11): Alignment block length (includes matches + mismatches + gaps)
+Chain identity (macro_blocks and evidence_summary `identity`, `best_chain_identity`, contig_summary `best_identity`/`second_identity`/`seq_identity_vs_ref`) is measured per mode:
 
-This is an **alignment-weighted identity** that:
-- Aggregates across all chains per (contig, reference) pair by summing matches and aln_len separately
-- Differs from traditional BLAST-style percent identity because it's computed from minimap2/miniprot's internal alignment scoring
-- Provides a robust metric for comparing synteny strength across chromosome sets
+- **Nucleotide mode**: gap-compressed identity, `1 − de` from minimap2's `de` tag, averaged over a chain's alignments weighted by aligned query bp. An indel counts as one difference whatever its length. The permissive synteny chaining (`-r 50000 -z 10000,1000`) aligns through kb-scale indels, and BLAST identity (`matches / aln_len`, which counts every gap column as a mismatch) reads such chains far below their substitution identity.
+- **Protein mode**: `matches / aln_len` from miniprot's PAF columns 10 and 11 (amino-acid identity of protein alignments placed on query coordinates; miniprot writes no `de` tag).
 
-**Mode differences:**
-- **Nucleotide mode**: Represents true sequence-level identity from whole-genome alignment
-- **Protein mode**: Reflects protein alignment identity mapped to query genomic coordinates (miniprot aligns proteins to genome, so this is not protein-to-protein identity)
+A chain any of whose alignments lacks a `de` tag is measured by `matches / aln_len`. Per (contig, reference) values pool all kept chains the same way. The `matches`/`aln_len` (and `best_matches`/`best_aln_len`) columns stay raw PAF counts. `--assign-min-ident` and the `qbp_ident`/`matches_ident` chain scores read the same identity.
 
-The `best_identity` column in `contig_summary.tsv` is the identity to the assigned reference chromosome, computed as `best_matches / best_aln_len`.
+Other identities: `redundancy_identity`, `sister_identity`, and the phase-5 `chrom_debris` gate are gap-compressed too, over their own alignments; `organelle_identity` and rDNA identities are BLAST identities.
 
 ### Union Base Pairs (union_bp)
 
@@ -674,8 +668,8 @@ In nucleotide mode, reference span fraction (`ref_span_bp / ref_length`) is the 
 
 Individual chain scores are computed using the formula specified by `--assign-chain-score`:
 - `matches` (default): Total matching bases in chain
-- `qbp_ident`: Query base pairs × identity (balances coverage and quality)
-- `matches_ident`: Matching bases × identity (most stringent)
+- `qbp_ident`: Query base pairs × chain identity (balances coverage and quality)
+- `matches_ident`: Matching bases × chain identity (most stringent)
 
 ---
 

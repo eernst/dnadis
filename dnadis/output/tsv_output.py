@@ -76,8 +76,13 @@ def write_contig_summary_tsv(
     assign_min_ratio: float,
     ref_norm_to_orig: Optional[Dict[str, str]] = None,
     scaffold_confidences: Optional[Dict[str, Tuple[float, float, float]]] = None,
+    qr_ident: Optional[Dict[Tuple[str, str], float]] = None,
 ) -> None:
     """Write contig_summary.tsv with classification columns.
+
+    ``best_identity``/``second_identity`` come from *qr_ident* (chain identity
+    over kept chains: gap-compressed in nucleotide mode) when given, else
+    matches / aln_len.
 
     Includes classification columns:
     - original_name
@@ -199,7 +204,7 @@ def write_contig_summary_tsv(
         m = int(qr_matches.get(key, 0) or 0)
         al = int(qr_alnlen.get(key, 0) or 0)
         if al > 0:
-            ident = m / al
+            ident = qr_ident[key] if qr_ident and key in qr_ident else m / al
             dist = 1.0 - ident
         else:
             ident, dist = None, None
@@ -650,6 +655,7 @@ def compute_summary(
     chimera_secondary_frac: float,
     assign_min_frac: float,
     assign_min_ratio: float,
+    qr_ident=None,
 ) -> None:
     """
     Write the canonical per-contig summary TSV.
@@ -695,7 +701,8 @@ def compute_summary(
         """
         For a given (contig, ref_id), return:
           union_bp, matches, aln_len, identity, distance
-        where identity = matches/aln_len, distance = 1-identity, or blanks if aln_len=0.
+        where identity = qr_ident (if given) or matches/aln_len, distance =
+        1-identity, or blanks if aln_len=0.
         """
         if not ref_id:
             return 0, 0, 0, None, None
@@ -706,7 +713,7 @@ def compute_summary(
         al = int(qr_alnlen.get(key, 0) or 0)
 
         if al > 0:
-            ident = m / al
+            ident = qr_ident[key] if qr_ident and key in qr_ident else m / al
             dist = 1.0 - ident
         else:
             ident, dist = None, None

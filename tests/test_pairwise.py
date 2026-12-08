@@ -570,7 +570,11 @@ def test_pairwise_cache_requires_same_options_record(tmp_path):
     record.write_text(" ".join(o for o in opts if o != "--no-long-join") + "\n")
     assert not pw.pairwise_cache_is_current(macro, left, right, opts)
 
+    # Options alone: written before chain identity was gap-compressed.
     record.write_text(" ".join(opts) + "\n")
+    assert not pw.pairwise_cache_is_current(macro, left, right, opts)
+
+    record.write_text(" ".join(pw.pairwise_tsv_record(opts)) + "\n")
     assert pw.pairwise_cache_is_current(macro, left, right, opts)
 
     # Protein mode: a TSV with a record was made in nucleotide mode.
@@ -639,7 +643,7 @@ def test_pairwise_nucleotide_writes_tsv_record_and_reuses_without_paf(
     tsv = pw.compute_pairwise_synteny(left, right, "a", "b", prefix, 1, **kw)
     assert tsv is not None and len(calls) == 1
     opts = pw.pairwise_minimap2_options("asm20", None, None)
-    assert et.synteny_options_match(tsv, opts)
+    assert et.synteny_options_match(tsv, pw.pairwise_tsv_record(opts))
 
     (tmp_path / "a_vs_b.paf.gz").unlink()  # as dnadis cleanup does
     assert pw.pairwise_cache_is_current(tsv, left, right, opts)
@@ -650,4 +654,4 @@ def test_pairwise_nucleotide_writes_tsv_record_and_reuses_without_paf(
     et.synteny_options_record(tsv).write_text("-c -x asm5\n")
     assert pw.compute_pairwise_synteny(left, right, "a", "b", prefix, 1, **kw) == tsv
     assert len(calls) == 2
-    assert et.synteny_options_match(tsv, opts)
+    assert et.synteny_options_match(tsv, pw.pairwise_tsv_record(opts))
