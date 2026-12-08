@@ -1333,7 +1333,13 @@ if (has_subgenomes) {
     labs(title = "Subgenome support (n/a)")
 }
 
-# Identity panel
+# Identity panel.  The axis starts at the lowest identity (rounded down to
+# 0.05, at most 0.9): gap-compressed chain identity sits at 0.85-1.0 against a
+# sister-species reference, matches / aln_len (protein mode) lower.
+id_all <- suppressWarnings(as.numeric(df_plot$best_identity))
+id_vals <- id_all[!is.na(id_all) & !(df_plot$assigned_ref_id %in% c("NA", NA))]
+id_lo <- if (length(id_vals) > 0) max(0, min(0.9, floor(min(id_vals) * 20) / 20)) else 0.4
+id_breaks <- seq(id_lo, 1, by = if (1 - id_lo > 0.3) 0.1 else 0.05)
 if (has_subgenomes) {
   df_id_assigned <- df_plot %>%
     filter(!is.na(best_identity), assigned_subgenome %in% plot_levels) %>%
@@ -1352,7 +1358,7 @@ if (has_subgenomes) {
     geom_point(data = id_stats, aes(x = assigned_sg, y = mean_id, color = assigned_sg),
                shape = 16, size = 1.5, show.legend = FALSE, position = position_nudge(x = 0.35)) +
     scale_color_manual(values = col_dark, drop = FALSE) +
-    scale_y_continuous(limits = c(0.4, 1), breaks = seq(0.4, 1, 0.1)) +
+    scale_y_continuous(limits = c(id_lo, 1), breaks = id_breaks) +
     theme_classic(base_family = base_family, base_size = base_font_pt) +
     axis_theme + theme(axis.ticks = element_blank(), panel.grid = element_blank(),
                        plot.margin = margin(5.5, 5.5, 5.5, 5.5)) +
@@ -1364,7 +1370,7 @@ if (has_subgenomes) {
   p_id <- ggplot(df_id_assigned, aes(x = assigned_bin, y = pmax(0, pmin(1, best_identity)))) +
     geom_jitter(width = 0.18, height = 0, alpha = 0.55, size = 1.2, color = "grey35", show.legend = FALSE) +
     stat_summary(fun = median, geom = "point", shape = 95, size = 7, color = "grey15", show.legend = FALSE) +
-    scale_y_continuous(limits = c(0.4, 1), breaks = seq(0.4, 1, 0.1)) +
+    scale_y_continuous(limits = c(id_lo, 1), breaks = id_breaks) +
     theme_classic(base_family = base_family, base_size = base_font_pt) +
     axis_theme + theme(axis.ticks = element_blank(), panel.grid = element_blank(),
                        plot.margin = margin(5.5, 5.5, 5.5, 5.5)) +

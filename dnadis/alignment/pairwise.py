@@ -226,9 +226,13 @@ def compute_pairwise_synteny(
             pairwise_tsv_record(pairwise_minimap2_options(preset, kmer, window)),
         )
     ):
+        paf_note = (
+            "" if file_exists_and_valid(Path(str(outprefix) + ".paf.gz"))
+            else " (no PAF: realigning)"
+        )
         logger.info(
             f"Pairwise {left_name} vs {right_name}: minimap2 options or chain "
-            f"identity changed since {macro_blocks_tsv}; recomputing"
+            f"identity changed since {macro_blocks_tsv}; recomputing{paf_note}"
         )
         macro_blocks_tsv.unlink()
     if (

@@ -16,7 +16,7 @@ import statistics
 
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 from dnadis.alignment.external_tools import get_minimap2_exe, run_minimap2
 from dnadis.detection.rearrangements import mark_fission_pieces
@@ -1624,7 +1624,9 @@ _LOW_IDENTITY = {"nucleotide": 0.80, "protein": 0.5}
 _MEDIUM_IDENTITY = {"nucleotide": 0.85, "protein": 0.8}
 
 
-def fragment_debris_min_identity_for(synteny_mode: str, value=None) -> float:
+def fragment_debris_min_identity_for(
+    synteny_mode: str, value: Optional[Union[float, str]] = None,
+) -> float:
     """The --fragment-debris-min-identity floor: *value* when set, else the mode default."""
     if value is None or value == "":
         return FRAGMENT_DEBRIS_MIN_IDENTITY.get(synteny_mode, 0.90)

@@ -1055,8 +1055,14 @@ if (has_any_chrom) {
     mutate(sg = sg_group)
 
   # --- Compute per-cell fill color using per-subgenome gradient ---
-  # For each subgenome, gradient from white (0%) to dark subgenome color (100%)
-  # Fill intensity is based on mean identity (not reference coverage)
+  # For each subgenome, gradient from light to dark subgenome color, over
+  # mean identity (not reference coverage) from id_floor to 100%.  Chain
+  # identity is gap-compressed in nucleotide mode, so assemblies sit in the
+  # top tenth of 0-100%; the floor (the lowest assigned cell, rounded down to
+  # 5%) spreads them over the ramp.
+  assigned_ids <- hm_data$identity_pct[hm_data$identity_pct > 0]
+  id_floor <- if (length(assigned_ids) > 0)
+    min(95, floor(min(assigned_ids) / 5) * 5) else 0
   # Pre-compute color ramps per subgenome (avoid recreating in hot loop)
   sg_ramps <- lapply(setNames(names(sg_cols_dark), names(sg_cols_dark)), function(sg_key) {
     colorRampPalette(c("white", sg_cols_dark[sg_key]))(101)
@@ -1064,8 +1070,9 @@ if (has_any_chrom) {
   compute_sg_fill <- function(identity, sg_val) {
     sg_key <- if (sg_val %in% names(sg_ramps)) sg_val else "NA"
     if (is.na(identity) || identity <= 0) return("#f0f0f0")
-    frac <- min(identity / 100, 1)
-    sg_ramps[[sg_key]][round(frac * 100) + 1]
+    frac <- min(max((identity - id_floor) / (100 - id_floor), 0), 1)
+    # The lowest cell keeps a light tint, apart from unassigned grey
+    sg_ramps[[sg_key]][round((0.15 + 0.85 * frac) * 100) + 1]
   }
 
   hm_data$cell_fill <- mapply(compute_sg_fill, hm_data$identity_pct, hm_data$sg)
@@ -1381,7 +1388,7 @@ if (has_any_chrom) {
     coord_cartesian(clip = "off") +
     labs(caption = paste0(
       "Pill = telomeres, rect = chromosome-scale, zigzag = shorter, ",
-      "grey = unassigned. Fill intensity = mean identity."
+      "grey = unassigned. Fill intensity = mean identity, ", id_floor, "-100%."
     )) +
     theme_void(base_size = base_font_pt, base_family = base_family) +
     theme(
@@ -1425,7 +1432,7 @@ if (has_any_chrom) {
 <span style="white-space:nowrap;"><svg width="14" height="20" style="vertical-align:middle"><rect x="1" y="1" width="12" height="18" fill="#8cc5e3" stroke="#2a6496" stroke-width="0.8"/></svg>&ensp;Chromosome-scale, no telomeres</span>&emsp;
 <span style="white-space:nowrap;"><svg width="14" height="20" style="vertical-align:middle"><path d="M1,4 L4,1 L7,4 L10,1 L13,4 L13,16 L10,19 L7,16 L4,19 L1,16 Z" fill="#8cc5e3" stroke="#2a6496" stroke-width="0.8"/></svg>&ensp;Shorter than chromosome-scale</span>&emsp;
 <span style="white-space:nowrap;"><svg width="14" height="20" style="vertical-align:middle"><rect x="1" y="1" width="12" height="18" fill="#f0f0f0" stroke="none"/></svg>&ensp;Unassigned</span><br>
-Fill intensity = mean sequence identity vs reference (white&thinsp;=&thinsp;0%, dark&thinsp;=&thinsp;100%; each subgenome has its own color).
+Fill intensity = mean sequence identity vs reference (lightest&thinsp;=&thinsp;`r if (exists("id_floor")) id_floor else 0`%, dark&thinsp;=&thinsp;100%; each subgenome has its own color).
 Number inside cell = multiple contigs assigned to the same reference chromosome.
 </div>
 

@@ -1699,6 +1699,79 @@ def test_classify_chrom_fragment_vs_debris():
     assert by_name["frag_unique"].seq_identity_vs_ref == pytest.approx(0.75)
 
 
+def _classify_fragments(fragments, synteny_mode, **kw):
+    """Classify one 10 Mb chr1A anchor plus 1 Mb fragments.
+
+    *fragments* maps name -> (ref_start, chain identity); fragments starting
+    inside 0-9 Mb lie within the anchor's footprint.
+    """
+    from dnadis.classification.classifier import classify_all_contigs
+
+    query_lengths = {"anchor": 10_000_000}
+    best_ref = {"anchor": "chr1A"}
+    macro_rows = [_make_macro_row("anchor", "chr1A", "+", 0, 10_000_000, 9_000_000, 0, 10_000_000)]
+    ident = {("anchor", "chr1A"): 0.90}
+    span = {("anchor", "chr1A"): 10_000_000}
+    for i, (name, (rs, frag_ident)) in enumerate(fragments.items()):
+        # Distinct lengths keep the longest-first order stable
+        query_lengths[name] = 1_000_000 - i
+        best_ref[name] = "chr1A"
+        macro_rows.append(_make_macro_row(name, "chr1A", "+", 0, 1_000_000, 900_000, rs, rs + 1_000_000))
+        ident[(name, "chr1A")] = frag_ident
+        span[(name, "chr1A")] = 1_000_000
+    ev = _minimal_chain_evidence(macro_rows, ident, span)
+    classifications = classify_all_contigs(
+        query_fasta=Path("/nonexistent.fa"), query_lengths=query_lengths,
+        best_ref=best_ref, chr_like_minlen=5_000_000, ev=ev, ref_gene_counts={},
+        chrC_contig=None, chrM_contig=None, organelle_debris=set(),
+        rdna_contigs=set(), cobionts={}, chromosome_debris=set(),
+        other_debris=set(), add_subgenome_suffix=None,
+        ref_lengths={"chr1A": 40_000_000}, synteny_mode=synteny_mode, **kw,
+    )
+    return {c.original_name: c for c in classifications}
+
+
+def test_nucleotide_fragment_cutoffs_read_gap_compressed_identity():
+    """Nucleotide mode: contained fragments become chrom_debris only at >= 0.98
+    gap-compressed identity (whole chromosomes reach 0.84-0.96 against a
+    sister-species reference); fragment confidence drops below 0.85 and 0.80."""
+    by = _classify_fragments({
+        "homeolog": (1_000_000, 0.95),    # contained, other copy -> fragment
+        "copy": (3_000_000, 0.99),        # contained, same genotype -> debris
+        "copy_exact": (5_000_000, 0.997),  # -> debris, high confidence
+        "uniq_high": (12_000_000, 0.87),
+        "uniq_medium": (15_000_000, 0.82),
+        "uniq_low": (18_000_000, 0.78),
+    }, "nucleotide")
+    assert by["homeolog"].classification == "chrom_fragment"
+    assert by["homeolog"].classification_confidence == "high"
+    assert by["copy"].classification == "chrom_debris"
+    assert by["copy"].classification_confidence == "medium"
+    assert by["copy_exact"].classification == "chrom_debris"
+    assert by["copy_exact"].classification_confidence == "high"
+    assert by["uniq_high"].classification_confidence == "high"
+    assert by["uniq_medium"].classification_confidence == "medium"
+    assert by["uniq_low"].classification_confidence == "low"
+
+
+def test_protein_fragment_cutoffs_keep_amino_acid_values():
+    """Protein mode keeps 0.90 (floor) and 0.8 / 0.5 (confidence)."""
+    by = _classify_fragments({
+        "copy": (1_000_000, 0.92),
+        "uniq_medium": (12_000_000, 0.75),
+        "uniq_low": (15_000_000, 0.45),
+    }, "protein")
+    assert by["copy"].classification == "chrom_debris"
+    assert by["uniq_medium"].classification_confidence == "medium"
+    assert by["uniq_low"].classification_confidence == "low"
+
+
+def test_explicit_fragment_floor_overrides_mode_default():
+    by = _classify_fragments({"homeolog": (1_000_000, 0.95)}, "nucleotide",
+                             fragment_debris_min_identity=0.90)
+    assert by["homeolog"].classification == "chrom_debris"
+
+
 def test_classify_rdna_keeps_synteny_assignment():
     """A BLAST-detected rDNA contig that also passed the synteny gate is
     binned as rDNA with a contig_ name but keeps its reference assignment."""

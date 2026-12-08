@@ -655,7 +655,6 @@ def compute_summary(
     chimera_secondary_frac: float,
     assign_min_frac: float,
     assign_min_ratio: float,
-    qr_ident=None,
 ) -> None:
     """
     Write the canonical per-contig summary TSV.
@@ -701,8 +700,7 @@ def compute_summary(
         """
         For a given (contig, ref_id), return:
           union_bp, matches, aln_len, identity, distance
-        where identity = qr_ident (if given) or matches/aln_len, distance =
-        1-identity, or blanks if aln_len=0.
+        where identity = matches/aln_len, distance = 1-identity, or blanks if aln_len=0.
         """
         if not ref_id:
             return 0, 0, 0, None, None
@@ -713,7 +711,7 @@ def compute_summary(
         al = int(qr_alnlen.get(key, 0) or 0)
 
         if al > 0:
-            ident = qr_ident[key] if qr_ident and key in qr_ident else m / al
+            ident = m / al
             dist = 1.0 - ident
         else:
             ident, dist = None, None

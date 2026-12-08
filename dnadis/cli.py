@@ -3012,6 +3012,22 @@ def main():
             "used, so a floor carried over from them admits more contigs. The fragment "
             "containment rule now has its own --fragment-debris-min-identity."
         )
+    if args.synteny_mode == "nucleotide":
+        from dnadis.classification.classifier import (
+            FRAGMENT_DEBRIS_MIN_IDENTITY, fragment_debris_min_identity_for,
+        )
+        frag_floor = fragment_debris_min_identity_for(
+            "nucleotide", args.fragment_debris_min_identity)
+        if frag_floor < FRAGMENT_DEBRIS_MIN_IDENTITY["nucleotide"]:
+            # Config files written by --dump-config before chain identity was
+            # gap-compressed pin the old 0.90 matches / aln_len floor.
+            logger.warning(
+                f"--fragment-debris-min-identity {frag_floor} is below the nucleotide-mode "
+                f"default {FRAGMENT_DEBRIS_MIN_IDENTITY['nucleotide']}: chain identity is "
+                "gap-compressed, which is higher than the matches / aln_len identity older "
+                "versions used, so a floor carried over from them moves contained fragments "
+                "of another homeolog or haplotype to chrom_debris."
+            )
 
     # Wall-clock tracking: monotonic for the elapsed measurement (immune to
     # system clock adjustments), datetime for the human-readable start stamp.
