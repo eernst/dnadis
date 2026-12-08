@@ -40,6 +40,10 @@ class ReferenceContext:
     rdna_ref: Optional[Path]
     chr_like_minlen: int
     ref_lengths_tsv: Path
+    # Telomere repeat unit (G-rich strand) and caller (tidk / builtin) used
+    # for the reference and every assembly
+    telomere_motif: str = "TTTAGGG"
+    telomere_caller: str = "builtin"
 
 
 # ----------------------------
@@ -91,6 +95,11 @@ class TelomereResult:
             the left end of a chromosome)
         telomere_3p_outward: The 3' telomere call rests mostly on runs of
             the motif itself, which point out of the contig at its right end
+        telomere_5p_status, telomere_3p_status: ``present``,
+            ``not_terminal`` (an outward array beginning further than
+            --telomere-max-offset from the end), ``wrong_strand`` (the array
+            points into the contig) or ``absent``; ``present`` and
+            ``not_terminal`` are telomeres
     """
     has_5p_telomere: bool
     has_3p_telomere: bool
@@ -100,6 +109,8 @@ class TelomereResult:
     telomere_3p_bp: int = 0
     telomere_5p_outward: bool = False
     telomere_3p_outward: bool = False
+    telomere_5p_status: str = ""
+    telomere_3p_status: str = ""
 
 
 @dataclass
@@ -216,6 +227,9 @@ class ContigClassification:
     chromosome_scale_basis: Optional[str] = None
     has_5p_telomere: Optional[bool] = None  # Telomere at 5' end
     has_3p_telomere: Optional[bool] = None  # Telomere at 3' end
+    # Telomere call per end: present / wrong_strand / not_terminal / absent
+    telomere_5p_status: Optional[str] = None
+    telomere_3p_status: Optional[str] = None
     # Query subgenome inference (when multiple contigs map to same ref)
     query_subgenome: Optional[str] = None  # "s1", "s2", etc. or None if not split
     query_subgenome_grp: Optional[int] = None  # Numeric cluster ID (1, 2, 3...)

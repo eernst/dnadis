@@ -108,6 +108,17 @@ def _positive_int(value: str) -> int:
         raise argparse.ArgumentTypeError(f"Value must be positive, got {value}")
     return ivalue
 
+
+def _nonneg_int(value: str) -> int:
+    """argparse type for a non-negative integer (distances that may be 0)."""
+    try:
+        ivalue = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"Invalid integer value: {value}")
+    if ivalue < 0:
+        raise argparse.ArgumentTypeError(f"Value must be 0 or more, got {value}")
+    return ivalue
+
 from dnadis.utils.io_utils import file_exists_and_valid, output_is_current, replace_if_changed
 from dnadis.utils.sequence_utils import (
     calculate_gc_content_fasta,
@@ -291,17 +302,40 @@ def prepare_reference(args, ref_outprefix: Path) -> ReferenceContext:
 
     # Telomere calls at reference sequence ends, for the reference pills of
     # the comparison synteny plot (same rules and motif as the contig calls)
+    from dnadis.detection.telomere import (
+        DEFAULT_TELOMERE_MOTIF, canonical_motif, record_telomere_unit,
+        reference_telomeres, resolve_telomere_caller,
+    )
     ref_telomeres = None
+    telomere_caller = "builtin"
+    try:
+        telomere_motif = (canonical_motif(args.telomere_motif) if args.telomere_motif
+                          else DEFAULT_TELOMERE_MOTIF)
+    except ValueError as e:
+        sys.exit(f"[error] --telomere-motif: {e}")
     if not args.skip_telomeres:
-        from dnadis.detection.telomere import reference_telomeres
-        ref_telomeres = reference_telomeres(
+        # Without --telomere-motif, tidk finds the repeat unit from the
+        # reference sequence ends; the assemblies are searched with it.
+        if args.telomere_max_offset < 0:
+            sys.exit(f"[error] --telomere-max-offset must be 0 or more, "
+                     f"got {args.telomere_max_offset}")
+        try:
+            telomere_caller = resolve_telomere_caller(args.telomere_caller)
+        except (RuntimeError, ValueError) as e:
+            sys.exit(f"[error] --telomere-caller: {e}")
+        telomere_motif, ref_telomeres = reference_telomeres(
             ref,
             Path(str(ref_outprefix) + ".ref_telomeres.tsv"),
             motif=args.telomere_motif,
             window_size=args.telomere_window,
             min_repeats=args.telomere_min_repeats,
             min_bp=args.telomere_min_bp,
+            max_offset=args.telomere_max_offset,
+            caller=telomere_caller,
         )
+    # Read by `dnadis misjoin` for its telomere arrays, also with --skip-telomeres
+    record_telomere_unit(Path(str(ref_outprefix) + ".telomere_unit.json"),
+                         telomere_motif, given=bool(args.telomere_motif))
     # Write reference lengths TSV
     # Rewritten every run (cheap; lengths are in hand) so its kind column
     # follows the current nuclear-chromosome patterns; kept when unchanged.
@@ -401,6 +435,8 @@ def prepare_reference(args, ref_outprefix: Path) -> ReferenceContext:
         rdna_ref=rdna_ref_path,
         chr_like_minlen=chr_like_minlen,
         ref_lengths_tsv=ref_lengths_tsv,
+        telomere_motif=telomere_motif,
+        telomere_caller=telomere_caller,
     )
 
 
@@ -1224,10 +1260,15 @@ def run_assembly(
         telomere_results = detect_telomeres(
             query_fasta=qry,
             contig_names={c for c, r in best_ref.items() if r},
-            motif=args.telomere_motif,
+            motif=ref_ctx.telomere_motif,
             window_size=args.telomere_window,
             min_repeats=args.telomere_min_repeats,
             min_bp=args.telomere_min_bp,
+            max_offset=args.telomere_max_offset,
+            caller=ref_ctx.telomere_caller,
+            work_dir=work_dir / "telomeres",
+            # The assembly's own end repeat may beat a distant reference's
+            discover=not args.telomere_motif,
         )
     else:
         logger.info("Phase 10: Skipping telomere detection (--skip-telomeres)")
@@ -1283,6 +1324,10 @@ def run_assembly(
 
     for clf in classifications:
         clf.reversed = contig_orientations.get(clf.original_name, False)
+        telo = telomere_results.get(clf.original_name) if telomere_results else None
+        if telo is not None:
+            clf.telomere_5p_status = telo.telomere_5p_status or None
+            clf.telomere_3p_status = telo.telomere_3p_status or None
         runs = qry_gaps.get(clf.original_name, ())
         clf.n_gaps = len(runs)
         clf.gap_bp = sum(e - s for s, e in runs)
@@ -2027,6 +2072,7 @@ def _run_fusion_misjoin_check(
     output_dir: Path,
     executor,
     cluster_config,
+    telomere_motif: Optional[str] = None,
 ) -> None:
     """Fill the ``misjoin_*`` columns of the fusion rows of each rearrangements.tsv.
 
@@ -2041,6 +2087,7 @@ def _run_fusion_misjoin_check(
     from dnadis.analysis.read_depth import ReadFormat, detect_read_format
     from dnadis.misjoin import sisters as sis
     from dnadis.misjoin.fusion_check import run_fusion_misjoin_check
+    from dnadis.misjoin.identify import IdentifyParams
     from dnadis.utils.logging_config import clear_assembly_context, get_logger
     logger = get_logger("cli")
     clear_assembly_context()
@@ -2072,6 +2119,8 @@ def _run_fusion_misjoin_check(
     try:
         run_fusion_misjoin_check(
             outputs, rearr, output_dir / "misjoin_work", fastas=fastas, bams=bams,
+            params=(IdentifyParams(telomere_motif=telomere_motif)
+                    if telomere_motif is not None else IdentifyParams()),
             threads=args.threads, executor=executor, cluster_config=cluster_config,
         )
     except Exception as e:
@@ -2593,8 +2642,22 @@ def main():
         help="Skip telomere detection (enabled by default)",
     )
     fl_grp.add_argument(
-        "--telomere-motif", type=str, default="TTTAGGG",
-        help="Telomere repeat motif, either strand [TTTAGGG for plants, TTAGGG for vertebrates]",
+        "--telomere-motif", type=str, default=None,
+        help="Telomere repeat unit, any rotation or strand (TTTAGGG for most plants, "
+             "TTAGGG for vertebrates). Default: found from the reference sequence "
+             "ends with tidk (TTTAGGG without tidk)",
+    )
+    fl_grp.add_argument(
+        "--telomere-caller", choices=("auto", "tidk", "builtin"), default="auto",
+        help="Telomere caller: tidk ends (error-tolerant; tidk >= 0.5.0), the "
+             "built-in caller (exact repeat runs, same end rules), or auto (tidk "
+             "when installed) [auto]",
+    )
+    fl_grp.add_argument(
+        "--telomere-max-offset", type=_nonneg_int, default=1000,
+        help="Telomere arrays beginning further than this from the contig end "
+             "are reported as not_terminal in contig_summary.tsv (still "
+             "telomeres; the sequence beyond is usually an assembly tail) [1000]",
     )
     fl_grp.add_argument(
         "--telomere-window", type=_positive_int, default=10000,
@@ -2602,12 +2665,13 @@ def main():
     )
     fl_grp.add_argument(
         "--telomere-min-repeats", type=int, default=3,
-        help="Minimum consecutive telomere repeats counted as a run [3]",
+        help="Minimum consecutive telomere repeats counted as a run (built-in "
+             "caller) [3]",
     )
     fl_grp.add_argument(
         "--telomere-min-bp", type=int, default=200,
-        help="Minimum total bp of telomere repeat runs within the end window "
-             "to call a telomere [200]",
+        help="Minimum bp of a telomere array within the end window to call a "
+             "telomere [200]",
     )
     fl_grp.add_argument(
         "--subgenome-k", type=float, default=1.0,
@@ -3093,6 +3157,7 @@ def main():
         if not args.skip_fusion_misjoin_check and len(results) >= 2:
             _run_fusion_misjoin_check(
                 args, results, assemblies, output_dir, executor, cluster_config,
+                telomere_motif=ref_ctx.telomere_motif,
             )
 
         # Sort `results` by AssemblyResult.weighted_identity (descending) when

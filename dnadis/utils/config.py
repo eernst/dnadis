@@ -150,6 +150,8 @@ CONFIG_SCHEMA: Dict[str, Dict[str, str]] = {
         "chr_scale_ref_coverage": "chr_scale_ref_coverage",
         "skip_telomeres": "skip_telomeres",
         "telomere_motif": "telomere_motif",
+        "telomere_caller": "telomere_caller",
+        "telomere_max_offset": "telomere_max_offset",
         "telomere_window": "telomere_window",
         "telomere_min_repeats": "telomere_min_repeats",
         "telomere_min_bp": "telomere_min_bp",

@@ -1465,9 +1465,8 @@ def test_two_telomere_contig_with_a_degenerate_footprint_is_not_a_piece():
 def test_interstitial_telomeric_repeat_break_is_not_a_fission():
     """An assembly break inside an interstitial telomeric array in
     head-to-tail orientation leaves the right piece starting with the motif
-    itself, which points into the contig.  The array still counts as a 5'
-    telomere (the rule does not check orientation), so has_5p_telomere is
-    True, but the fission rule requires arrays pointing outward."""
+    itself, which points into the contig: no 5' telomere (wrong_strand), and
+    the fission rule requires arrays pointing outward."""
     from dnadis.detection.telomere import detect_telomeres_single
     import random
     rng = random.Random(1)
@@ -1478,7 +1477,8 @@ def test_interstitial_telomeric_repeat_break_is_not_a_fission():
     ta, tb = detect_telomeres_single(left_piece), detect_telomeres_single(right_piece)
     assert ta.has_5p_telomere and ta.has_3p_telomere
     assert ta.telomere_5p_outward and ta.telomere_3p_outward
-    assert tb.has_5p_telomere and tb.has_3p_telomere
+    assert not tb.has_5p_telomere and tb.has_3p_telomere
+    assert tb.telomere_5p_status == "wrong_strand"
     assert not tb.telomere_5p_outward and tb.telomere_3p_outward
 
     a, b = _chrom_clf("A", 16_000_000), _chrom_clf("B", 24_000_000)

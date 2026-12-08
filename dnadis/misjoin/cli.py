@@ -31,6 +31,24 @@ def _fofn_paths(fofn: Optional[Path]) -> Dict[str, Path]:
     return {name: Path(path) for path, name, _ in parse_fofn(fofn)}
 
 
+def _telomere_motif(given: Optional[str], results_dir: Path) -> str:
+    """--telomere-motif as given ('' skips the check), else the repeat unit the
+    dnadis run recorded for its reference, else the default."""
+    from dnadis.detection.telomere import (
+        DEFAULT_TELOMERE_MOTIF, canonical_motif, recorded_motif,
+    )
+    if given is not None and not given:
+        return ""
+    unit = given if given is not None else recorded_motif(results_dir)
+    if unit is None:
+        return DEFAULT_TELOMERE_MOTIF
+    try:
+        return canonical_motif(unit)
+    except ValueError as e:
+        source = "--telomere-motif" if given is not None else "recorded telomere unit"
+        raise SystemExit(f"[error] {source}: {e}")
+
+
 def _identify_parser(sub) -> None:
     p = sub.add_parser(
         "identify",
@@ -114,8 +132,10 @@ def _identify_parser(sub) -> None:
                    help="a shorter run between two runs of one chromosome is an insertion, "
                         "not a misjoin")
     g = p.add_argument_group("telomeres")
-    g.add_argument("--telomere-motif", default=d.telomere_motif,
-                   help="telomere repeat motif ('' to skip the telomere check)")
+    g.add_argument("--telomere-motif", default=None,
+                   help="telomere repeat unit, any rotation or strand ('' to skip the "
+                        "telomere check) [the unit the dnadis run used, else "
+                        f"{d.telomere_motif}]")
     g.add_argument("--telomere-min-bp", type=int, default=d.telomere_min_bp,
                    help="bp of telomere repeat runs that mark a chromosome end at a break")
     g.add_argument("--telomere-window", type=int, default=d.telomere_window,
@@ -202,7 +222,8 @@ def run_identify(args) -> int:
     params = idf.IdentifyParams(
         min_block_bp=args.min_block_bp, min_side_bp=args.min_side_bp,
         min_contradict=args.min_contradict, repeat_min_copies=args.repeat_min_copies,
-        telomere_motif=args.telomere_motif, telomere_min_bp=args.telomere_min_bp,
+        telomere_motif=_telomere_motif(args.telomere_motif, args.results_dir),
+        telomere_min_bp=args.telomere_min_bp,
         telomere_window=args.telomere_window,
         min_genotype_carriers=args.min_genotype_carriers, max_insert_bp=args.max_insert_bp,
         min_side_density=args.min_side_density,
