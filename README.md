@@ -585,7 +585,7 @@ Uses Infernal covariance models from Rfam 15.0 for structure-based rRNA boundary
 | `organelle_debris` | Other contig with ≥50% of its length aligned to an organelle reference; each contig is assigned to the organelle it matches best (aligned fraction × identity) |
 | `rDNA` | Contig made up mostly of 45S rDNA: seed BLAST coverage ≥ `--rdna-min-cov`, or rDNA array span coverage ≥ `--rdna-min-cov` after the consensus step (which can reroute `chrom_fragment`, debris and unclassified contigs). Named `contig_N`. If the contig also passed the synteny gate, `assigned_ref_id` is kept as a "homologous to chrN" annotation; this rests on rDNA similarity, which is shared between NORs. Written to `*.rdna.fasta.gz` and not scaffolded unless `--scaffold-rdna-contigs`. |
 | `cobiont` | Sequence from a co-occurring organism (symbiont, commensal, etc.) |
-| `chrom_debris` | High-coverage (≥80%), high-identity (≥90%) duplicate of an assembled chromosome contig, or a sub-chromosome-length contig redundant with a longer placed contig |
+| `chrom_debris` | High-coverage (≥80%), high-identity (≥98% gap-compressed, primary alignments) duplicate of an assembled chromosome contig, or a sub-chromosome-length contig redundant with a longer placed contig |
 | `debris` | Assembly debris with reference nucleotide coverage (≥50%) or protein homology (≥2 miniprot hits) |
 | `unclassified` | Could not be classified |
 
@@ -608,7 +608,7 @@ Each contig is assigned a confidence level (`high`, `medium`, or `low`) indicati
 | **organelle_debris** | — | Contig aligned ≥60% | Contig aligned <60% |
 | **rDNA** | Coverage ≥80% AND identity ≥95% | Coverage 50-80% OR identity <95% | Coverage <60% |
 | **cobiont** | Coverage ≥80% OR GC deviation >2σ | Coverage 50-80% | Coverage <50% |
-| **chrom_debris** | Coverage ≥90%, identity ≥95%, GC deviation <3σ | Coverage 80-90% OR identity 90-95% OR GC deviation ≥3σ | — |
+| **chrom_debris** | Coverage ≥90%, identity ≥99.5%, GC deviation <3σ | Coverage 80-90% OR identity 98-99.5% OR GC deviation ≥3σ | Coverage 80-90% or identity <99.5%, AND GC deviation ≥3σ |
 | **debris** (protein mode) | Coverage ≥80% OR ≥5 protein hits | Coverage 50-80% OR 2-5 protein hits | GC deviation >3σ AND no synteny |
 | **debris** (nucleotide mode) | Coverage ≥80% | Coverage 50-80% | Coverage <55% OR GC deviation >3σ |
 | **unclassified** | — | — | Always (no evidence) |
@@ -1030,7 +1030,7 @@ For polyploid genomes (e.g., wheat with A, B, D subgenomes), dnadis discriminate
 
 Two complementary approaches:
 
-1. **Chromosome debris** - Contigs with high-coverage (≥80%) and high-identity (≥90%) matches to already-assembled chromosome contigs (detected via minimap2 asm5 alignment)
+1. **Chromosome debris** - Contigs with high-coverage (≥80%) and high-identity (≥98% gap-compressed) matches to already-assembled chromosome contigs (detected via minimap2 asm5 alignment, primary alignments only)
 
 2. **Reference-based debris** - Contigs with moderate reference coverage (>50%) but insufficient synteny support for chromosome assignment
 

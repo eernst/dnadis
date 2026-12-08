@@ -16,7 +16,7 @@ separates:
 Consider a dedicated classification (e.g. `chrom_extra_copy`) with its own
 FASTA, report colour and comparison columns, annotated with depth ratio.
 Related: the footprint-containment route to `chrom_debris` gates on identity
-to the *reference* (`--chr-debris-min-identity`), which never passes against
+to the *reference* (`--fragment-debris-min-identity`), which never passes against
 a divergent reference; a containment rule based on coverage by the assembled
 copies would catch these contigs regardless of reference distance.
 

@@ -31,21 +31,37 @@ def test_indels_do_not_lower_identity(tmp_path):
     assert ident > 0.99
 
 
-def test_secondary_alignments_count_for_coverage_not_identity(tmp_path):
+def test_secondary_alignments_count_for_neither(tmp_path):
+    # The secondary overlaps the primary (as minimap2 reports them) and runs
+    # 3 kb past it: that stretch aligns only to a divergent paralog.
     paf = _paf(tmp_path / "b.paf", [
         ("q", 10_000, 0, 6_000, 5_970, 6_000, ["tp:A:P", "de:f:0.0050"]),
-        ("q", 10_000, 6_000, 10_000, 2_800, 4_000, ["tp:A:S", "de:f:0.2500"]),
+        ("q", 10_000, 4_000, 9_000, 4_200, 5_000, ["tp:A:S", "de:f:0.1500"]),
+    ])
+    cov, ident = paf_coverage_identity(paf, {"q": 10_000})["q"]
+    assert cov == pytest.approx(0.6)
+    assert ident == pytest.approx(0.995)
+
+
+def test_primary_inversion_counts(tmp_path):
+    paf = _paf(tmp_path / "i.paf", [
+        ("q", 10_000, 0, 6_000, 5_970, 6_000, ["tp:A:P", "de:f:0.0050"]),
+        ("q", 10_000, 6_000, 10_000, 3_980, 4_000, ["tp:A:I", "de:f:0.0050"]),
     ])
     cov, ident = paf_coverage_identity(paf, {"q": 10_000})["q"]
     assert cov == pytest.approx(1.0)
     assert ident == pytest.approx(0.995)
 
 
-def test_missing_de_falls_back_to_blast_identity(tmp_path):
-    paf = _paf(tmp_path / "c.paf", [
-        ("q", 1_000, 0, 1_000, 950, 1_000, ["tp:A:P"]),
+def test_missing_de_uses_nm_and_cigar(tmp_path):
+    # 990 aligned columns with 5 mismatches, one 10 bp deletion: NM = 15,
+    # gap-compressed divergence (5 + 1) / (990 + 1).
+    paf = _paf(tmp_path / "n.paf", [
+        ("q", 990, 0, 990, 985, 1_000, ["tp:A:P", "NM:i:15", "cg:Z:500M10D490M"]),
     ])
-    assert paf_coverage_identity(paf, {"q": 1_000})["q"] == pytest.approx((1.0, 0.95))
+    cov, ident = paf_coverage_identity(paf, {"q": 990})["q"]
+    assert cov == pytest.approx(1.0)
+    assert ident == pytest.approx(1 - 6 / 991)
 
 
 def test_unknown_query_is_skipped(tmp_path):
@@ -53,3 +69,47 @@ def test_unknown_query_is_skipped(tmp_path):
         ("other", 1_000, 0, 1_000, 990, 1_000, ["tp:A:P", "de:f:0.01"]),
     ])
     assert paf_coverage_identity(paf, {"q": 1_000}) == {}
+
+
+def test_without_de_or_cigar_falls_back_to_blast_identity(tmp_path):
+    paf = _paf(tmp_path / "c.paf", [
+        ("q", 1_000, 0, 1_000, 950, 1_000, ["tp:A:P"]),
+    ])
+    assert paf_coverage_identity(paf, {"q": 1_000})["q"] == pytest.approx((1.0, 0.95))
+
+
+def test_alignment_rerun_when_contig_sets_change(tmp_path, monkeypatch):
+    import dnadis.detection.debris as debris
+
+    fasta = tmp_path / "asm.fa"
+    fasta.write_text(">chr\n" + "A" * 100 + "\n>a\n" + "C" * 50 + "\n>b\n" + "G" * 50 + "\n")
+    lengths = {"chr": 100, "a": 50, "b": 50}
+    calls = []
+
+    def fake_minimap2(ref, qry, paf_out, **kw):
+        if paf_out.exists():  # as run_minimap2 reuses an existing PAF
+            return True
+        names = [l[1:].strip() for l in qry.read_text().splitlines() if l.startswith(">")]
+        calls.append(sorted(names))
+        paf_out.write_text("".join(
+            f"{n}\t50\t0\t50\t+\tchr\t100\t0\t50\t50\t50\t60\ttp:A:P\tde:f:0\n"
+            for n in names))
+        return True
+
+    monkeypatch.setattr(debris, "get_minimap2_exe", lambda: "minimap2")
+    monkeypatch.setattr(debris, "run_minimap2", fake_minimap2)
+    work = tmp_path / "work"
+
+    hits, _ = debris.detect_chromosome_debris(fasta, lengths, {"chr"}, work, 1)
+    assert hits == {"a", "b"}
+    # Unchanged inputs: the PAF is reused (no rewrite of the query FASTA).
+    (work / "debris_candidates.fa").unlink()
+    hits, _ = debris.detect_chromosome_debris(fasta, lengths, {"chr"}, work, 1)
+    assert hits == {"a", "b"}
+    assert not (work / "debris_candidates.fa").exists()
+    assert len(calls) == 1
+    # "b" is now excluded: the alignment is redone without it.
+    hits, _ = debris.detect_chromosome_debris(
+        fasta, lengths, {"chr"}, work, 1, exclude_contigs={"b"})
+    assert hits == {"a"}
+    assert calls[-1] == ["a"]
