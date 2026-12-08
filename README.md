@@ -629,7 +629,7 @@ Each contig is assigned a confidence level (`high`, `medium`, or `low`) indicati
 
 **Coverage**: Fraction of contig covered by alignments (0.0-1.0). Higher coverage indicates more complete matches.
 
-**Identity**: Alignment identity (0.0-1.0). Values ≥0.95 indicate very high sequence similarity. In nucleotide mode, identity <0.5 triggers a confidence downgrade for `chrom_assigned` contigs.
+**Identity**: Alignment identity (0.0-1.0). Values ≥0.95 indicate very high sequence similarity. In nucleotide mode chain identity is gap-compressed, and identity <0.80 lowers the confidence of `chrom_assigned` and `chrom_fragment` contigs (<0.85 gives `chrom_fragment` medium).
 
 **Protein hits** [protein mode only]: Number of unique reference protein-coding genes with miniprot alignments to the contig.
 
@@ -718,7 +718,7 @@ Reference coverage is the merged BLAST subject intervals over the reference leng
 |-----------|---------|-------------|
 | `--chr-debris-min-cov` | 0.80 | Min coverage vs chromosomes |
 | `--chr-debris-min-identity` | 0.98 | Min gap-compressed identity vs chromosomes (primary alignments) |
-| `--fragment-debris-min-identity` | 0.90 | Min chain identity vs the reference for a contained fragment to become `chrom_debris` |
+| `--fragment-debris-min-identity` | 0.98 / 0.90 | Min chain identity vs the reference for a contained fragment to become `chrom_debris` (gap-compressed in nucleotide mode / amino-acid in protein mode) |
 | `--debris-min-cov` | 0.50 | Min coverage vs reference |
 
 ## Configuration Files
@@ -1004,7 +1004,7 @@ The `--assign-chain-score` parameter controls how synteny chains are weighted fo
 Where:
 - `matches`: Total matching bases across chain
 - `qbp`: Query base pairs (union of alignment intervals on query contig)
-- `identity`: matches / aln_len
+- `identity`: chain identity (gap-compressed, 1 − `de`, in nucleotide mode; matches / aln_len in protein mode)
 
 The chain score determines ranking for `--assign-chain-topk` (default: top 3 chains per contig-reference pair contribute to assignment score).
 
@@ -1044,7 +1044,7 @@ The table filters to high-confidence cobionts (coverage ≥ `--cobiont-min-cover
 
 | Term | Definition |
 |------|------------|
-| **Alignment identity** | Fraction of matching bases in alignment (`matches / aln_len`). Differs from BLAST "percent identity" which includes query length normalization. |
+| **Alignment identity** | Synteny chains: gap-compressed identity (1 − minimap2 `de`, an indel counted once) in nucleotide mode, fraction of matching columns (`matches / aln_len`) in protein mode. |
 | **Synteny block/chain** | Group of collinear alignments chained together based on query position, reference position, and diagonal offset. Represents a contiguous region of conserved gene order. |
 | **Union bp** | Total non-overlapping base pairs covered by alignments, computed by merging overlapping intervals. Measures breadth of alignment coverage. |
 | **Gate-based filtering** | Chromosome assignment requires passing ALL criteria (AND logic): minimum segments, genes, span bp, and span fraction. Prevents spurious assignments from single conserved genes or repetitive elements. |

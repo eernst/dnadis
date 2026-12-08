@@ -311,6 +311,68 @@ def test_parse_paf_chain_evidence_gap_compressed_identity(tmp_path):
     assert ev.qr_gc_ident[("contigA", "chr1B")] == pytest.approx(0.90)
 
 
+def test_chain_identity_is_gap_compressed_with_de_tags(tmp_path):
+    """Chain identity (macro blocks, best chain, summary) is 1 - de, weighted by query bp.
+
+    BLAST identity (matches / aln_len) counts each indel column; a chain aligned
+    through a 2 kb deletion reads 0.80 by matches but 0.995 gap-compressed.
+    """
+    paf_path = tmp_path / "de.paf"
+    paf_path.write_text(
+        "contigA\t20000\t0\t8000\t+\tchr1A\t50000\t0\t10000\t7960\t10000\t60\ttp:A:P\tde:f:0.005\n"
+        "contigA\t20000\t8000\t10000\t+\tchr1A\t50000\t10000\t12000\t1980\t2000\t60\ttp:A:P\tde:f:0.010\n"
+        # The low-identity chain is kept (assign_min_ident is read gap-compressed)
+        "contigA\t20000\t12000\t14000\t+\tchr2A\t50000\t0\t2000\t1000\t2000\t60\ttp:A:P\tde:f:0.040\n"
+    )
+    ev = dnadis.parse_paf_chain_evidence_and_segments(
+        paf_gz_path=paf_path, contig_lengths={"contigA": 20000},
+        assign_minlen=100, assign_minmapq=20, assign_tp="P",
+        chain_q_gap=5000, chain_r_gap=20000, chain_diag_slop=5000,
+        assign_min_ident=0.9, assign_chain_topk=1, assign_chain_score="qbp_ident",
+        assign_chain_min_bp=100, assign_ref_score="topk",
+    )
+    expected = (8000 * 0.995 + 2000 * 0.990) / 10000
+    assert ev.qr_best_chain_ident[("contigA", "chr1A")] == pytest.approx(expected)
+    assert ev.qr_ident[("contigA", "chr1A")] == pytest.approx(expected)
+    assert ev.qr_ident[("contigA", "chr2A")] == pytest.approx(0.96)
+    # Raw counts stay matches / aln_len
+    assert ev.qr_matches[("contigA", "chr1A")] == 9940
+    assert ev.qr_alnlen[("contigA", "chr1A")] == 12000
+    macro = {r[2]: r for r in ev.macro_block_rows}
+    assert float(macro["chr1A"][13]) == pytest.approx(expected, abs=1e-6)
+    # qbp_ident weight uses the same identity
+    assert float(macro["chr1A"][14]) == pytest.approx(10000 * expected, abs=1e-3)
+    summary = {r[1]: r for r in ev.chain_summary_rows}
+    assert summary["chr1A"][7] == pytest.approx(expected)
+    assert summary["chr1A"][14] == pytest.approx(expected)
+
+
+def test_chain_identity_without_de_tags_is_matches_over_aln_len(tmp_path):
+    """Without de tags (miniprot-style records) identity stays matches / aln_len."""
+    paf_path = tmp_path / "node.paf"
+    paf_path.write_text(
+        "contigA\t20000\t0\t8000\t+\tchr1A\t50000\t0\t10000\t7960\t10000\t60\ttp:A:P\n"
+    )
+    ev = dnadis.parse_paf_chain_evidence_and_segments(
+        paf_gz_path=paf_path, contig_lengths={"contigA": 20000},
+        assign_minlen=100, assign_minmapq=20, assign_tp="P",
+        chain_q_gap=5000, chain_r_gap=5000, chain_diag_slop=5000,
+        assign_min_ident=0.0, assign_chain_topk=1, assign_chain_score="matches",
+        assign_chain_min_bp=100, assign_ref_score="topk",
+    )
+    assert ev.qr_best_chain_ident[("contigA", "chr1A")] == pytest.approx(0.796)
+    assert ev.qr_ident[("contigA", "chr1A")] == pytest.approx(0.796)
+
+
+def test_chain_identity_mixed_de_tags_falls_back():
+    """A chain with any block lacking de is measured by matches / aln_len."""
+    from dnadis.alignment.chain_parsing import _identity
+    assert _identity(80, 100, 99.0, 100, 0) == pytest.approx(0.99)
+    assert _identity(80, 100, 99.0, 100, 1) == pytest.approx(0.80)
+    assert _identity(80, 100, 0.0, 0, 0) == pytest.approx(0.80)
+    assert _identity(0, 0, 0.0, 0, 0) == 0.0
+
+
 def test_subgenome_cluster_scores_prefer_gap_compressed_identity():
     """Copies of differing divergence keep their order however fragmented they are."""
     from types import SimpleNamespace
@@ -1635,6 +1697,79 @@ def test_classify_chrom_fragment_vs_debris():
     # seq_identity_vs_ref is populated.
     assert by_name["frag_unique"].query_subgenome_grp == 1
     assert by_name["frag_unique"].seq_identity_vs_ref == pytest.approx(0.75)
+
+
+def _classify_fragments(fragments, synteny_mode, **kw):
+    """Classify one 10 Mb chr1A anchor plus 1 Mb fragments.
+
+    *fragments* maps name -> (ref_start, chain identity); fragments starting
+    inside 0-9 Mb lie within the anchor's footprint.
+    """
+    from dnadis.classification.classifier import classify_all_contigs
+
+    query_lengths = {"anchor": 10_000_000}
+    best_ref = {"anchor": "chr1A"}
+    macro_rows = [_make_macro_row("anchor", "chr1A", "+", 0, 10_000_000, 9_000_000, 0, 10_000_000)]
+    ident = {("anchor", "chr1A"): 0.90}
+    span = {("anchor", "chr1A"): 10_000_000}
+    for i, (name, (rs, frag_ident)) in enumerate(fragments.items()):
+        # Distinct lengths keep the longest-first order stable
+        query_lengths[name] = 1_000_000 - i
+        best_ref[name] = "chr1A"
+        macro_rows.append(_make_macro_row(name, "chr1A", "+", 0, 1_000_000, 900_000, rs, rs + 1_000_000))
+        ident[(name, "chr1A")] = frag_ident
+        span[(name, "chr1A")] = 1_000_000
+    ev = _minimal_chain_evidence(macro_rows, ident, span)
+    classifications = classify_all_contigs(
+        query_fasta=Path("/nonexistent.fa"), query_lengths=query_lengths,
+        best_ref=best_ref, chr_like_minlen=5_000_000, ev=ev, ref_gene_counts={},
+        chrC_contig=None, chrM_contig=None, organelle_debris=set(),
+        rdna_contigs=set(), cobionts={}, chromosome_debris=set(),
+        other_debris=set(), add_subgenome_suffix=None,
+        ref_lengths={"chr1A": 40_000_000}, synteny_mode=synteny_mode, **kw,
+    )
+    return {c.original_name: c for c in classifications}
+
+
+def test_nucleotide_fragment_cutoffs_read_gap_compressed_identity():
+    """Nucleotide mode: contained fragments become chrom_debris only at >= 0.98
+    gap-compressed identity (whole chromosomes reach 0.84-0.96 against a
+    sister-species reference); fragment confidence drops below 0.85 and 0.80."""
+    by = _classify_fragments({
+        "homeolog": (1_000_000, 0.95),    # contained, other copy -> fragment
+        "copy": (3_000_000, 0.99),        # contained, same genotype -> debris
+        "copy_exact": (5_000_000, 0.997),  # -> debris, high confidence
+        "uniq_high": (12_000_000, 0.87),
+        "uniq_medium": (15_000_000, 0.82),
+        "uniq_low": (18_000_000, 0.78),
+    }, "nucleotide")
+    assert by["homeolog"].classification == "chrom_fragment"
+    assert by["homeolog"].classification_confidence == "high"
+    assert by["copy"].classification == "chrom_debris"
+    assert by["copy"].classification_confidence == "medium"
+    assert by["copy_exact"].classification == "chrom_debris"
+    assert by["copy_exact"].classification_confidence == "high"
+    assert by["uniq_high"].classification_confidence == "high"
+    assert by["uniq_medium"].classification_confidence == "medium"
+    assert by["uniq_low"].classification_confidence == "low"
+
+
+def test_protein_fragment_cutoffs_keep_amino_acid_values():
+    """Protein mode keeps 0.90 (floor) and 0.8 / 0.5 (confidence)."""
+    by = _classify_fragments({
+        "copy": (1_000_000, 0.92),
+        "uniq_medium": (12_000_000, 0.75),
+        "uniq_low": (15_000_000, 0.45),
+    }, "protein")
+    assert by["copy"].classification == "chrom_debris"
+    assert by["uniq_medium"].classification_confidence == "medium"
+    assert by["uniq_low"].classification_confidence == "low"
+
+
+def test_explicit_fragment_floor_overrides_mode_default():
+    by = _classify_fragments({"homeolog": (1_000_000, 0.95)}, "nucleotide",
+                             fragment_debris_min_identity=0.90)
+    assert by["homeolog"].classification == "chrom_debris"
 
 
 def test_classify_rdna_keeps_synteny_assignment():
@@ -3692,3 +3827,14 @@ def test_load_config_reads_legacy_full_length_section(tmp_path):
     assert flat["chr_scale_ref_coverage"] == 0.6
     assert flat["telomere_min_bp"] == 150
 
+
+
+def test_fragment_debris_min_identity_defaults_by_mode():
+    from dnadis.classification.classifier import fragment_debris_min_identity_for
+    # Gap-compressed nucleotide identity: a floor above the band whole
+    # chromosomes reach against a sister-species reference.
+    assert fragment_debris_min_identity_for("nucleotide") == 0.98
+    assert fragment_debris_min_identity_for("protein") == 0.90
+    # An explicit value wins; a config template's empty value is unset.
+    assert fragment_debris_min_identity_for("nucleotide", 0.95) == 0.95
+    assert fragment_debris_min_identity_for("nucleotide", "") == 0.98

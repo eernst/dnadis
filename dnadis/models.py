@@ -61,6 +61,8 @@ class Block:
     mapq: int
     strand: str
     gene_id: Optional[str] = None
+    # minimap2 gap-compressed divergence (de tag); None for miniprot hits
+    de: Optional[float] = None
 
 
 @dataclass
@@ -73,6 +75,11 @@ class Chain:
     matches_sum: int
     alnlen_sum: int
     gene_ids: Set[str]
+    # Sum of aligned query bp × (1 - de) over the chain's blocks, the bp behind
+    # it, and the number of blocks without a de tag
+    gc_ident_sum: float = 0.0
+    gc_bp: int = 0
+    n_no_de: int = 0
 
 
 @dataclass
@@ -137,8 +144,12 @@ class ChainEvidenceResult:
     chain_summary_rows: List[Tuple]
     # Reference span coverage (extent-based, robust to divergence)
     qr_ref_span_bp: Dict[Tuple[str, str], int] = None  # (contig, ref_id) -> reference span bp
-    # Best chain identity per (contig, ref_id) for subgenome inference
+    # Identity of the highest-weight chain per (contig, ref_id): gap-compressed
+    # (1 - de, weighted by aligned query bp) when every block carries a de tag
+    # (minimap2 nucleotide mode), else matches / aln_len (miniprot)
     qr_best_chain_ident: Dict[Tuple[str, str], float] = None  # (contig, ref_id) -> identity
+    # Identity over all kept chains per (contig, ref_id), measured the same way
+    qr_ident: Dict[Tuple[str, str], float] = None
     # Gap-compressed identity (1 - de) per (contig, ref_id), weighted by aligned query bp over
     # all kept alignments; None when the PAF carries no de tags (e.g. miniprot)
     qr_gc_ident: Dict[Tuple[str, str], float] = None

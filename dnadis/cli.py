@@ -1739,6 +1739,7 @@ def run_assembly(
         qr_union_bp=ev.qr_union_bp,
         qr_matches=ev.qr_matches,
         qr_alnlen=ev.qr_alnlen,
+        qr_ident=ev.qr_ident,
         qr_gene_count=ev.qr_gene_count,
         best_ref=best_ref,
         best_score=best_score,
@@ -2410,7 +2411,7 @@ def main():
     )
     block_thresh.add_argument(
         "--assign-min-ident", type=float, default=0.0,
-        help="Min identity proxy (matches/aln_len) [0.0]",
+        help="Min chain identity (gap-compressed in nucleotide mode, matches/aln_len in protein mode) [0.0]",
     )
     block_thresh.add_argument(
         "--assign-tp", choices=["P", "PI", "ALL"], default="PI",
@@ -2589,10 +2590,11 @@ def main():
         help="Min gap-compressed identity (primary alignments) vs assembled chromosomes [0.98]",
     )
     chr_debris_thresh.add_argument(
-        "--fragment-debris-min-identity", type=float, default=0.90,
-        help="Min chain identity (matches/aln_len) vs the reference for a sub-chromosome-length "
-             "contig whose reference footprint lies within a longer placed contig's to become "
-             "chrom_debris instead of chrom_fragment [0.90]",
+        "--fragment-debris-min-identity", type=float, default=None,
+        help="Min chain identity vs the reference for a sub-chromosome-length contig whose "
+             "reference footprint lies within a longer placed contig's to become chrom_debris "
+             "instead of chrom_fragment [0.98 gap-compressed in nucleotide mode, "
+             "0.90 amino-acid in protein mode]",
     )
 
     # =========================================================================
@@ -3010,6 +3012,22 @@ def main():
             "used, so a floor carried over from them admits more contigs. The fragment "
             "containment rule now has its own --fragment-debris-min-identity."
         )
+    if args.synteny_mode == "nucleotide":
+        from dnadis.classification.classifier import (
+            FRAGMENT_DEBRIS_MIN_IDENTITY, fragment_debris_min_identity_for,
+        )
+        frag_floor = fragment_debris_min_identity_for(
+            "nucleotide", args.fragment_debris_min_identity)
+        if frag_floor < FRAGMENT_DEBRIS_MIN_IDENTITY["nucleotide"]:
+            # Config files written by --dump-config before chain identity was
+            # gap-compressed pin the old 0.90 matches / aln_len floor.
+            logger.warning(
+                f"--fragment-debris-min-identity {frag_floor} is below the nucleotide-mode "
+                f"default {FRAGMENT_DEBRIS_MIN_IDENTITY['nucleotide']}: chain identity is "
+                "gap-compressed, which is higher than the matches / aln_len identity older "
+                "versions used, so a floor carried over from them moves contained fragments "
+                "of another homeolog or haplotype to chrom_debris."
+            )
 
     # Wall-clock tracking: monotonic for the elapsed measurement (immune to
     # system clock adjustments), datetime for the human-readable start stamp.
