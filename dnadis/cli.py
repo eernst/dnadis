@@ -1409,8 +1409,14 @@ def _run_assembly_phases(
         if depth_stats:
             logger.done(f"Depth analysis complete for {len(depth_stats)} contigs")
 
-    # GC for deviations (and the assembly baseline) leaves rDNA arrays out
+    # GC for deviations (and the assembly baseline) leaves rDNA arrays out.
+    # The unit range is read only with hits: with --skip-rdna it was never
+    # validated (rdna_setup_error()).
     from dnadis.detection.rdna import rdna_period_bounds
+    rdna_max_gap = (
+        rdna_period_bounds(ref_ctx.rdna_ref, getattr(args, "rdna_unit_range", None))[1]
+        if rdna_hit_intervals else 0
+    )
     qry_gc_ex_rdna, asm_gc_mean, asm_gc_std = _gc_without_rdna_arrays(
         qry=qry,
         qry_gc=qry_gc,
@@ -1421,7 +1427,7 @@ def _run_assembly_phases(
         contigs={c for c, r in best_ref.items() if r}
         | {c for c, n in qry_lengths.items() if n >= chr_like_minlen},
         chromosome_contigs=chromosome_contigs,
-        max_gap=rdna_period_bounds(ref_ctx.rdna_ref, getattr(args, "rdna_unit_range", None))[1],
+        max_gap=rdna_max_gap,
         fallback_mean=ref_gc_mean,
         fallback_std=ref_gc_std,
     )
@@ -1596,10 +1602,12 @@ def _run_assembly_phases(
                     "from an earlier run")
 
     # --- Phase 14: rDNA consensus building (optional) ---
-    # A contig rerouted to rDNA is compared to the assembly baseline, as rDNA
-    # contigs are in phase 12 (not to the reference, as chromosome fragments)
+    # A contig rerouted to rDNA is compared to the assembly baseline with its
+    # whole-contig GC, as rDNA contigs are in phase 12 (not to the reference,
+    # as chromosome fragments).  Its seed spans may cover under half of it and
+    # be masked in qry_gc_ex_rdna, which would leave only its flank.
     def _rdna_gc_deviation(contig: str) -> Optional[float]:
-        return gc_deviation(qry_gc_ex_rdna.get(contig, qry_gc.get(contig)), asm_gc_mean, asm_gc_std)
+        return gc_deviation(qry_gc.get(contig), asm_gc_mean, asm_gc_std)
 
     rdna_consensus_obj = None
     rdna_loci = []

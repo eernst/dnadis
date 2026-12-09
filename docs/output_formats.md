@@ -107,7 +107,7 @@ These columns provide the underlying evidence used to determine classification c
 | Column | Type | Description |
 |--------|------|-------------|
 | `gc_content` | float | GC content of contig (0.0-1.0) |
-| `gc_deviation` | float | How many standard deviations the contig GC differs from baseline (reference GC for `chrom_assigned` and `chrom_fragment`, assembly chromosome GC for others, including chromosome fragments rerouted to `rDNA`). It is computed with the contig's rDNA array spans left out (see [Classification Confidence](#classification-confidence)), so it can differ from what `gc_content` (whole contig) gives |
+| `gc_deviation` | float | How many standard deviations the contig GC differs from baseline (reference GC for `chrom_assigned` and `chrom_fragment`, assembly chromosome GC for others, including chromosome fragments rerouted to `rDNA`). For a contig with a reference assignment or of chromosome length it is computed with the contig's rDNA array spans left out (see [Classification Confidence](#classification-confidence)), so it can differ from what `gc_content` (whole contig) gives; `rDNA` contigs use whole-contig GC |
 | `synteny_score` | float | Synteny evidence strength (0.0-1.0); based on gene proportion |
 | `collinearity_score` | float | Fraction of aligned bp that maintains reference coordinate order (0.0-1.0). High values (>0.9) indicate well-ordered synteny; low values (<0.5) suggest rearrangements, chimeras, or misassembly. Only populated for `chrom_assigned` contigs with ≥2 chains. |
 | `cobiont_score` | float | Cobiont evidence strength (0.0-1.0); normalized centrifuger score |

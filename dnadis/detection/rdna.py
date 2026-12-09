@@ -235,6 +235,15 @@ def detect_rdna_contigs(
                 query_matches[qseqid] += matches
                 query_alnlen[qseqid] += aln_length
 
+    # max_hsps is per contig (one subject); a contig at the cap may have
+    # more of its array unaligned, which leaves its span and GC mask short.
+    for qseqid, intervals in sorted(query_intervals.items()):
+        if len(intervals) >= RDNA_SEED_MAX_HSPS:
+            logger.warning(
+                f"{qseqid}: rDNA seed BLAST reached its cap of {RDNA_SEED_MAX_HSPS:,} hits; "
+                "its rDNA array spans (and the GC left out for them) may be incomplete"
+            )
+
     rdna_contigs: Set[str] = set()
     rdna_hits: Dict[str, RdnaHit] = {}
 

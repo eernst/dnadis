@@ -1693,7 +1693,8 @@ def build_rdna_consensus(
         return None, [], []
 
     logger.info(f"Consensus: {len(consensus_seq)} bp, method={method}, "
-                f"{n_copies} copies extracted, {n_clustered} in cluster")
+                f"{n_copies} copies extracted, {n_clustered} of "
+                f"{min(n_copies, MAX_CLUSTER_COPIES)} clustered in the largest cluster")
 
     # Step 3: Sub-feature annotation using Infernal/Rfam
     logger.step("rDNA consensus: Step 3 - Annotate sub-features")

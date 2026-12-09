@@ -4075,3 +4075,84 @@ def test_blast_adopts_unrecorded_output_unless_told_not_to(tmp_path, monkeypatch
     with pytest.raises(RuntimeError, match="blastn executable not found"):
         blast.run_blastn_megablast(q, [str(tmp_path / "db")], out, threads=1,
                                    max_hsps=50000, reuse_unrecorded=False)
+
+
+def test_failed_blastn_leaves_no_output(tmp_path, monkeypatch):
+    """A blastn run that fails partway leaves no output (or options record)
+    for the next run to reuse: it writes to <output>.tmp, renamed on success."""
+    import dnadis.detection.blast as blast
+
+    def failing_call(cmd, **kw):
+        Path(cmd[cmd.index("-out") + 1]).write_text("half of the hits\n")
+        return 1
+
+    monkeypatch.setattr(blast, "have_exe", lambda exe: True)
+    monkeypatch.setattr(blast.subprocess, "call", failing_call)
+    q = tmp_path / "q.fa"
+    q.write_text(">a\nACGT\n")
+    out = tmp_path / "out.txt"
+    with pytest.raises(RuntimeError, match="blastn failed"):
+        blast.run_blastn_megablast(q, [str(tmp_path / "db")], out, threads=1)
+    assert not out.exists()
+    assert not Path(f"{out}.args").exists()
+    assert not Path(f"{out}.tmp").exists()
+
+
+def test_makeblastdb_rebuilds_unfinished_build(tmp_path, monkeypatch):
+    """Database files left by a makeblastdb run that was killed (the
+    <db>.building marker is still there) are rebuilt, not adopted."""
+    import dnadis.detection.blast as blast
+
+    built = []
+
+    def fake_call(cmd, **kw):
+        built.append(cmd)
+        Path(cmd[cmd.index("-out") + 1] + ".nsq").write_text("db")
+        return 0
+
+    monkeypatch.setattr(blast, "have_exe", lambda exe: True)
+    monkeypatch.setattr(blast.subprocess, "call", fake_call)
+    fa = tmp_path / "a.fa"
+    fa.write_text(">a\nACGT\n")
+    db = tmp_path / "db"
+
+    # A killed build: partial files and the marker, no source record
+    Path(f"{db}.nsq").write_text("partial")
+    Path(f"{db}.building").write_text("x\n")
+    blast.run_makeblastdb(fa, db)
+    assert len(built) == 1
+    assert not Path(f"{db}.building").exists() and Path(f"{db}.source").exists()
+
+    blast.run_makeblastdb(fa, db)
+    assert len(built) == 1  # finished build: reused
+
+
+def test_rdna_seed_blast_warns_at_hsp_cap(tmp_path, monkeypatch):
+    """A contig whose seed hits reach the max_hsps cap is reported, since
+    its array span (and GC mask) may be cut short."""
+    import dnadis.detection.rdna as rdna
+
+    warned = []
+    monkeypatch.setattr(rdna.logger, "warning", lambda msg, *a, **k: warned.append(msg))
+    monkeypatch.setattr(rdna, "RDNA_SEED_MAX_HSPS", 3)
+    monkeypatch.setattr(rdna, "run_makeblastdb", lambda *a, **k: None)
+
+    def fake_blast(query_fasta, db_paths, output_path, **kw):
+        rows = [("capped", i * 100 + 1, i * 100 + 90) for i in range(3)] + [("fine", 1, 90)]
+        output_path.write_text("".join(
+            f"{q}\tref\t99.0\t90\t0\t0\t{s}\t{e}\t1\t90\t0\t100\n" for q, s, e in rows))
+
+    monkeypatch.setattr(rdna, "run_blastn_megablast", fake_blast)
+    ref = tmp_path / "ref.fa"
+    ref.write_text(">ref\nACGT\n")
+    (tmp_path / "rdna").mkdir()
+    rdna.detect_rdna_contigs(
+        query_fasta=tmp_path / "q.fa",
+        query_lengths={"capped": 1000, "fine": 1000},
+        rdna_ref=ref,
+        work_dir=tmp_path / "rdna",
+        threads=1,
+        min_coverage=0.5,
+        exclude_contigs=set(),
+    )
+    assert len(warned) == 1 and warned[0].startswith("capped:")

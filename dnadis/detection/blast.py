@@ -31,11 +31,13 @@ def run_makeblastdb(
     size, so pointing the same database at another FASTA (``--rdna-ref human``
     after ``arabidopsis``) rebuilds it even when that FASTA is older.  A
     database from before the record existed is adopted when newer than its
-    input.
+    input.  ``<db>.building`` exists while makeblastdb runs, so a build that
+    was killed or failed is never reused.
     """
     st = fasta_path.stat()
     source = f"{fasta_path.resolve()}\t{st.st_size}"
     source_path = Path(f"{db_path}.source")
+    building_path = Path(f"{db_path}.building")
 
     # Check if database already exists and is newer than input FASTA
     db_files = list(db_path.parent.glob(f"{db_path.name}.n*"))
@@ -43,12 +45,15 @@ def run_makeblastdb(
         input_mtime = st.st_mtime
         oldest_db = min(f.stat().st_mtime for f in db_files)
         recorded = source_path.read_text().strip() if source_path.exists() else None
-        if oldest_db >= input_mtime and recorded in (None, source):
+        unfinished = building_path.exists()
+        if oldest_db >= input_mtime and recorded in (None, source) and not unfinished:
             logger.info(f"BLAST database exists, reusing: {db_path}")
             if recorded is None:
                 source_path.write_text(source + "\n")
             return
-        if recorded not in (None, source):
+        if unfinished:
+            logger.info(f"BLAST database build did not finish; rebuilding: {db_path}")
+        elif recorded not in (None, source):
             logger.info(f"BLAST database was built from another FASTA; rebuilding: {db_path}")
         else:
             logger.info(f"Input FASTA newer than BLAST database; rebuilding: {db_path}")
@@ -68,6 +73,7 @@ def run_makeblastdb(
     ]
 
     logger.info(f"Creating BLAST database: {db_path}")
+    building_path.write_text(source + "\n")
 
     if err_path:
         err_path.parent.mkdir(parents=True, exist_ok=True)
@@ -79,6 +85,7 @@ def run_makeblastdb(
     if ret != 0:
         raise RuntimeError(f"makeblastdb failed with return code {ret}")
     source_path.write_text(source + "\n")
+    building_path.unlink()
 
 
 def run_blastn_megablast(
@@ -139,6 +146,10 @@ def run_blastn_megablast(
     if not have_exe("blastn"):
         raise RuntimeError("blastn executable not found in PATH")
 
+    # blastn writes to a temporary file, renamed only on success, so a run
+    # that is killed or fails never leaves a partial output to be reused.
+    tmp_path = Path(f"{output_path}.tmp")
+
     # Join database paths with spaces
     db_str = " ".join(db_paths)
 
@@ -158,7 +169,7 @@ def run_blastn_megablast(
         "-max_hsps", str(max_hsps),
         "-max_target_seqs", str(max_target_seqs),
         "-outfmt", "6 std staxids",
-        "-out", str(output_path),
+        "-out", str(tmp_path),
     ]
 
     # Add taxid restriction if provided
@@ -195,7 +206,12 @@ def run_blastn_megablast(
             ret = subprocess.call(cmd, stderr=subprocess.DEVNULL)
 
     if ret != 0:
+        tmp_path.unlink(missing_ok=True)
         raise RuntimeError(f"blastn failed with return code {ret}")
+    if tmp_path.exists():
+        tmp_path.replace(output_path)
+    else:  # no output file: no hits
+        output_path.write_text("")
     args_path.write_text(opts + "\n")
 
 

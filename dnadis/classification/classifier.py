@@ -1719,7 +1719,8 @@ def classify_all_contigs(
     - GC deviation baselines:
       - chrom_assigned, chrom_fragment: compared to reference nuclear GC
       - other categories: compared to assembly chromosome GC
-      - both leave the contig's rDNA array spans out (query_gc_ex_rdna)
+      - both leave the contig's rDNA array spans out (query_gc_ex_rdna),
+        except for rDNA contigs, which keep whole-contig GC
     - Coverage: Alignment coverage fraction (0.0-1.0)
     - Identity: Alignment identity (0.0-1.0)
 
@@ -2025,7 +2026,9 @@ def classify_all_contigs(
     # rDNA: Confidence based on coverage and identity
     for contig in rdna_contigs:
         if contig not in classified_contigs:
-            gc_dev = _gc_deviation_vs_asm(contig)  # Use assembly chromosome GC baseline
+            # Assembly chromosome GC baseline, with whole-contig GC: leaving
+            # the arrays out of an rDNA contig would leave only its flank.
+            gc_dev = gc_deviation(_get_gc(contig), asm_gc_mean, asm_gc_std)
             hit = rdna_hits.get(contig) if rdna_hits else None
             # High confidence if coverage >= 80% and identity >= 95%
             # Medium confidence if coverage >= 50% (our threshold)
