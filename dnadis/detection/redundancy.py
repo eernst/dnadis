@@ -42,8 +42,9 @@ _WINDOW_FACTOR = 1.5
 _WINDOW_PAD = 20_000
 
 # is_own_assembly_copy() thresholds.  The haplotig arm rests on depth: both
-# copies at <= 0.75 of the chromosomal depth (midway between one and two
-# haplotypes).  Its default identity floor only excludes unrelated sequence;
+# copies at <= 0.75 of the depth of the chromosome contig the copy matches
+# (midway between one and two haplotypes), or of single-copy depth when that
+# contig is lower or its depth unknown.  Its default identity floor only excludes unrelated sequence;
 # asm20 rarely aligns half a contig collinearly below it, and haplotypes of a
 # heterozygous hybrid can differ by 4-8%.  Single-copy loci that are not
 # haplotypes of each other (X/Y gametologs in the heterogametic sex, paralogs
@@ -150,6 +151,7 @@ def is_own_assembly_copy(
     depth_ratio: Optional[float],
     target_depth_ratio: Optional[float],
     haplotig_min_identity: float = HAPLOTIG_MIN_IDENTITY,
+    host_depth_ratio: Optional[float] = None,
 ) -> bool:
     """True when a contig is a second copy of sequence in its assembly's
     chromosome-length contigs.
@@ -157,21 +159,27 @@ def is_own_assembly_copy(
     The contig must be covered at least ``REDUNDANT_MIN_COV`` by one window of
     a chromosome-length contig.  It is then a copy when the two are
     near-identical (reads cannot tell them apart), or when both it and the
-    matched region sit at about half the chromosomal depth (two haplotypes of
-    one locus, which can differ by several percent) at no less than
-    *haplotig_min_identity*.  A homeologous region of a polyploid aligns at
-    similar identity but at full depth, so it is kept.  Without depth only
-    near-identical copies are called.
+    matched region sit at about half the depth of the matched chromosome
+    contig (two haplotypes of one locus, which can differ by several percent)
+    at no less than *haplotig_min_identity*.  A homeologous region of a
+    polyploid aligns at similar identity but at full depth, so it is kept.
+    Without depth only near-identical copies are called.
+
+    Depth ratios are over single-copy depth.  *host_depth_ratio* is the
+    matched chromosome contig's ``depth_ratio``: where the assembler kept one
+    of two copies of a chromosome, that contig is at ~2x, and where it did
+    assemble the two apart, both sit at ~1x, half its depth.  Below 1 or
+    unknown, single-copy depth is used.
     """
     if cov is None or identity is None or cov < REDUNDANT_MIN_COV:
         return False
     if identity >= DUPLICATE_MIN_IDENTITY:
         return True
+    limit = HAPLOTIG_MAX_DEPTH_RATIO * max(1.0, host_depth_ratio or 1.0)
     return (
         identity >= haplotig_min_identity
-        and depth_ratio is not None and depth_ratio <= HAPLOTIG_MAX_DEPTH_RATIO
-        and target_depth_ratio is not None
-        and target_depth_ratio <= HAPLOTIG_MAX_DEPTH_RATIO
+        and depth_ratio is not None and depth_ratio <= limit
+        and target_depth_ratio is not None and target_depth_ratio <= limit
     )
 
 

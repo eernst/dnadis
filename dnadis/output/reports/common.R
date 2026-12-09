@@ -364,7 +364,7 @@ merge_intervals_bp <- function(starts, ends) {
 # Returns a tibble with one row per reference chromosome:
 #   ref_id, chrom_id, subgenome, ref_len, n_contigs, n_anchor, n_frag,
 #   n_copies, assembled_bp, union_bp, coverage (0-1), both_telo (logical),
-#   n_gaps, state.
+#   n_gaps, n_collapsed, state.
 # state in: T2T, gapped, single, split, fragments_only, absent.
 #
 # n_anchor counts chrom_assigned contigs (substantial, gate-passing chromosome
@@ -380,6 +380,9 @@ merge_intervals_bp <- function(starts, ends) {
 # the reference) are left out unless no anchor has one; then they are taken as
 # one copy.  both_telo: at least one anchor has telomeres at both ends.
 # n_gaps: scaffold gaps (N runs) summed over the anchors.
+# n_collapsed: copies with at least half their length (collapsed_bp, bp at
+# >= 1.5x single-copy read depth) collapsed: each holds two or more copies of
+# the chromosome assembled as one.  0 without read depth.
 # Mirrors comparison.py:_chrom_contiguity_state; tests/test_report_templates.py
 # checks that the two agree.
 compute_chrom_contiguity <- function(summary_df, ref_lengths, macro_df = NULL,
@@ -387,13 +390,14 @@ compute_chrom_contiguity <- function(summary_df, ref_lengths, macro_df = NULL,
   yn <- function(x) !is.na(x) & x == "yes"
   require_columns(summary_df, c("classification", "assigned_ref_id", "length",
                                 "ref_copy", "ref_piece", "has_5p_telomere",
-                                "has_3p_telomere", "n_gaps"),
+                                "has_3p_telomere", "n_gaps", "collapsed_bp"),
                   "contig_summary.tsv")
 
   chrom_contigs <- summary_df %>%
     filter(classification %in% c("chrom_assigned", "chrom_fragment"),
            !is.na(assigned_ref_id), nzchar(assigned_ref_id)) %>%
-    mutate(n_gaps = coalesce(as.integer(n_gaps), 0L))
+    mutate(n_gaps = coalesce(as.integer(n_gaps), 0L),
+           collapsed_bp = coalesce(as.numeric(collapsed_bp), 0))
 
   # Union coverage per ref_id from macro-block reference intervals, restricted
   # to each chromosomal contig's own assigned reference.
@@ -433,6 +437,8 @@ compute_chrom_contiguity <- function(summary_df, ref_lengths, macro_df = NULL,
       telo     = (n() == 1 & yn(has_5p_telomere[1]) & yn(has_3p_telomere[1])) |
                  fission,
       gaps     = sum(n_gaps),
+      # Mirrors copy_number.COLLAPSED_COPY_FRAC
+      collapsed = sum(length) > 0 & sum(collapsed_bp) >= 0.5 * sum(length),
       .groups  = "drop"
     ) %>%
     mutate(copy_rank = dplyr::case_when(n_pieces > 1 & !fission ~ 4L,
@@ -440,7 +446,8 @@ compute_chrom_contiguity <- function(summary_df, ref_lengths, macro_df = NULL,
                                         telo ~ 2L,
                                         TRUE ~ 3L)) %>%
     group_by(ref_id) %>%
-    summarise(n_copies = n(), copy_rank = max(copy_rank), .groups = "drop")
+    summarise(n_copies = n(), copy_rank = max(copy_rank),
+              n_collapsed = sum(collapsed), .groups = "drop")
 
   # Reference chromosomes to display: any with an assigned contig, plus
   # chromosome-scale references with none (absent), excluding small scaffolds.
@@ -456,6 +463,7 @@ compute_chrom_contiguity <- function(summary_df, ref_lengths, macro_df = NULL,
       n_anchor     = coalesce(n_anchor, 0L),
       n_frag       = coalesce(n_frag, 0L),
       n_copies     = coalesce(n_copies, 0L),
+      n_collapsed  = coalesce(n_collapsed, 0L),
       assembled_bp = coalesce(assembled_bp, 0),
       both_telo    = coalesce(both_telo, FALSE),
       n_gaps       = coalesce(n_gaps, 0L),

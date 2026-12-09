@@ -10,6 +10,8 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from dnadis.analysis.copy_number import copy_groups as _copy_groups
+from dnadis.analysis.copy_number import n_collapsed_copies as _n_collapsed_copies
 from dnadis.utils.reference_utils import is_nuclear_chromosome
 from dnadis.models import (
     AssemblyResult,
@@ -55,10 +57,7 @@ def _chrom_contiguity_state(
     """
     if not anchors:
         return ("fragments_only" if n_fragment > 0 else "absent"), 0
-    copies: Dict[Optional[int], List[ContigClassification]] = defaultdict(list)
-    placed = [c for c in anchors if c.ref_copy is not None]
-    for c in placed or anchors:
-        copies[c.ref_copy].append(c)
+    copies = _copy_groups(anchors)
     order = {s: i for i, s in enumerate(CHROM_STATE_LEVELS)}
     state = "T2T"
     for members in copies.values():
@@ -142,6 +141,7 @@ def build_assembly_result(
     qry_gaps: Optional[Dict[str, List[Tuple[int, int]]]] = None,
     organelle_ref_cov: Optional[Dict[str, float]] = None,
     organelle_ref_name: Optional[Dict[str, str]] = None,
+    single_copy_depth: Optional[float] = None,
 ) -> AssemblyResult:
     """Build an AssemblyResult summarizing one assembly's analysis.
 
@@ -160,6 +160,8 @@ def build_assembly_result(
             contig or partial set (OrganelleCalls.set_ref_coverage).
         organelle_ref_name: Organelle -> reference of that call, e.g. chrC_A
             (OrganelleCalls.ref_name).
+        single_copy_depth: Read depth of one copy
+            (copy_number.annotate_copy_number); None without read depth.
         rdna_arrays: List of detected rDNA arrays.
         depth_stats: Dict mapping contig name -> DepthStats.
         chimera_primary_frac: Primary fraction threshold for chimera detection.
@@ -310,6 +312,13 @@ def build_assembly_result(
         if chrom_depths:
             mean_chrom_depth = sum(chrom_depths) / len(chrom_depths)
 
+    # Chromosome-set bp at collapsed depth (None without read depth)
+    chrom_set = [c for c in classifications
+                 if c.classification in ("chrom_assigned", "chrom_fragment")]
+    collapsed_total: Optional[int] = None
+    if any(c.collapsed_bp is not None for c in chrom_set):
+        collapsed_total = sum(c.collapsed_bp or 0 for c in chrom_set)
+
     # --- Per-reference-chromosome detail ---
     chrom_ref_coverage: Dict[str, ChromRefSummary] = {}
     # Group chrom_assigned by assigned_ref_id (drives the Overview pill heatmap:
@@ -367,6 +376,7 @@ def build_assembly_result(
             n_copies=n_copies,
             state=state,
             n_gaps=sum(c.n_gaps for c in contigs_for_ref),
+            n_collapsed=_n_collapsed_copies(contigs_for_ref) if contigs_for_ref else 0,
         )
 
     return AssemblyResult(
@@ -406,6 +416,8 @@ def build_assembly_result(
         chrC_ref_name=(organelle_ref_name or {}).get("chrC") if organelle_found["chrC"] != "no" else None,
         chrM_ref_name=(organelle_ref_name or {}).get("chrM") if organelle_found["chrM"] != "no" else None,
         mean_chrom_depth=mean_chrom_depth,
+        single_copy_depth=single_copy_depth,
+        collapsed_bp=collapsed_total,
         chrom_ref_coverage=chrom_ref_coverage,
         classifications=classifications,
         summary_tsv=summary_tsv,
@@ -463,6 +475,7 @@ def write_comparison_summary_tsv(
         "n_chr_single",
         "n_chr_split",
         "n_chr_multi_copy",
+        "n_chr_collapsed",
         "n_chr_with_fragments",
         "n_chr_fragments_only",
         "n_chr_absent",
@@ -493,6 +506,8 @@ def write_comparison_summary_tsv(
         "debris_bp",
         "unclassified_bp",
         "mean_chrom_depth",
+        "single_copy_depth",
+        "collapsed_bp",
         "compleasm_lineage",
         "compleasm_chrs_N",
         "compleasm_chrs_S",
@@ -529,12 +544,15 @@ def write_comparison_summary_tsv(
             state_counts = defaultdict(int)
             n_chr_with_fragments = 0
             n_chr_multi_copy = 0
+            n_chr_collapsed = 0
             for crs in r.chrom_ref_coverage.values():
                 state_counts[crs.state] += 1
                 if crs.n_fragment > 0:
                     n_chr_with_fragments += 1
                 if crs.n_copies > 1:
                     n_chr_multi_copy += 1
+                if crs.n_collapsed > 0:
+                    n_chr_collapsed += 1
 
             row = [
                 r.assembly_name,
@@ -559,6 +577,8 @@ def write_comparison_summary_tsv(
                 str(state_counts.get("single", 0)),
                 str(state_counts.get("split", 0)),
                 str(n_chr_multi_copy),
+                # Empty when collapse was not assessed (no window depths)
+                "" if r.collapsed_bp is None else str(n_chr_collapsed),
                 str(n_chr_with_fragments),
                 str(state_counts.get("fragments_only", 0)),
                 str(state_counts.get("absent", 0)),
@@ -589,6 +609,8 @@ def write_comparison_summary_tsv(
                 str(debris_bp),
                 str(unclassified_bp),
                 _fmt(r.mean_chrom_depth, ".2f"),
+                _fmt(r.single_copy_depth, ".2f"),
+                "" if r.collapsed_bp is None else str(r.collapsed_bp),
                 # Compleasm columns
                 r.compleasm_chrs.lineage if r.compleasm_chrs else "",
                 *(r.compleasm_chrs.tsv_fields() if r.compleasm_chrs else [""] * 6),
@@ -631,6 +653,7 @@ def write_chromosome_completeness_tsv(
         "n_copies",
         "state",
         "n_gaps",
+        "n_collapsed",
     ]
 
     def _fmt(val, fmt_str=".4f"):
@@ -662,6 +685,7 @@ def write_chromosome_completeness_tsv(
                         str(crs.n_copies),
                         crs.state,
                         str(crs.n_gaps),
+                        str(crs.n_collapsed),
                     ]
                 else:
                     row = [
@@ -677,6 +701,7 @@ def write_chromosome_completeness_tsv(
                         "0",
                         "0",
                         "absent",
+                        "0",
                         "0",
                     ]
                 fh.write("\t".join(row) + "\n")

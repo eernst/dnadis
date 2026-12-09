@@ -27,7 +27,7 @@ params:
   # Version of the TSV columns and values this template reads.  Bump it when
   # the template starts to need columns or values that older dnadis runs did
   # not write; refresh_reports.py then refuses to re-render older outputs.
-  output_schema: 5
+  output_schema: 6
 output:
   html_document:
     self_contained: __SELF_CONTAINED__
@@ -580,6 +580,7 @@ cat('<div class="note-box">No contigs were assigned to reference chromosomes, so
 ```{r contiguity_summary, eval=has_contiguity, results='asis'}
 n_with_frag <- sum(ct$n_frag > 0, na.rm = TRUE)
 n_multi_copy <- sum(ct$n_copies > 1, na.rm = TRUE)
+n_chr_collapsed <- sum(ct$n_collapsed > 0, na.rm = TRUE)
 cat(sprintf(
   paste0('<p class="section-intro">Across <b>%d</b> reference chromosomes: ',
          '<b>%d</b> T2T &middot; %s<b>%d</b> single-contig &middot; <b>%d</b> split &middot; ',
@@ -588,14 +589,18 @@ cat(sprintf(
          'and a chromosome is <b>split</b> when any copy is in two or more pieces. ',
          '<b>%d</b> chromosome(s) are assembled in more than one copy (&times;N). ',
          '<b>%d</b> chromosome(s) carry additional fragment contigs (+Nf). ',
-         'Chromosome fragment sequence: <b>%.1f Mb</b> (%.1f%% of chromosomal bp).</p>'),
+         'Chromosome fragment sequence: <b>%.1f Mb</b> (%.1f%% of chromosomal bp).%s</p>'),
   n_ref_total,
   state_counts[["T2T"]],
   if (state_counts[["gapped"]] > 0)
     sprintf('<b>%d</b> T2T with scaffold gaps &middot; ', state_counts[["gapped"]]) else "",
   state_counts[["single"]], state_counts[["split"]],
   state_counts[["fragments_only"]], state_counts[["absent"]],
-  n_multi_copy, n_with_frag, frag_bp_mb, frag_pct))
+  n_multi_copy, n_with_frag, frag_bp_mb, frag_pct,
+  if (n_chr_collapsed > 0)
+    sprintf(paste0(' <b>%d</b> chromosome(s) have a collapsed copy (+Nc): at least half of the copy ',
+                   'is at 1.5&times; single-copy read depth or more, which means two or more copies assembled as one ',
+                   '(or amplified sequence).'), n_chr_collapsed) else ""))
 ```
 
 ```{r contiguity_scatter, eval=has_contiguity, fig.width=10, fig.height=5.5}
@@ -609,6 +614,7 @@ sc_tt <- sc %>% mutate(tooltip = paste0(
   "\nUnion coverage: ", sprintf("%.1f%%", coverage * 100),
   "\nContigs: ", n_contigs, "  (", n_anchor, " assigned / ", n_frag, " fragment)",
   ifelse(n_copies > 1, paste0("\nCopies: ", n_copies), ""),
+  ifelse(n_collapsed > 0, paste0("\nCollapsed copies: ", n_collapsed), ""),
   ifelse(both_telo, "\nBoth telomeres", "")))
 
 sg_pal <- if (has_subgenomes) col_dark else c("G" = oi[5], "NA" = oi[5])
@@ -652,7 +658,8 @@ bar_df <- ct %>%
            n_contigs == 0 ~ "",
            TRUE ~ paste0(n_anchor,
                          ifelse(n_copies > 1, paste0(" (\u00d7", n_copies, ")"), ""),
-                         ifelse(n_frag > 0, paste0(" +", n_frag, "f"), ""))))
+                         ifelse(n_frag > 0, paste0(" +", n_frag, "f"), ""),
+                         ifelse(n_collapsed > 0, paste0(" +", n_collapsed, "c"), ""))))
 
 facet_var <- if (has_subgenomes) "subgenome_lab" else NULL
 
@@ -673,7 +680,8 @@ p_ct_bar <- ggplot(bar_df, aes(y = chrom_y)) +
         panel.grid.major.x = element_line(color = "grey92", linewidth = 0.3),
         legend.position = "bottom") +
   labs(title = paste0("Per-chromosome assembly state (", params$plot_suffix, ")"),
-       subtitle = "Bar = reference length; fill = union coverage; number = assigned contigs (\u00d7N = copies, +Nf = fragment contigs)",
+       subtitle = paste0("Bar = reference length; fill = union coverage; number = assigned contigs ",
+                         "(\u00d7N = copies, +Nf = fragment contigs, +Nc = collapsed copies)"),
        x = "Length (Mb)", y = NULL)
 
 girafe_styled(p_ct_bar, width_svg = 10, height_svg = 7)
@@ -689,6 +697,7 @@ tbl_df <- ct %>%
     `Assigned` = n_anchor,
     `Fragment` = n_frag,
     Copies = n_copies,
+    Collapsed = n_collapsed,
     Coverage = coverage,
     Telomeres = ifelse(both_telo, "both", ""),
     Gaps = n_gaps,
@@ -709,8 +718,10 @@ tbl_df %>%
     locations = cells_body(columns = State),
     fn = function(x) chrom_state_labels[x]
   ) %>%
-  cols_align(align = "right", columns = c(`Ref (Mb)`, Contigs, Assigned, Fragment, Copies, Coverage, Gaps)) %>%
+  cols_align(align = "right", columns = c(`Ref (Mb)`, Contigs, Assigned, Fragment, Copies,
+                                          Collapsed, Coverage, Gaps)) %>%
   { if (any(tbl_df$Gaps > 0)) . else cols_hide(., Gaps) } %>%
+  { if (any(tbl_df$Collapsed > 0)) . else cols_hide(., Collapsed) } %>%
   tab_spanner(label = "Query contigs", columns = c(Contigs, Assigned, Fragment))
 ```
 
@@ -1925,7 +1936,7 @@ depth_by_cat %>% select(all_of(sel)) %>% gt() %>% cols_label(.list = labels) %>%
 
 ```{r amplification_heading, eval=has_amp, results='asis'}
 cat('\n## Copy number / amplification\n')
-cat('<p class="section-intro"><b>Relative depth</b> is each contig\'s median read depth over the chromosomal baseline (median depth of chromosome-scale assigned chromosomes). ~1&times; is single-copy; values well above 1&times; indicate extra physical copies not represented in the assembly &mdash; amplification. This is the signal that separates an <b>amplified circular element</b> (an active eccDNA candidate) from an inert single-copy circle, and it flags collapsed tandem duplications. Contigs at &ge;1.5&times;, plus every circular element, are shown below.</p>')
+cat('<p class="section-intro"><b>Relative depth</b> is each contig\'s median read depth over single-copy depth (the lowest group of chromosome-scale assigned chromosome depths, so chromosomes assembled once set it even where other copies collapsed). ~1&times; is single-copy; values well above 1&times; indicate extra physical copies not represented in the assembly: amplification, or copies assembled as one. This is the signal that separates an <b>amplified circular element</b> (an active eccDNA candidate) from an inert single-copy circle, and it flags collapsed tandem duplications and collapsed chromosome copies (near 2&times;). Contigs at &ge;1.5&times;, plus every circular element, are shown below.</p>')
 ```
 
 ```{r amplification_plot, eval=has_amp, fig.width=10, fig.height=5}
@@ -1972,7 +1983,7 @@ if (nrow(amp_df) == 0) {
           legend.position = "right") +
     labs(title = paste0("Contig relative depth (copy-number signal, ", params$plot_suffix, ")"),
          subtitle = "Dashed line = single-copy (1x); shaded band = amplified (>=2x)",
-         x = "Relative depth (x chromosomal baseline)", y = NULL)
+         x = "Relative depth (x single-copy depth)", y = NULL)
   save_pdf(paste0(params$out_prefix, ".amplification.pdf"), p_amp,
            width = 7.2, height = max(2.2, nrow(amp_df) * 0.22 + 1.2))
   girafe_styled(p_amp, width_svg = 10, height_svg = max(2.6, nrow(amp_df) * 0.3 + 1.4))
