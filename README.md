@@ -380,7 +380,7 @@ Contigs that consist mostly of 45S rDNA are not scaffolded by default, even when
 conda install -n dnadis -c conda-forge executorlib pysqa h5py
 ```
 
-When `--cluster` is enabled, compute-intensive phases (synteny alignment, BLAST detection, debris detection, cobiont screening, read depth, compleasm) are submitted as individual SLURM jobs with per-job resource control. In multi-assembly mode, assemblies run concurrently with each submitting its own SLURM jobs. Without `--cluster`, all phases run locally.
+When `--cluster` is enabled, compute-intensive phases (synteny alignment, BLAST detection, debris detection, cobiont screening, reference homology of remaining contigs, read depth, compleasm) are submitted as individual SLURM jobs with per-job resource control. In multi-assembly mode, assemblies run concurrently with each submitting its own SLURM jobs. Without `--cluster`, all phases run locally.
 
 ## Output Files
 
@@ -525,7 +525,7 @@ Reference preparation runs first: read reference genome, compute GC statistics, 
 | 5 | **rDNA detection** — BLAST against rDNA reference; only non-chromosome contigs can become `rDNA`, but with the consensus step on every contig is searched, since chromosome-level assemblies carry their arrays on chromosomes (skip with `--skip-rdna`) |
 | 6 | **Chromosome debris detection** — high-coverage, high-identity matches to assembled chromosomes (minimap2) |
 | 7 | **Cobiont detection** — centrifuger taxonomic classification with two-gate filtering (score ≥1000, coverage ≥0.50; requires `--centrifuger-idx`) |
-| 8 | **Debris classification** — reference-based debris detection for remaining contigs |
+| 8 | **Debris classification** — reference-based debris detection for remaining contigs without a synteny assignment |
 | 9 | **Gene count statistics** — compute gene proportion metrics (if GFF3 provided) |
 | 10 | **Orientation determination** — determine strand for chromosome contigs based on synteny votes |
 | 11 | **Telomere detection** — scan contig ends for telomeric repeats; the reference sequence ends are scanned once during reference preparation (skip both with `--skip-telomeres`) |

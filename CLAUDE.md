@@ -195,7 +195,7 @@ dnadis/
    - **Gate-based assignment**: contigs must pass multiple criteria (min genes, segments, span) to be assigned
    - Orientation determination via synteny strand votes
    - Confidence level assignment (high/medium/low) based on multiple evidence factors
-   - Debris/unclassified handling for remaining contigs
+   - Debris/unclassified handling for remaining contigs (phase 8: minimap2 `asm20 -c` of the contigs left after phases 4–7 to the whole reference, submitted as a job like the other alignments; contigs with a `best_ref` are left out, since the decision tree makes them `chrom_fragment` or `chrom_debris` before it reads this evidence; `debris/debris_vs_ref.paf` is reused while `debris_vs_ref.paf.inputs` matches the query, the reference and the contig set)
 
 6. **Output Generation** (`output/`)
    - Classified FASTA files (chromosomes, organelles, rDNA, etc.)
@@ -252,7 +252,7 @@ The rDNA consensus module (`rdna_consensus.py`) uses internal "Step 1-4" numberi
 
 **TOML configuration**: `config.py` provides schema-based config file support. CLI arguments override config file values.
 
-**Distributed computing** (`--cluster`): Optional SLURM job submission via [executorlib](https://github.com/pyiron/executorlib). When `--cluster` is set, compute-intensive phases (synteny alignment, BLAST detection, debris detection, cobiont screening, read depth, compleasm) are submitted as individual SLURM jobs with per-job resource control. The coordinator process orchestrates submission and waits on futures. Two levels of parallelism: intra-assembly (independent phases like organelle + rDNA BLAST run as parallel SLURM jobs) and inter-assembly (multiple `run_assembly()` calls run concurrently via ThreadPoolExecutor, each submitting its own SLURM jobs). When `--cluster` is not set, `LocalExecutor` provides synchronous execution with zero overhead — behavior is identical to the non-distributed code path. If `--cluster` is set but executorlib (or its optional dependencies pysqa/h5py) is not installed, the tool exits with a clear error message and install instructions. Resource estimation (`resource_estimation.py`) sizes each job based on input file sizes and caps against `--max-threads-dist`, `--max-mem-dist`, `--max-time-dist`.
+**Distributed computing** (`--cluster`): Optional SLURM job submission via [executorlib](https://github.com/pyiron/executorlib). When `--cluster` is set, compute-intensive phases (synteny alignment, BLAST detection, debris detection, cobiont screening, reference homology of remaining contigs, read depth, compleasm) are submitted as individual SLURM jobs with per-job resource control. The coordinator process orchestrates submission and waits on futures. Two levels of parallelism: intra-assembly (independent phases like organelle + rDNA BLAST run as parallel SLURM jobs) and inter-assembly (multiple `run_assembly()` calls run concurrently via ThreadPoolExecutor, each submitting its own SLURM jobs). When `--cluster` is not set, `LocalExecutor` provides synchronous execution with zero overhead — behavior is identical to the non-distributed code path. If `--cluster` is set but executorlib (or its optional dependencies pysqa/h5py) is not installed, the tool exits with a clear error message and install instructions. Resource estimation (`resource_estimation.py`) sizes each job based on input file sizes and caps against `--max-threads-dist`, `--max-mem-dist`, `--max-time-dist`.
 
 ### Critical Security Notes
 
