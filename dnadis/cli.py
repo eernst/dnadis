@@ -20,7 +20,7 @@ Classification confidence is determined by multiple lines of evidence:
 
 Read depth analysis (optional):
 - Auto-detects read format (FASTQ, BAM, CRAM)
-- Downsamples to target coverage before alignment (optional, disabled by default)
+- Samples reads to a target coverage while streaming them to the mapper (optional, off by default)
 - Aligns with minimap2 using appropriate preset for read type
 - Computes depth statistics from read mappings (mean, median, std, breadth)
 

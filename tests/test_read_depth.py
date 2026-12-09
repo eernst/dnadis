@@ -262,6 +262,32 @@ def test_position_ordered_head_sample_is_redone(tmp_path):
     assert meta["sampling"] == "bernoulli"
     for c in lengths:
         assert got[c].breadth_1x > 0.95
+    # The bernoulli redo serves the next head request (no remapping).
+    regions = work / "depth.regions.bed.gz"
+    mtime = regions.stat().st_mtime_ns
+    calculate_depth_metrics(gz, asm, lengths, work, threads=4, target_coverage=10,
+                            sampling="head")
+    assert regions.stat().st_mtime_ns == mtime
+
+
+@_needs_tools
+def test_malformed_reads_fail_without_hanging(tmp_path):
+    import threading
+    asm, lengths, fq, _ = _synthetic(tmp_path)
+    lines = fq.read_text().splitlines(keepends=True)
+    lines[6] = "not-a-plus-line\n"  # second record's separator
+    bad = tmp_path / "bad.fq"
+    bad.write_text("".join(lines))
+    bad_gz = tmp_path / "bad.fq.gz"
+    with open(bad_gz, "wb") as out:
+        subprocess.run(["bgzip", "-c", str(bad)], stdout=out, check=True)
+    box = {}
+    t = threading.Thread(target=lambda: box.update(r=calculate_depth_metrics(
+        bad_gz, asm, lengths, tmp_path / "bad", threads=4, target_coverage=10)), daemon=True)
+    t.start()
+    t.join(180)
+    assert not t.is_alive(), "depth analysis hung on a sampler error"
+    assert box["r"] == {}
 
 
 def test_metadata_cache_rules(tmp_path):

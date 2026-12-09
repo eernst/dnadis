@@ -345,7 +345,7 @@ Tests are in `tests/` directory (7 test files, ~165 tests):
 **Optional command-line tools**:
 - minimap2/mm2plus - nucleotide synteny and read alignment
 - samtools - BAM/CRAM handling
-- mosdepth - depth from a BAM (`--depth-method bam`)
+- mosdepth - window depth from the sorted read BAM
 - isa-l (igzip) / pigz - optional faster decompression of non-BGZF gzipped reads
 - centrifuger - cobiont detection
 - infernal (cmscan) - structure-based rRNA annotation with Rfam models (rDNA consensus building; enabled by default, skip with --skip-rdna-consensus)

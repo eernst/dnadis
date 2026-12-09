@@ -613,7 +613,11 @@ def stream_map(
                         p_map.stdin.close()
                     except Exception:
                         pass
-                    if stats_box.get("stats") and stats_box["stats"].stopped_early:
+                    # Stop the source when the sampler did not read it to the
+                    # end (head target reached, or an error): otherwise it
+                    # blocks on a full pipe and p_src.wait() never returns.
+                    if "error" in stats_box or (
+                            stats_box.get("stats") and stats_box["stats"].stopped_early):
                         _stop(p_src)
 
             copier = threading.Thread(target=_copy, name="read-sampler", daemon=True)
@@ -770,11 +774,22 @@ def write_alignment_metadata(
     sampling: Optional[str] = None,
     sample_stats: Optional[SampleStats] = None,
     fast_chaining: bool = False,
+    requested_sampling: Optional[str] = None,
+    cached_sample: Optional[Dict[str, object]] = None,
 ) -> None:
-    """Write run metadata for cache validation (and sampling provenance)."""
+    """Write run metadata for cache validation (and sampling provenance).
+
+    ``requested_sampling``: the mode asked for when a head sample was redone
+    with bernoulli, so a later head request reuses the result.
+    ``cached_sample``: the ``sample`` record of a reused cached alignment.
+    """
     metadata = _run_settings(original_reads, assembly, reads_type, target_coverage,
                              sampling, window_size, fast_chaining)
-    metadata["downsampled"] = downsampled
+    if target_coverage and requested_sampling and requested_sampling != sampling:
+        metadata["requested_sampling"] = requested_sampling
+    metadata["downsampled"] = downsampled or cached_sample is not None
+    if cached_sample is not None and sample_stats is None:
+        metadata["sample"] = cached_sample
     if sample_stats is not None:
         metadata["sample"] = {
             "mode": sample_stats.mode,
@@ -807,7 +822,8 @@ def _metadata_matches(
             if key != "original_reads" and key != "assembly":
                 logger.info(f"{key} changed: cached={metadata.get(key)}, current={wanted[key]}")
             return False
-    if wanted["target_coverage"] and metadata.get("sampling") != wanted["sampling"]:
+    if wanted["target_coverage"] and wanted["sampling"] not in (
+            metadata.get("sampling"), metadata.get("requested_sampling")):
         return False
     if "map_args" in metadata and metadata["map_args"] != wanted["map_args"]:
         return False
@@ -989,6 +1005,10 @@ def calculate_depth_metrics(
             logger.info(f"Sampling to ~{target_coverage:g}X: {p.describe()}")
         return p
 
+    requested_sampling = sampling
+    used_sampling: Dict[str, Optional[str]] = {}
+    cached_sample: Dict[str, Dict[str, object]] = {}
+
     def _compute(plan: Optional[SamplePlan]):
         """Align and compute window depth; None on failure."""
         nonlocal bam_path
@@ -1005,6 +1025,14 @@ def calculate_depth_metrics(
         elif check_alignment_cache(bam_path, metadata_path, reads, assembly,
                                    reads_type, target_coverage, sampling, fast_chaining):
             logger.info(f"Reusing cached alignment: {bam_path}")
+            try:
+                cached = json.loads(metadata_path.read_text())
+                if cached.get("requested_sampling"):
+                    used_sampling["mode"] = cached.get("sampling")
+                if cached.get("sample"):
+                    cached_sample["record"] = cached["sample"]
+            except (OSError, json.JSONDecodeError):
+                pass
         else:
             if bam_path.exists():
                 bam_path.unlink()
@@ -1045,6 +1073,7 @@ def calculate_depth_metrics(
         if result is None:
             return {}
         stats, depth_stats = result
+    sampling = used_sampling.get("mode") or sampling
 
     if stats is not None:
         logger.info(f"Sampled {stats.reads_out:,} reads, {stats.bases_out / 1e9:.2f} Gb "
@@ -1055,7 +1084,8 @@ def calculate_depth_metrics(
             reads_type=reads_type, target_coverage=target_coverage,
             downsampled=stats is not None, window_size=window_size,
             sampling=sampling, sample_stats=stats,
-            fast_chaining=fast_chaining)
+            fast_chaining=fast_chaining, requested_sampling=requested_sampling,
+            cached_sample=cached_sample.get("record"))
     logger.info(f"Computed depth stats for {len(depth_stats)} contigs")
 
     if not keep_bam and not pre_aligned and bam_path.exists():
