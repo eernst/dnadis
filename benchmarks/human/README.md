@@ -110,7 +110,7 @@ Columns:
 | `start`, `end` | 0-based half-open interval in the named coordinate system; empty for whole sequences |
 | `type` | what the difference is (`inversion`, `rdna_model`, `par`, `false_duplication`, `satellite`, `chromosome`, `absent_chromosome`, `organelle`, `unplaced`, `negative_control`, `subgenome`, `fission`, ...) |
 | `size_bp` | size of the difference |
-| `expected` | the dnadis output that should show it (see `evaluate.py`: `inversion`, `no_call`, `state:`, `copies:`, `class:`, `not_class:`, `call:` (a call type on the chromosome, optionally on contigs with a name prefix: `call:fission@ptr_`), `subgenome:` (`hsa_=s1,ptr_=s2`: `query_subgenome` by name prefix; `none`: not split), `none`) |
+| `expected` | the dnadis output that should show it (see `benchmarks/scoring.py`, shared with the Arabidopsis benchmark: `inversion`, `no_call`, `state:`, `copies:`, `class:`, `not_class:`, `call:` (a call type on the chromosome, optionally on contigs with a name prefix: `call:fission@ptr_`), `subgenome:` (`hsa_=s1,ptr_=s2`: `query_subgenome` by name prefix; `none`: not split), `telomere:` (`both`/`start`/`end`/`neither`: telomere ends in reference orientation), `none`) |
 | `check` | `hard` (must pass), `scored` (counts towards recall), `info` (reported only) |
 | `verified` | `yes` when the coordinates and the direction of the difference come from the cited source; unverified rows are always `info` |
 | `source` | citation (DOI, table) |
