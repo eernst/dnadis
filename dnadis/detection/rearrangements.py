@@ -37,6 +37,15 @@ logger = get_logger("rearrangements")
 # this is inflated by introns, so it is paired with the union/gene/segment
 # gates below to require real aligned content.
 _MIN_OFF_TARGET_SPAN_BP = 50_000
+# A run's reference span (merged reference intervals of its blocks, per
+# reference) must be at least this fraction of its query span.  Copies of
+# one short reference repeat (a satellite array or retrotransposon the
+# reference holds a few kb of, with minimizers unique there) chain into
+# runs of 0.07-5 Mb on a query that assembles the array, over 10-35 kb of
+# reference (ratio 0.002-0.33).  Inversions of 50-60 kb against a divergent
+# reference span 43-50 kb of it (0.80-0.92), so the floor is a ratio
+# rather than _MIN_OFF_TARGET_SPAN_BP on the reference too.
+_MIN_REF_SPAN_RATIO = 0.5
 # Minimum aligned content (sum of chain union_bp) on the off-target reference.
 # Guards against single intron-spanning protein hits whose qspan_bp is large
 # but whose actual matched/aligned content is tiny.
@@ -196,6 +205,26 @@ def _block_bounds(blocks: List[dict]) -> Tuple[int, int, int, int]:
         min(b["ref_start"] for b in blocks),
         max(b["ref_end"] for b in blocks),
     )
+
+
+def _ref_span(blocks: List[dict]) -> Optional[int]:
+    """Merged reference span of *blocks*, summed over their references;
+    None when no block carries reference coordinates (17-field rows)."""
+    by_ref: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
+    for b in blocks:
+        if b["ref_end"] > b["ref_start"]:
+            by_ref[b["ref_id"]].append((b["ref_start"], b["ref_end"]))
+    if not by_ref:
+        return None
+    return sum(merge_intervals(iv)[1] for iv in by_ref.values())
+
+
+def _clears_ref_span(blocks: List[dict]) -> bool:
+    """Whether the reference span of *blocks* is at least
+    ``_MIN_REF_SPAN_RATIO`` of their query span (or is unknown)."""
+    span = _ref_span(blocks)
+    return (span is None
+            or span >= _MIN_REF_SPAN_RATIO * _union_query_span(blocks))
 
 
 def _union_query_span(blocks: List[dict]) -> int:
@@ -361,13 +390,21 @@ def _trim_sparse_ends(run: List[dict]) -> List[List[dict]]:
     return head + [core] + tail[::-1]
 
 
-def _passing_runs(runs: List[List[dict]]) -> List[List[dict]]:
-    """Runs that clear the span (``_MIN_OFF_TARGET_SPAN_BP``) and aligned
-    content (``_MIN_OFF_TARGET_UNION_BP``) gates."""
+def _passing_runs(runs: List[List[dict]], *,
+                  ref_span_gate: bool = True) -> List[List[dict]]:
+    """Runs that clear the query span (``_MIN_OFF_TARGET_SPAN_BP``) and
+    aligned content (``_MIN_OFF_TARGET_UNION_BP``) gates and, with
+    ``ref_span_gate``, the reference span gate (``_clears_ref_span``).
+
+    Fusion sides leave the reference gate out: they have their own, the
+    reference footprint as a fraction of the contig span
+    (``_FUSION_MIN_REF_RATIO``), which also rejects repeat-copy runs.
+    """
     return [
         r for r in runs
         if _union_query_span(r) >= _MIN_OFF_TARGET_SPAN_BP
         and sum(b["union_bp"] for b in r) >= _MIN_OFF_TARGET_UNION_BP
+        and (not ref_span_gate or _clears_ref_span(r))
     ]
 
 
@@ -515,6 +552,9 @@ def _detect_translocations(
     confidence.  Each run must clear:
     - genomic span (``_MIN_OFF_TARGET_SPAN_BP``)
     - aligned content / union_bp (``_MIN_OFF_TARGET_UNION_BP``)
+    - reference span >= ``_MIN_REF_SPAN_RATIO`` of the query span
+      (``_clears_ref_span``): copies of a short reference repeat span a
+      long stretch of the query only
 
     In protein mode, two additional gates apply, summed over the runs to
     that reference that clear the span and union gates (a segment in a
@@ -701,7 +741,7 @@ def _detect_inversions(
 
     def _emit_inversion(run: List[dict]) -> None:
         total_span = _union_query_span(run)
-        if total_span < _MIN_OFF_TARGET_SPAN_BP:
+        if total_span < _MIN_OFF_TARGET_SPAN_BP or not _clears_ref_span(run):
             return
         q_min, q_max, r_min, r_max = _block_bounds(run)
         confidence = _score_confidence(total_span, collinear=True)
@@ -903,7 +943,7 @@ def _detect_fusions(
     for ref_id, runs in runs_by_ref.items():
         if ref_id not in chromosomes:
             continue
-        passing = _passing_runs(runs)
+        passing = _passing_runs(runs, ref_span_gate=False)
         gated[ref_id] = [(b["qstart"], b["qend"]) for r in passing for b in r]
         side = _fusion_side(ref_id, passing, _QueryCoverage(gated[ref_id]),
                             protein)
@@ -1056,7 +1096,7 @@ def _carries_rest(
     if merge_intervals(own)[1] < _MIN_OFF_TARGET_SPAN_BP:
         return False
     lo, hi = beyond[other_ref]
-    for run in _passing_runs(other_runs):
+    for run in _passing_runs(other_runs, ref_span_gate=False):
         blocks = [b for b in run if b["ref_id"] == other_ref]
         if not blocks:
             continue
@@ -1466,7 +1506,8 @@ def detect_rearrangements(
                     trim_sparse_ends=synteny_mode != "protein")
             runs_by_key[key] = runs
             for r in runs:
-                if _union_query_span(r) >= _MIN_OFF_TARGET_SPAN_BP:
+                if (_union_query_span(r) >= _MIN_OFF_TARGET_SPAN_BP
+                        and _clears_ref_span(r)):
                     off_target_refs[contig].add(_run_partner(r))
         contig_runs[contig] = runs_by_key
 
@@ -1477,8 +1518,8 @@ def detect_rearrangements(
             contigs_by_ref[rid].add(ctg)
 
     # reciprocal_partners[contig] = run partners with reciprocity: a contig
-    # assigned to that reference has a run (>= 50 kb) labelled with this
-    # contig's reference.
+    # assigned to that reference has a run (>= 50 kb, passing the reference
+    # span gate) labelled with this contig's reference.
     reciprocal_partners: Dict[str, Set[str]] = defaultdict(set)
     for contig, off_refs in off_target_refs.items():
         assigned = best_ref[contig]

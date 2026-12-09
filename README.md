@@ -650,7 +650,7 @@ Each contig is assigned a confidence level (`high`, `medium`, or `low`) indicati
 | `--assign-min-frac` | 0.10 | Min synteny coverage of contig |
 | `--assign-min-ratio` | 1.25 | Min best/second score ratio |
 | `--min-span-frac` | 0.20 | Min span fraction of contig |
-| `--min-synteny-span` | 50000 | Min absolute synteny-block span in bp (also the minimum span of a rearrangement call; protein-mode calls also need ≥ 3 genes) |
+| `--min-synteny-span` | 50000 | Min absolute synteny-block span in bp (also the minimum span of a rearrangement call on the contig, whose reference span must be at least half of it; protein-mode calls also need ≥ 3 genes) |
 
 **Protein mode specific:**
 
