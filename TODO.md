@@ -1,22 +1,5 @@
 # TODO
 
-## Phase order: evidence before classification
-
-Read depth (phase 13) runs after classification (phase 11) and rearrangement
-detection (phase 12), so no class can use it. Read alignment does not depend
-on classification, so it can move earlier. Reorder the phases once:
-
-1. Evidence: read alignment and depth first, then synteny, organelle, rDNA,
-   own-assembly redundancy, cobiont and telomere detection.
-2. Classification, using depth.
-3. Annotation: rearrangements, rDNA consensus, compleasm.
-4. Scaffolding, with join checks from split reads on the contigs (no
-   remapping of reads to the scaffolds).
-5. Outputs.
-
-Renumber the phases in `cli.py`, the logs, CLAUDE.md and the README in the
-same change. This unblocks the classes below.
-
 ## Stage 2: haplotig, assembly duplicate and extra-copy classes
 
 Stage 1 (`detection/redundancy.py`) writes the `redundancy_*` and
@@ -63,7 +46,7 @@ Cases it has to cover:
   `chrs.fasta.gz`); scaffolding emits it on its own and phylogeny BUSCO
   extraction skips it.
 - Full-depth homeologous copies ≥ 98% identical still become `chrom_debris`
-  through the phase-5 gate. `is_own_assembly_copy()` needs the depth test
+  through the phase-6 gate. `is_own_assembly_copy()` needs the depth test
   there too.
 - In a polyploid, a fragment of one subgenome set aligns at 95–99% to the
   other set's chromosome. Compare a fragment only with chromosomes of its
@@ -74,11 +57,12 @@ Cases it has to cover:
   by the assembled copies catches these contigs whatever the reference
   distance.
 
-Depends on the phase reorder above.
+Read depth is collected before classification (phase 12) since the phase
+reorder, so these classes can use it.
 
 ## True contaminant (adapter / vector) detection phase
 
-The centrifuger screen (phase 6) classifies contigs by taxonomy and is best
+The centrifuger screen (phase 7) classifies contigs by taxonomy and is best
 understood as **cobiont** detection — it flags sequence from organisms that
 co-occur with the target (symbionts, commensals, gut/endophytic microbiota,
 co-purified organisms). These are biologically real and not necessarily

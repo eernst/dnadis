@@ -2127,7 +2127,7 @@ def classify_all_contigs(
     # (chrom_debris); otherwise it is unique chromosomal sequence too short to
     # be called a full chromosome (chrom_fragment).  Containment uses the
     # reference as a shared coordinate system, avoiding an all-vs-all query
-    # alignment.  Runs after organelle/rDNA/cobiont/phase-5 debris (which take
+    # alignment.  Runs after organelle/rDNA/cobiont/phase-6 debris (which take
     # precedence) and before the generic debris/unclassified fallbacks.
     ref_footprints = _build_ref_footprints(ev.macro_block_rows)
 

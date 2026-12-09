@@ -365,7 +365,7 @@ Aggregated synteny chains (macro-blocks). Each row represents one collinear chai
 
 ## rearrangements.tsv
 
-Candidate structural rearrangements found in phase 12 from `macro_blocks.tsv`, for every contig with an assigned reference. The file is written only when there is at least one call. Each row is one call. A contig can have several rows for the same partner reference: one for each separate run of blocks to that reference. A reference chromosome assembled in several contigs is not a call unless each piece is a complete chromosome (a `fission`, below). The assembly report's contiguity summary shows it, as does the `state` column of `chromosome_completeness.tsv` in multi-assembly runs: `split` when a copy is in two or more `chrom_assigned` contigs, `fragments_only` when only `chrom_fragment` contigs hold it. `chrom_fragment` pieces beside a one-contig copy leave that copy `single`.
+Candidate structural rearrangements found in phase 13 from `macro_blocks.tsv`, for every contig with an assigned reference. The file is written only when there is at least one call. Each row is one call. A contig can have several rows for the same partner reference: one for each separate run of blocks to that reference. A reference chromosome assembled in several contigs is not a call unless each piece is a complete chromosome (a `fission`, below). The assembly report's contiguity summary shows it, as does the `state` column of `chromosome_completeness.tsv` in multi-assembly runs: `split` when a copy is in two or more `chrom_assigned` contigs, `fragments_only` when only `chrom_fragment` contigs hold it. `chrom_fragment` pieces beside a one-contig copy leave that copy `single`.
 
 | Column | Type | Description |
 |--------|------|-------------|
@@ -639,7 +639,7 @@ Chain identity (macro_blocks and evidence_summary `identity`, `best_chain_identi
 
 A chain any of whose alignments lacks a `de` tag is measured by `matches / aln_len`. Per (contig, reference) values pool all kept chains the same way. The `matches`/`aln_len` (and `best_matches`/`best_aln_len`) columns stay raw PAF counts. `--assign-min-ident` and the `qbp_ident`/`matches_ident` chain scores read the same identity.
 
-Other identities: `redundancy_identity`, `sister_identity`, and the phase-5 `chrom_debris` gate are gap-compressed too, over their own alignments; `organelle_identity` and rDNA identities are BLAST identities.
+Other identities: `redundancy_identity`, `sister_identity`, and the phase-6 `chrom_debris` gate are gap-compressed too, over their own alignments; `organelle_identity` and rDNA identities are BLAST identities.
 
 ### Union Base Pairs (union_bp)
 
