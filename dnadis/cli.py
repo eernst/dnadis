@@ -593,6 +593,45 @@ def run_assembly(
 ) -> AssemblyResult:
     """Run the full analysis pipeline for a single query assembly.
 
+    See :func:`_run_assembly_phases` for the arguments.  Jobs submitted in
+    one phase and collected in a later one (read depth) are cancelled when
+    the assembly fails before collecting them, so a failed assembly does not
+    keep a SLURM job running while other assemblies continue.
+    """
+    in_flight: list = []
+    try:
+        return _run_assembly_phases(
+            args, ref_ctx, qry, assembly_name, reads, outprefix,
+            executor=executor, cluster_config=cluster_config,
+            sister_calls=sister_calls, in_flight=in_flight,
+        )
+    except BaseException:
+        for fut in in_flight:
+            if not fut.done():
+                fut.cancel()
+        raise
+
+
+def _raise_if_failed(future) -> None:
+    """Re-raise the error of a finished background job without waiting."""
+    if future is not None and future.done():
+        future.result()
+
+
+def _run_assembly_phases(
+    args,
+    ref_ctx: ReferenceContext,
+    qry: Path,
+    assembly_name: str,
+    reads: Optional[Path],
+    outprefix: Path,
+    executor=None,
+    cluster_config=None,
+    sister_calls: Optional[Dict[str, "SisterCall"]] = None,
+    in_flight: Optional[list] = None,
+) -> AssemblyResult:
+    """Run the phases of :func:`run_assembly`.
+
     Performs synteny analysis, detection (organelle, rDNA, debris,
     cobiont), classification, optional read depth and rDNA consensus,
     scaffolding, and output generation.
@@ -608,6 +647,8 @@ def run_assembly(
             (original contig name -> :class:`SisterCall`).  Calls that change
             an assignment replace the reference assignment after the synteny
             gate; all calls are recorded on the contigs' classifications.
+        in_flight: Receives futures submitted in one phase and collected in
+            a later one, for :func:`run_assembly` to cancel on failure.
 
     Returns:
         :class:`AssemblyResult` summarizing the assembly's classification.
@@ -742,8 +783,17 @@ def run_assembly(
             keep_bam=args.keep_depth_bam,
             resource_spec=depth_spec if use_cluster else None,
         )
-    elif reads and args.skip_depth:
+        if use_cluster:
+            if in_flight is not None:
+                in_flight.append(depth_future)
+        else:
+            # The local executor runs the step at submit and holds any error,
+            # Ctrl-C included, until result(): raise it now, not at phase 12.
+            depth_future.result()
+    elif reads:
         logger.info("Phase 2: Skipping depth analysis (--skip-depth)")
+    else:
+        logger.info("Phase 2: Skipping depth analysis (no --reads)")
 
     # --- Phase 3: Synteny analysis (protein or nucleotide) ---
     if use_cluster:
@@ -1047,6 +1097,10 @@ def run_assembly(
         circular_list=Path(args.circular_list) if args.circular_list else None,
     )
 
+    # A read-depth job that already failed (bad reads file, aligner error)
+    # stops the run here rather than after the detection phases.
+    _raise_if_failed(depth_future)
+
     # --- Phases 4-5: Organelle + rDNA detection (parallel in cluster mode) ---
     organelle_calls = OrganelleCalls()
     rdna_contigs: Set[str] = set()
@@ -1186,6 +1240,8 @@ def run_assembly(
         chromosome_debris, chrom_debris_hits = debris_future.result()
         already_classified = already_classified | chromosome_debris
         redundancy_hits = redundancy_future.result()
+
+    _raise_if_failed(depth_future)
 
     # --- Phase 7: Cobiont detection ---
     cobionts: Dict[str, Tuple[int, str]] = {}
@@ -1672,31 +1728,38 @@ def run_assembly(
         else:
             compleasm_spec = ResourceSpec()
 
-        compleasm_full_future = executor.submit(
-            run_compleasm,
-            fasta=qry,
-            output_dir=work_dir / "compleasm_full",
-            lineage=args.compleasm_lineage,
-            threads=compleasm_threads,
-            library_path=args.compleasm_library,
-            compleasm_exe=args.compleasm_path,
-            resource_spec=compleasm_spec if use_cluster else None,
-        )
-        compleasm_full_result = compleasm_full_future.result()
-
-        if compleasm_full_result is not None:
-            logger.done(f"Compleasm full:     {compleasm_full_result.summary_line()}")
-            from dnadis.detection.compleasm import derive_chrs_non_chrs_compleasm
-            compleasm_chrs_result, compleasm_non_chrs_result = derive_chrs_non_chrs_compleasm(
-                full_result=compleasm_full_result,
-                classifications=classifications,
-                chrs_out_dir=work_dir / "compleasm_chrs",
-                non_chrs_out_dir=work_dir / "compleasm_non_chrs",
+        # BUSCO completeness is annotation: a failed compleasm job (a SLURM
+        # time or memory limit, an unreadable table) must not cost the
+        # classified outputs written in the next phases.
+        try:
+            compleasm_full_future = executor.submit(
+                run_compleasm,
+                fasta=qry,
+                output_dir=work_dir / "compleasm_full",
+                lineage=args.compleasm_lineage,
+                threads=compleasm_threads,
+                library_path=args.compleasm_library,
+                compleasm_exe=args.compleasm_path,
+                resource_spec=compleasm_spec if use_cluster else None,
             )
-            if compleasm_chrs_result:
-                logger.done(f"Compleasm chrs:     {compleasm_chrs_result.summary_line()}")
-            if compleasm_non_chrs_result:
-                logger.done(f"Compleasm non-chrs: {compleasm_non_chrs_result.summary_line()}")
+            compleasm_full_result = compleasm_full_future.result()
+
+            if compleasm_full_result is not None:
+                logger.done(f"Compleasm full:     {compleasm_full_result.summary_line()}")
+                from dnadis.detection.compleasm import derive_chrs_non_chrs_compleasm
+                compleasm_chrs_result, compleasm_non_chrs_result = derive_chrs_non_chrs_compleasm(
+                    full_result=compleasm_full_result,
+                    classifications=classifications,
+                    chrs_out_dir=work_dir / "compleasm_chrs",
+                    non_chrs_out_dir=work_dir / "compleasm_non_chrs",
+                )
+                if compleasm_chrs_result:
+                    logger.done(f"Compleasm chrs:     {compleasm_chrs_result.summary_line()}")
+                if compleasm_non_chrs_result:
+                    logger.done(f"Compleasm non-chrs: {compleasm_non_chrs_result.summary_line()}")
+        except Exception as e:
+            logger.warning(f"Compleasm failed; continuing without BUSCO results: {e}")
+            compleasm_chrs_result = compleasm_non_chrs_result = None
     else:
         if args.compleasm_lineage:
             logger.info("Phase 15: Skipping compleasm (--skip-compleasm)")

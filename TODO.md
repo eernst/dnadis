@@ -103,6 +103,17 @@ plots. Most other report sections still describe contigs:
 - Joins between copy sets or against sister-assembly evidence are not flagged
   in either report.
 
+## Read evidence for scaffold joins
+
+Reads are aligned to the input contigs (phase 2), never to the scaffolds, so
+no read evidence backs a scaffold join or a fragment placed in a gap. Check
+each join from the contig-level alignment instead of remapping: reads
+leaving the end of one contig with a supplementary alignment at the facing
+end of the contig placed beside it support the join; reads that stop at both
+ends, with none crossing, argue against it. Report the counts per join (AGP
+and the scaffolding summary in the reports) before using them to keep or
+drop joins.
+
 ## Reference-order guard for split-copy pieces
 
 The scaffolder's reference-order guard (`scaffolding.py:_out_of_order_fragments()`,
