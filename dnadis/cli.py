@@ -185,6 +185,7 @@ from dnadis.classification.classifier import (
     compute_mean_gene_proportion,
     count_genes_per_ref_chrom,
     determine_contig_orientations,
+    gc_deviation,
 )
 from dnadis.output.fasta_output import (
     find_stale_outputs,
@@ -576,6 +577,48 @@ def _rdna_blast_all_contigs(blast_query_fasta: Path, qry: Path) -> bool:
     of chromosome confidence leaves the arrays out (gc_excluding_rdna_arrays()).
     """
     return Path(blast_query_fasta) != Path(qry)
+
+
+def _gc_without_rdna_arrays(
+    qry: Path,
+    qry_gc: Dict[str, float],
+    qry_lengths: Dict[str, int],
+    rdna_hit_intervals: Dict[str, list],
+    contigs: Set[str],
+    chromosome_contigs: Set[str],
+    max_gap: int,
+    fallback_mean: Optional[float],
+    fallback_std: Optional[float],
+) -> Tuple[Dict[str, float], Optional[float], Optional[float]]:
+    """GC of ``contigs`` outside their rDNA arrays, and the assembly baseline.
+
+    A large 45S array (GC ~0.55) can move a chromosome's GC several SDs from
+    the mean.  Returns (contig -> GC without its arrays, for the contigs that
+    have any; assembly chromosome GC mean; its SD), the baseline taken over
+    ``chromosome_contigs`` with their arrays left out.  With no chromosome
+    contigs the baseline falls back to the given (reference) values.
+    """
+    from dnadis.detection.rdna_consensus import gc_excluding_rdna_arrays, rdna_gc_mask_spans
+    from dnadis.utils.logging_config import get_logger
+    logger = get_logger("cli")
+
+    spans = rdna_gc_mask_spans(rdna_hit_intervals, contigs, qry_lengths, max_gap)
+    gc_ex = gc_excluding_rdna_arrays(qry, spans)
+    for contig in sorted(gc_ex):
+        masked = sum(e - s for s, e in spans[contig])
+        logger.info(
+            f"GC of {contig} without {masked:,} bp of rDNA arrays: {gc_ex[contig]:.4f} "
+            f"(whole contig {qry_gc.get(contig, float('nan')):.4f})"
+        )
+
+    asm_gc_nuclear = {c: gc_ex.get(c, g) for c, g in qry_gc.items() if c in chromosome_contigs}
+    if asm_gc_nuclear:
+        mean, std = calculate_gc_stats(asm_gc_nuclear)
+        logger.info(f"Assembly chromosome GC (rDNA arrays left out): mean={mean:.3f}, "
+                    f"std={std:.3f} (n={len(asm_gc_nuclear)})")
+        return gc_ex, mean, std
+    logger.warning("No chromosome contigs for assembly GC baseline, using reference GC")
+    return gc_ex, fallback_mean, fallback_std
 
 
 # ---------------------------------------------------------------------------
@@ -1063,16 +1106,6 @@ def _run_assembly_phases(
         if ref_id and qry_lengths.get(contig, 0) >= chr_like_minlen:
             chromosome_contigs.add(contig)
 
-    # Compute assembly chromosome GC baseline (for non-chrom classification confidence)
-    # This is more appropriate than reference GC for divergent genomes
-    asm_gc_nuclear = {k: v for k, v in qry_gc.items() if k in chromosome_contigs}
-    if asm_gc_nuclear:
-        asm_gc_mean, asm_gc_std = calculate_gc_stats(asm_gc_nuclear)
-        logger.info(f"Assembly chromosome GC: mean={asm_gc_mean:.3f}, std={asm_gc_std:.3f} (n={len(asm_gc_nuclear)})")
-    else:
-        # Fall back to reference GC if no chromosome contigs identified
-        asm_gc_mean, asm_gc_std = ref_gc_mean, ref_gc_std
-        logger.warning("No chromosome contigs for assembly GC baseline, using reference GC")
 
     # Create filtered FASTA with only non-chromosome contigs for BLAST-based detection
     # This significantly speeds up organelle/rDNA/cobiont BLAST searches
@@ -1376,23 +1409,22 @@ def _run_assembly_phases(
         if depth_stats:
             logger.done(f"Depth analysis complete for {len(depth_stats)} contigs")
 
-    # A large 45S array (GC ~0.55) can move a chromosome's GC several
-    # reference SDs away from the mean; leave the arrays out of the GC that
-    # chromosome confidence is checked against.
-    qry_gc_ex_rdna: Dict[str, float] = {}
-    if rdna_hit_intervals:
-        from dnadis.detection.rdna import rdna_period_bounds
-        from dnadis.detection.rdna_consensus import gc_excluding_rdna_arrays
-        qry_gc_ex_rdna = gc_excluding_rdna_arrays(
-            query_fasta=qry,
-            rdna_hit_intervals=rdna_hit_intervals,
-            contigs={c for c, r in best_ref.items() if r},
-            max_gap=rdna_period_bounds(ref_ctx.rdna_ref, getattr(args, "rdna_unit_range", None))[1],
-        )
-        for contig, gc_ex in sorted(qry_gc_ex_rdna.items()):
-            gc = qry_gc.get(contig)
-            if gc is not None and abs(gc - gc_ex) >= 0.0005:
-                logger.info(f"GC of {contig} without its rDNA arrays: {gc_ex:.4f} (whole contig {gc:.4f})")
+    # GC for deviations (and the assembly baseline) leaves rDNA arrays out
+    from dnadis.detection.rdna import rdna_period_bounds
+    qry_gc_ex_rdna, asm_gc_mean, asm_gc_std = _gc_without_rdna_arrays(
+        qry=qry,
+        qry_gc=qry_gc,
+        qry_lengths=qry_lengths,
+        rdna_hit_intervals=rdna_hit_intervals,
+        # Reference-assigned contigs and every chromosome-length contig
+        # (chrom_unassigned included)
+        contigs={c for c, r in best_ref.items() if r}
+        | {c for c, n in qry_lengths.items() if n >= chr_like_minlen},
+        chromosome_contigs=chromosome_contigs,
+        max_gap=rdna_period_bounds(ref_ctx.rdna_ref, getattr(args, "rdna_unit_range", None))[1],
+        fallback_mean=ref_gc_mean,
+        fallback_std=ref_gc_std,
+    )
 
     # cobionts_filtered (coverage >= threshold) was computed before the debris
     # phase so low-coverage hits could be debris-screened; reuse it here.
@@ -1564,6 +1596,11 @@ def _run_assembly_phases(
                     "from an earlier run")
 
     # --- Phase 14: rDNA consensus building (optional) ---
+    # A contig rerouted to rDNA is compared to the assembly baseline, as rDNA
+    # contigs are in phase 12 (not to the reference, as chromosome fragments)
+    def _rdna_gc_deviation(contig: str) -> Optional[float]:
+        return gc_deviation(qry_gc_ex_rdna.get(contig, qry_gc.get(contig)), asm_gc_mean, asm_gc_std)
+
     rdna_consensus_obj = None
     rdna_loci = []
     rdna_arrays = []
@@ -1631,6 +1668,7 @@ def _run_assembly_phases(
                         old_class = clf.classification
                         clf.classification = "rDNA"
                         clf.classification_confidence = "medium"
+                        clf.gc_deviation = _rdna_gc_deviation(clf.original_name)
                         cov = rdna_coverage_map.get(clf.original_name, 0.0)
                         logger.info(
                             f"Reclassified {clf.original_name} from {old_class} -> rDNA "
@@ -1711,6 +1749,7 @@ def _run_assembly_phases(
                 if cov is not None and cov >= args.rdna_min_cov:
                     clf.classification = "rDNA"
                     clf.classification_confidence = "low"
+                    clf.gc_deviation = _rdna_gc_deviation(clf.original_name)
                     rdna_contigs.add(clf.original_name)
                     logger.info(
                         f"Reclassified {clf.original_name} from chrom_fragment -> rDNA "

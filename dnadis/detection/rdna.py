@@ -199,6 +199,8 @@ def detect_rdna_contigs(
         threads=threads,
         max_hsps=RDNA_SEED_MAX_HSPS,
         err_path=work_dir / "blastn_rdna.err",
+        # Outputs from before the options were recorded kept 100 HSPs
+        reuse_unrecorded=False,
     )
 
     # Parse results with coverage and identity tracking

@@ -1633,6 +1633,15 @@ def fragment_debris_min_identity_for(
     return float(value)
 
 
+def gc_deviation(gc: Optional[float], mean: Optional[float],
+                 std: Optional[float]) -> Optional[float]:
+    """|gc - mean| in units of ``std``; None when an input is missing or
+    ``std`` is below 0.001 (a meaningless baseline)."""
+    if gc is None or mean is None or std is None or std < 0.001:
+        return None
+    return abs(gc - mean) / std
+
+
 def classify_all_contigs(
     query_fasta: Path,
     query_lengths: Dict[str, int],
@@ -1708,9 +1717,9 @@ def classify_all_contigs(
 
     Common to both modes:
     - GC deviation baselines:
-      - chrom_assigned, chrom_fragment: compared to reference nuclear GC,
-        with the contig's rDNA array spans left out (query_gc_ex_rdna)
+      - chrom_assigned, chrom_fragment: compared to reference nuclear GC
       - other categories: compared to assembly chromosome GC
+      - both leave the contig's rDNA array spans out (query_gc_ex_rdna)
     - Coverage: Alignment coverage fraction (0.0-1.0)
     - Identity: Alignment identity (0.0-1.0)
 
@@ -1734,8 +1743,9 @@ def classify_all_contigs(
         query_gc: Dict of contig name -> GC content (0.0-1.0)
         query_gc_ex_rdna: Dict of contig name -> GC content outside its rDNA
             array spans (gc_excluding_rdna_arrays()).  Where present it
-            replaces query_gc in the deviation from the reference GC, so a
-            large, GC-rich NOR array does not count against a chromosome.
+            replaces query_gc in both GC deviations (reference and assembly
+            baselines), so a large, GC-rich NOR array does not count against
+            a chromosome.  query_gc is still what gc_content reports.
         ref_gc_mean: Mean GC content of reference nuclear chromosomes
         ref_gc_std: Standard deviation of reference GC content
         asm_gc_mean: Mean GC content of assembly chromosome contigs
@@ -1760,30 +1770,22 @@ def classify_all_contigs(
     # rearrangement detection in protein mode
     ref_gene_density = compute_reference_gene_density(qr_cluster_metrics, best_ref)
 
-    # Helper to compute GC deviation vs REFERENCE (for chrom_assigned validation)
-    # rDNA array spans are left out of the contig's GC (query_gc_ex_rdna).
-    def _gc_deviation_vs_ref(contig: str) -> Optional[float]:
-        if query_gc is None or ref_gc_mean is None or ref_gc_std is None:
+    # GC used for deviations: outside the contig's rDNA arrays where
+    # query_gc_ex_rdna has it (gc_excluding_rdna_arrays()), else whole contig.
+    def _gc_for_deviation(contig: str) -> Optional[float]:
+        if query_gc is None:
             return None
-        gc = (query_gc_ex_rdna or {}).get(contig, query_gc.get(contig))
-        if gc is None:
-            return None
-        if ref_gc_std == 0 or ref_gc_std < 0.001:
-            return None  # Cannot compute meaningful deviation with zero/near-zero std
-        return abs(gc - ref_gc_mean) / ref_gc_std
+        return (query_gc_ex_rdna or {}).get(contig, query_gc.get(contig))
 
-    # Helper to compute GC deviation vs ASSEMBLY chromosomes (for non-chrom classifications)
-    # This is more appropriate for divergent genomes where the assembly may have
-    # different GC than the reference
+    # Deviation vs REFERENCE (for chrom_assigned/chrom_fragment validation)
+    def _gc_deviation_vs_ref(contig: str) -> Optional[float]:
+        return gc_deviation(_gc_for_deviation(contig), ref_gc_mean, ref_gc_std)
+
+    # Deviation vs ASSEMBLY chromosomes (for non-chrom classifications).
+    # This is more appropriate for divergent genomes where the assembly may
+    # have different GC than the reference
     def _gc_deviation_vs_asm(contig: str) -> Optional[float]:
-        if query_gc is None or asm_gc_mean is None or asm_gc_std is None:
-            return None
-        gc = query_gc.get(contig)
-        if gc is None:
-            return None
-        if asm_gc_std == 0 or asm_gc_std < 0.001:
-            return None  # Cannot compute meaningful deviation with zero/near-zero std
-        return abs(gc - asm_gc_mean) / asm_gc_std
+        return gc_deviation(_gc_for_deviation(contig), asm_gc_mean, asm_gc_std)
 
     # Helper to get contig GC content
     def _get_gc(contig: str) -> Optional[float]:

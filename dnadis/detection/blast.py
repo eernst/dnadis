@@ -24,23 +24,39 @@ def run_makeblastdb(
     dbtype: str = "nucl",
     err_path: Optional[Path] = None,
 ) -> None:
-    """Create BLAST database from FASTA file."""
-    if not have_exe("makeblastdb"):
-        raise RuntimeError("makeblastdb executable not found in PATH")
+    """Create BLAST database from FASTA file.
+
+    An existing database is reused while it is newer than ``fasta_path`` and
+    was built from the same file: ``<db>.source`` records the input's path and
+    size, so pointing the same database at another FASTA (``--rdna-ref human``
+    after ``arabidopsis``) rebuilds it even when that FASTA is older.  A
+    database from before the record existed is adopted when newer than its
+    input.
+    """
+    st = fasta_path.stat()
+    source = f"{fasta_path.resolve()}\t{st.st_size}"
+    source_path = Path(f"{db_path}.source")
 
     # Check if database already exists and is newer than input FASTA
     db_files = list(db_path.parent.glob(f"{db_path.name}.n*"))
     if db_files:
-        input_mtime = fasta_path.stat().st_mtime
+        input_mtime = st.st_mtime
         oldest_db = min(f.stat().st_mtime for f in db_files)
-        if oldest_db >= input_mtime:
+        recorded = source_path.read_text().strip() if source_path.exists() else None
+        if oldest_db >= input_mtime and recorded in (None, source):
             logger.info(f"BLAST database exists, reusing: {db_path}")
+            if recorded is None:
+                source_path.write_text(source + "\n")
             return
-        # Input is newer than DB; remove stale DB files and rebuild
-        logger.info(f"Input FASTA newer than BLAST database; rebuilding: {db_path}")
+        if recorded not in (None, source):
+            logger.info(f"BLAST database was built from another FASTA; rebuilding: {db_path}")
+        else:
+            logger.info(f"Input FASTA newer than BLAST database; rebuilding: {db_path}")
         for f in db_files:
             f.unlink()
 
+    if not have_exe("makeblastdb"):
+        raise RuntimeError("makeblastdb executable not found in PATH")
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
     cmd = [
@@ -62,6 +78,7 @@ def run_makeblastdb(
 
     if ret != 0:
         raise RuntimeError(f"makeblastdb failed with return code {ret}")
+    source_path.write_text(source + "\n")
 
 
 def run_blastn_megablast(
@@ -73,6 +90,7 @@ def run_blastn_megablast(
     max_target_seqs: int = 5,
     taxidlist: Optional[Path] = None,
     err_path: Optional[Path] = None,
+    reuse_unrecorded: bool = True,
 ) -> None:
     """Run blastn with megablast task.
 
@@ -88,6 +106,9 @@ def run_blastn_megablast(
         max_target_seqs: Maximum target sequences per query
         taxidlist: Optional path to file containing taxids to restrict search
         err_path: Optional path for stderr output
+        reuse_unrecorded: Reuse an output written before the options were
+            recorded (no ``<output>.args``) when it is newer than its inputs.
+            A caller whose options changed since then passes False.
     """
     # Options that change the hits; a cached output is reused only when the
     # sidecar written with it (<output>.args) records the same ones.
@@ -96,6 +117,8 @@ def run_blastn_megablast(
         opts += f" -taxidlist {taxidlist}"
     args_path = Path(f"{output_path}.args")
     cached_opts = args_path.read_text().strip() if args_path.exists() else None
+    if cached_opts is None and reuse_unrecorded:
+        cached_opts = opts  # written before options were recorded: adopt
     if output_path.exists() and cached_opts != opts:
         logger.info(f"BLAST options changed since {output_path}; re-running")
     elif output_path.exists():
@@ -108,6 +131,8 @@ def run_blastn_megablast(
                 input_mtime = max(input_mtime, f.stat().st_mtime)
         if out_mtime >= input_mtime:
             logger.info(f"BLAST output exists, reusing: {output_path}")
+            if not args_path.exists():
+                args_path.write_text(opts + "\n")
             return
         logger.info(f"Inputs newer than BLAST output; re-running: {output_path}")
 
