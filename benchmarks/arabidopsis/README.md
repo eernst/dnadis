@@ -148,17 +148,18 @@ chromosome names compare without regard to case (dnadis writes TAIR10's
 
 ## Baseline
 
-dnadis 159e491 (2026-12-09), `run_dnadis.sh --cluster`, all six queries in
-one run (8.5 min wall clock):
+dnadis cd46f5f (2026-12-09), `run_dnadis.sh --cluster`, all six queries in
+one run (8.5 min wall clock from scratch on 159e491; the cd46f5f rerun
+reused its alignments):
 
 | Query | hard | scored | unmatched calls |
 |---|---|---|---|
 | `reference` | 1/1 | telomere 2/2 | |
 | `tair10` | 5/5 | | 0 |
-| `colcen_v1.2` | 9/9 | class 1/1, arm no_call 9/10 | 15 |
-| `colxjtu` | 10/10 | arm no_call 9/10 | 19 |
-| `colpek` | 10/10 | arm no_call 9/10 | 19 |
-| `colcc_v2` | 10/10 | arm no_call 9/10 | 19 |
+| `colcen_v1.2` | 9/9 | class 1/1, arm no_call 10/10 | 3 |
+| `colxjtu` | 10/10 | arm no_call 10/10 | 1 |
+| `colpek` | 10/10 | arm no_call 10/10 | 1 |
+| `colcc_v2` | 10/10 | arm no_call 10/10 | 1 |
 | `ler_v2.0` | 3/3 | inversion 4/5, telomere 3/3 | 1 |
 
 - **Contiguity, telomeres, organelles.** Every state and telomere row
@@ -168,18 +169,22 @@ one run (8.5 min wall clock):
   telomere calls match the sequence: only the Chr2 3′ end. Ler's largest
   unplaced contig (`tig00012238`, 363 kb) is its `organelle_complete` chrM
   (`chrM_found` yes, no chrC).
-- **The arm row that fails in every Col-0 query** (`*_Chr1_right_arm`) is
-  one `reciprocal_translocation` (medium): 133 kb of each assembly's CEN5
-  region aligned over 10.7 kb of TAIR10 Chr1 at 16.51–16.52 Mb, 1.07 Mb
-  past Rabanal et al.'s masked interval. The aligned reference span is a
-  twelfth of the contig span, the pattern of repeat hits, and the same
-  call in four independent assemblies points at the TAIR10 side; a
-  candidate false positive (or a TAIR10 pericentromeric misplacement the
-  sources do not list).
-- **Unmatched calls in the Col-0 queries** (15–19 each, inversions and
-  translocations) all lie inside Rabanal et al.'s masked pericentromeric
-  intervals, apart from the one above: the TAIR10 pericentromere errors
-  and the centromere and 5S sequence TAIR10 lacks.
+- **Repeat copies against short reference loci.** On 159e491, before
+  rearrangement runs needed a reference span of at least half their contig
+  span, the Col-0 queries had
+  15–19 unmatched calls each, and every `*_Chr1_right_arm` row failed. The
+  arm failure was a `reciprocal_translocation`: ATHILA5 copies in each
+  assembly's CEN5 region, 133 kb of contig over 10.7 kb of TAIR10 Chr1 at
+  16.51 Mb (the start of AT1TE54480, TAIR10's ATHILA5 copy there), made
+  reciprocal by CEN1 satellite aligning to 12 kb of CEN180 in TAIR10 CEN5.
+  Most other unmatched calls were the same pattern on four ~12 kb TAIR10
+  loci (CEN180 at Chr2 3.61 Mb and Chr5 11.73 Mb, an ATHILA-like element at
+  Chr3 14.19 Mb, ATHILA at Chr4 3.97 Mb), with contig spans of 77 kb to
+  5.4 Mb, two of them `high`.
+- **Unmatched calls in the Col-0 queries** (1–3 each) are pericentromeric
+  inversions inside Rabanal et al.'s masked intervals (Chr1 14.66–14.86 Mb
+  in all four; Chr3 13.70–13.79 Mb and Chr5 11.67–11.71 Mb in Col-CEN):
+  the TAIR10 pericentromere errors.
 - **Ler.** Four of the five inversions are found, hk4S as `high`
   (1.75–2.78 Mb on TAIR10; the documented proximal breakpoint is at
   1.61 Mb, inside the knob repeats). The two adjacent pericentromeric

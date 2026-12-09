@@ -130,6 +130,26 @@ expected inversion nor a chromosome-wide call over a small one counts.
 Translocation and fusion calls carry reference coordinates on their partner
 chromosome, and are compared on it.
 
+## Baseline
+
+dnadis cd46f5f (2026-12-09), `run_dnadis.sh --cluster`, all five queries in
+one run (1 h 56 min from scratch on 1e14c9e; the cd46f5f rerun reused its
+alignments):
+
+| Query | hard | scored | unmatched calls |
+|---|---|---|---|
+| `chm13v1.0` | 7/7 | | 0 |
+| `chm13v2.0_noY` | 6/6 | | 0 |
+| `grch38` | 7/7 | class 2/2, copies 1/1, inversion 15/23 | 67 |
+| `hg002v1.1` | 8/8 | inversion 18/24 | 178 |
+| `hsa_ptr_hybrid` | 8/8 | | 392 |
+
+Before rearrangement runs needed a reference span of at least half their
+contig span (1e14c9e), the unmatched calls were 75, 202 and 456, with the
+same hard and scored results: the gate removed 170 calls, mostly medium
+reciprocal translocations and low translocations, none of them an expected
+inversion.
+
 ## Known blind spots
 
 - **Sequence present twice in the reference.** Nucleotide mode seeds only
