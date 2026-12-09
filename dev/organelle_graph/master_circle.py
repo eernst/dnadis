@@ -71,7 +71,7 @@ class Graph:
         self.out[u][v] = ovl
         self.out[(v[0], FLIP[v[1]])][(u[0], FLIP[u[1]])] = ovl
 
-    def neighbours(self, seg: str) -> Set[str]:
+    def neighbors(self, seg: str) -> Set[str]:
         return {v for o in "+-" for v, _ in self.out.get((seg, o), {})}
 
 
@@ -117,7 +117,7 @@ def read_paf(path: str):
 
 
 def organelle_subgraph(g: Graph, paf: str, target: str, min_frac: float = 0.5,
-                       min_bp: int = 5000):
+                       min_bp: int = 5000, min_comp_ref_bp: int = 10000):
     q_iv: Dict[str, Dict[str, list]] = defaultdict(lambda: defaultdict(list))
     r_iv: Dict[str, list] = defaultdict(list)
     for q, ql, qs, qe, strand, t, tl, ts, te in read_paf(paf):
@@ -141,7 +141,7 @@ def organelle_subgraph(g: Graph, paf: str, target: str, min_frac: float = 0.5,
             if x in comp:
                 continue
             comp.add(x)
-            stack.extend(n for n in g.neighbours(x) if n in seeds and n not in comp)
+            stack.extend(n for n in g.neighbors(x) if n in seeds and n not in comp)
         seen |= comp
         comps.append(comp)
 
@@ -149,13 +149,15 @@ def organelle_subgraph(g: Graph, paf: str, target: str, min_frac: float = 0.5,
         return union_len([iv for s in c for iv in r_iv[s]])
 
     comps.sort(key=lambda c: -ref_bp(c))
-    main = set(comps[0])
+    # Every seed component holding >= min_comp_ref_bp of the reference: an
+    # assembler can leave the organelle in pieces that the contigs join
+    main = set(comps[0]).union(*(c for c in comps[1:] if ref_bp(c) >= min_comp_ref_bp))
     # Enclosed non-seed segments: every link of the segment, on both ends,
     # leads into the subgraph (unaligned sequence missing from the reference)
     changed = True
     while changed:
         changed = False
-        for s in {n for m in main for n in g.neighbours(m)} - main:
+        for s in {n for m in main for n in g.neighbors(m)} - main:
             ends = [set(v for v, _ in g.out.get((s, o), {})) for o in "+-"]
             if all(e and {v[0] for v in e} <= main | {s} for e in ends):
                 main.add(s)

@@ -3,7 +3,7 @@
 
 Two passes:
 
-  1. ``--write-nodes NODES.fa``: build and homogenise the de Bruijn graph of
+  1. ``--write-nodes NODES.fa``: build and homogenize the de Bruijn graph of
      the inputs and write its node sequences.  Map reads to them, e.g.
      ``minimap2 -x map-ont -c --secondary=no NODES.fa reads.fq.gz > reads.paf``
      (add the plastome as a decoy target).
@@ -13,8 +13,8 @@ Two passes:
      shortest circle plus read-spanned junction counts.
 
 SC566 (dev/docs/organelle-master-circle.md):
-  supported_circle.py --fasta scaffold_13.fa mito_utg.fa --ref chrM.fa \\
-      --reads-paf reads_vs_unitigs.paf --minimap2 minimap2 -o sc566
+  supported_circle.py --fasta ptg000019l.unpolished.fa mito_utg.fa --ref chrM.fa \\
+      --reads-paf reads_vs_nodes.paf --minimap2 minimap2 -o sc566_unpol
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from collections import Counter, defaultdict
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 import dbg_circle as d  # noqa: E402
-from master_circle import FLIP, minimap2, orient_rotate, rc, read_fasta, ref_report, union_len  # noqa: E402
+from master_circle import read_gfa, organelle_subgraph, minimap2, orient_rotate, rc, read_fasta, ref_report, union_len  # noqa: E402
 
 
 def node_depth(paf, lengths, min_ident):
@@ -80,6 +80,9 @@ def connected_within(g, u, v, max_bp):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--fasta", nargs="+", required=True)
+    ap.add_argument("--gfa", help="add the chrM subgraph segments of this GFA")
+    ap.add_argument("--gfa-paf", help="GFA segments vs organelle references")
+    ap.add_argument("--target", help="chrM reference name in --gfa-paf")
     ap.add_argument("--ref", required=True)
     ap.add_argument("-k", type=int, default=1001)
     ap.add_argument("--max-div", type=float, default=0.01)
@@ -97,9 +100,18 @@ def main(argv=None):
     seqs = {}
     for f in a.fasta:
         seqs.update(read_fasta(f))
+    inputs = dict(seqs)
+    if a.gfa:
+        topo = read_gfa(a.gfa)
+        sub, comps, ref_bp = organelle_subgraph(topo, a.gfa_paf, a.target)
+        gg = read_gfa(a.gfa, keep_seq=sub)
+        print("GFA chrM subgraph: " + ", ".join(f"{x} ({gg.length[x]:,} bp)" for x in sorted(sub)))
+        print("  seed components: " + "; ".join(f"{len(c)} segs, {ref_bp(c):,} ref bp" for c in comps))
+        seqs.update({x: gg.seq[x] for x in sub})
+        inputs.update({x: gg.seq[x] for x in sub})
     seqs, g, edits = d.homogenize(seqs, set(), a.k, a.minimap2, a.max_div, print)
     segs_all = sorted(g.length, key=lambda s: int(s[1:]))
-    print(f"graph: {len(segs_all)} nodes after {len(edits)} homogenising edits")
+    print(f"graph: {len(segs_all)} nodes after {len(edits)} homogenizing edits")
     if a.write_nodes:
         with open(a.write_nodes, "w") as fh:
             for s in segs_all:
@@ -180,8 +192,8 @@ def main(argv=None):
           f"(>= 2 reads): " + (", ".join(f"{u[0]}{u[1]}->{v[0]}{v[1]} ({c})" for (u, v), c in novel)
                                or "none"))
     print("walk: " + ",".join(s + o for s, o in walk))
-    for f in a.fasta:
-        for cn, cs in read_fasta(f).items():
+    for cn, cs in inputs.items():
+        if True:
             h = minimap2(a.minimap2, {"c": out + out[:200000]}, {cn: cs}, "asm5", ["-N", "50", "-p", "0.1"])
             cov = union_len([(int(x[2]), int(x[3])) for x in h])
             print(f"  {cn}: {cov / len(cs):.4f} of {len(cs):,} bp in the circle")
