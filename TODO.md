@@ -6,8 +6,9 @@ On a chromosome split into query subgenome sets, a fragment whose reference
 footprint is already covered by every full-length copy, but which is not
 near-identical to any of them (so phase-5 chromosome debris misses it), is
 flagged `subgenome_basis = extra_copy` and left without a set. It stays
-`chrom_fragment`. These contigs mix several origins that read depth partly
-separates:
+`chrom_fragment` (in `chrs.fasta.gz`), but scaffolding emits it on its own
+and phylogeny BUSCO extraction skips it. These contigs mix several origins
+that read depth partly separates:
 
 - collapsed duplicates or amplified regions (depth ratio ~2×)
 - divergent haplotigs of one homeolog (depth ratio ~0.5×)
@@ -15,10 +16,16 @@ separates:
 
 Consider a dedicated classification (e.g. `chrom_extra_copy`) with its own
 FASTA, report colour and comparison columns, annotated with depth ratio.
-Related: the footprint-containment route to `chrom_debris` gates on identity
-to the *reference* (`--fragment-debris-min-identity`), which never passes against
-a divergent reference; a containment rule based on coverage by the assembled
-copies would catch these contigs regardless of reference distance.
+The `redundancy_*` contig_summary columns (stage 1 of evidence-defined
+haplotig / assembly duplicate / extra copy classes) already measure coverage
+by the assembled chromosome-length contigs, with identity and depth ratios;
+the class could be built on them.
+
+Related: the footprint-containment route to `chrom_debris` gates on chain
+identity to the *reference* (`--fragment-debris-min-identity`, 0.98
+gap-compressed in nucleotide mode), which a divergent reference never
+reaches; a containment rule based on coverage by the assembled copies would
+catch these contigs regardless of reference distance.
 
 ## True contaminant (adapter / vector) detection phase
 
@@ -41,8 +48,7 @@ Add a dedicated contaminant-detection phase that:
 - Uses an alignment-based methodology against vector/adapter references
   (e.g. UniVec) rather than taxonomic k-mer matching.
 - Emits its own classification category (`contaminant`) and output FASTA/TSV,
-  kept distinct from the `cobiont` category introduced when the centrifuger
-  screen was renamed.
+  kept distinct from `cobiont`.
 
 ## Scaffolding results in the reports
 
@@ -54,8 +60,11 @@ plots. Most other report sections still describe contigs:
   lengths. Scaffold-level versions (or a contig/scaffold toggle) would show
   what scaffolding changed.
 - The per-assembly report has no scaffolding summary: joins per scaffold,
-  RagTag location/orientation confidence, and the fragments left on their own
-  with the reason (no reference placement, rDNA, sister-placed, no anchor).
+  RagTag location/orientation confidence, and the contigs left on their own
+  with the reason: `scaffold_exclusion` (`own_assembly_copy`,
+  `out_of_reference_order`, `chimeric_fragment`, `gap_ambiguous`,
+  `no_gap_bracket`) or, without one, rDNA, sister-placed, `extra_copy` and
+  RagTag-unplaced contigs.
 - `comparison_summary.tsv` has no scaffolding columns (joined Mb, joins,
   scaffold N50, chromosomes in one scaffold).
 - Joins between copy sets or against sister-assembly evidence are not flagged
