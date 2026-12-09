@@ -141,16 +141,20 @@ def _float_or_none(value: Optional[str]) -> Optional[float]:
         return None
 
 
-def redundant_with_own_chromosome(row: dict) -> bool:
+def redundant_with_own_chromosome(
+    row: dict, host_depth_ratio: Optional[float] = None,
+) -> bool:
     """True when the first-pass evidence in contig-summary *row* shows the
     contig is a second copy of sequence in its assembly's chromosome set
-    (``detection.redundancy.is_own_assembly_copy``)."""
+    (``detection.redundancy.is_own_assembly_copy``).  *host_depth_ratio*:
+    ``depth_ratio`` of the contig named in ``redundancy_target``."""
     return is_own_assembly_copy(
         _float_or_none(row.get("redundancy_cov")),
         _float_or_none(row.get("redundancy_identity")),
         _float_or_none(row.get("depth_ratio")),
         _float_or_none(row.get("target_depth_ratio")),
         haplotig_min_identity=_SISTER_HAPLOTIG_MIN_IDENTITY,
+        host_depth_ratio=host_depth_ratio,
     )
 
 
@@ -444,12 +448,13 @@ def build_call(
     ref_candidates: Set[str],
     min_agree: float,
     min_votes: int = 2,
+    host_depth_ratio: Optional[float] = None,
 ) -> SisterCall:
     first_ref = row["assigned_ref_id"] if row["assigned_ref_id"] not in ("", "NA") else ""
     decision, ref_id, n_agree, closest = decide(
         votes, first_ref, ref_candidates, min_agree, min_votes,
     )
-    if decision in APPLIED_DECISIONS and redundant_with_own_chromosome(row):
+    if decision in APPLIED_DECISIONS and redundant_with_own_chromosome(row, host_depth_ratio):
         decision = "no_call_redundant"
     call = SisterCall(
         assembly=assembly,
@@ -600,10 +605,15 @@ def run_sister_anchoring(
         ref_cands = load_ref_candidates(
             Path(str(r.outprefix) + ".evidence_summary.tsv"), min_ref_bp,
         )
+        depth_by_name = {
+            row["contig"]: _float_or_none(row.get("depth_ratio"))
+            for row in rows_by_asm.get(a, [])
+        }
         for contig, row in cand_rows[a].items():
             calls[a][contig] = build_call(
                 a, row, votes.get(f"{a}{_SEP}{contig}", {}),
                 ref_cands.get(contig, set()), min_agree, min_votes,
+                host_depth_ratio=depth_by_name.get(row.get("redundancy_target") or ""),
             )
 
     all_calls = [c for a in sorted(calls) for c in calls[a].values()]

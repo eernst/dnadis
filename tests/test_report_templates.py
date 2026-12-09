@@ -154,18 +154,34 @@ def _contiguity_cases():
                    ("frag", 1, False, False, 0)]),
         ("chr15", [("p1", 1, True, True, 0, 1), ("p2", 1, True, True, 0, 2),
                    ("h", 2, True, True, 0)]),
+        # Collapsed copies (_COLLAPSED_BP): a copy is collapsed when at least
+        # half its length is at collapsed depth, summed over its pieces.
+        ("chr16", [("c", 1, True, True, 0)]),
+        ("chr17", [("c", 1, True, True, 0), ("s", 2, True, True, 0)]),
+        ("chr18", [("a", 1, True, False, 0), ("b", 1, False, True, 0)]),
+        ("chr19", [("a", 1, True, False, 0), ("b", 1, False, True, 0)]),
     ]
+
+
+# collapsed_bp of the 1 Mb test contigs; the others have none.
+_COLLAPSED_BP = {
+    "chr16_c": 600_000,
+    "chr17_c": 900_000, "chr17_s": 200_000,
+    "chr18_a": 800_000, "chr18_b": 100_000,
+    "chr19_a": 900_000, "chr19_b": 300_000,
+}
 
 
 @pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
 def test_contiguity_state_python_and_r_agree(tmp_path):
     """comparison.py and common.R compute the same per-chromosome state,
-    copy count and telomere flag from the same contigs."""
+    copy count, telomere flag and collapsed-copy count from the same contigs."""
     from dnadis.models import ContigClassification
+    from dnadis.analysis.copy_number import n_collapsed_copies as _n_collapsed_copies
     from dnadis.output.comparison import _chrom_contiguity_state
 
     rows = ["contig\toriginal_name\tclassification\tassigned_ref_id\tlength\t"
-            "ref_copy\tref_piece\thas_5p_telomere\thas_3p_telomere\tn_gaps"]
+            "ref_copy\tref_piece\thas_5p_telomere\thas_3p_telomere\tn_gaps\tcollapsed_bp"]
     expected = {}
     for ref_id, contigs in _contiguity_cases():
         clfs = []
@@ -179,14 +195,16 @@ def test_contiguity_state_python_and_r_agree(tmp_path):
             )
             c.ref_copy, c.has_5p_telomere, c.has_3p_telomere = copy, t5, t3
             c.n_gaps, c.ref_piece = gaps, piece
+            c.collapsed_bp = _COLLAPSED_BP.get(name)
             clfs.append(c)
             yn = lambda v: "yes" if v else "no"
             rows.append(f"{name}\t{name}\tchrom_assigned\t{ref_id}\t1000000\t"
                         f"{'' if copy is None else copy}\t{'' if piece is None else piece}\t"
-                        f"{yn(t5)}\t{yn(t3)}\t{gaps}")
+                        f"{yn(t5)}\t{yn(t3)}\t{gaps}\t{_COLLAPSED_BP.get(name, '')}")
         state, n_copies = _chrom_contiguity_state(clfs, 0)
         both = any(c.has_5p_telomere and c.has_3p_telomere for c in clfs)
-        expected[ref_id] = f"{state}|{n_copies}|{'TRUE' if both else 'FALSE'}"
+        expected[ref_id] = (f"{state}|{n_copies}|{'TRUE' if both else 'FALSE'}"
+                            f"|{_n_collapsed_copies(clfs)}")
     summary = tmp_path / "x.contig_summary.tsv"
     summary.write_text("\n".join(rows) + "\n")
     refs = tmp_path / "ref_lengths.tsv"
@@ -198,7 +216,8 @@ suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
 s <- read_dnadis_tsv("{summary}")
 r <- read_dnadis_tsv("{refs}")
 ct <- compute_chrom_contiguity(s, r)
-cat(paste0(ct$ref_id, "=", ct$state, "|", ct$n_copies, "|", ct$both_telo), sep = "\\n")
+cat(paste0(ct$ref_id, "=", ct$state, "|", ct$n_copies, "|", ct$both_telo, "|",
+           ct$n_collapsed), sep = "\\n")
 """
     proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
                           timeout=300)
@@ -207,8 +226,10 @@ cat(paste0(ct$ref_id, "=", ct$state, "|", ct$n_copies, "|", ct$both_telo), sep =
     assert got == expected
     assert expected["chr8"].startswith("gapped|") and expected["chr9"].startswith("single|")
     assert expected["chr10"].startswith("gapped|") and expected["chr11"].startswith("single|")
-    assert expected["chr12"] == "T2T|1|TRUE" and expected["chr13"].startswith("gapped|1|")
-    assert expected["chr14"].startswith("split|1|") and expected["chr15"] == "T2T|2|TRUE"
+    assert expected["chr12"] == "T2T|1|TRUE|0" and expected["chr13"].startswith("gapped|1|")
+    assert expected["chr14"].startswith("split|1|") and expected["chr15"] == "T2T|2|TRUE|0"
+    assert expected["chr16"] == "T2T|1|TRUE|1" and expected["chr17"] == "T2T|2|TRUE|1"
+    assert expected["chr18"].endswith("|0") and expected["chr19"].endswith("|1")
 
 
 @pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")

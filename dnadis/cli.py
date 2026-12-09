@@ -29,7 +29,6 @@ See README.md for full documentation and examples.
 from __future__ import annotations
 
 import argparse
-import statistics
 import sys
 import time
 import traceback
@@ -1558,28 +1557,11 @@ def _run_assembly_phases(
                 clf.depth_breadth_1x = ds.breadth_1x
                 clf.depth_breadth_10x = ds.breadth_10x
 
-        # Relative depth (copy-number signal): each contig's median depth over
-        # the chromosomal baseline (median depth of chromosome-scale chrom_assigned
-        # contigs; falls back to all chrom_assigned).  A ratio >> 1 flags
-        # amplification (e.g. an amplified circular element), orthogonally to
-        # the classification itself.
-        baseline_depths = [
-            c.depth_median for c in classifications
-            if c.classification == "chrom_assigned"
-            and c.is_chromosome_scale and c.depth_median
-        ]
-        if not baseline_depths:
-            baseline_depths = [
-                c.depth_median for c in classifications
-                if c.classification == "chrom_assigned" and c.depth_median
-            ]
-        if baseline_depths:
-            baseline = statistics.median(baseline_depths)
-            if baseline > 0:
-                depth_baseline = baseline
-                for clf in classifications:
-                    if clf.depth_median is not None:
-                        clf.depth_ratio = clf.depth_median / baseline
+        # Relative depth over single-copy depth, and collapsed copies
+        # (analysis/copy_number.py).
+        from dnadis.analysis.copy_number import annotate_copy_number
+        depth_baseline = annotate_copy_number(
+            classifications, work_dir / "read_depth" / "depth.regions.bed.gz")
 
         # Organelle candidates from more than one genome (another species'
         # organelles in the sample): the one with the most read bases wins.
@@ -2055,6 +2037,7 @@ def _run_assembly_phases(
         qry_gaps=qry_gaps,
         organelle_ref_cov=organelle_calls.set_ref_coverage,
         organelle_ref_name=organelle_calls.ref_name,
+        single_copy_depth=depth_baseline,
     )
     result.rearrangements = rearrangement_calls
     result.rearrangements_tsv = rearrangements_tsv

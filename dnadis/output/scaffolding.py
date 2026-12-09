@@ -643,12 +643,15 @@ def _own_assembly_copies(
     by_name = {c.new_name or c.original_name: c for c in classifications}
     out: Dict[str, str] = {}
     for clf in classifications:
-        if clf.classification != "chrom_fragment" or not is_own_assembly_copy(
-            clf.redundancy_cov, clf.redundancy_identity,
-            clf.depth_ratio, clf.target_depth_ratio,
-        ):
+        if clf.classification != "chrom_fragment":
             continue
         target = by_name.get(clf.redundancy_target or "")
+        if not is_own_assembly_copy(
+            clf.redundancy_cov, clf.redundancy_identity,
+            clf.depth_ratio, clf.target_depth_ratio,
+            host_depth_ratio=target.depth_ratio if target else None,
+        ):
+            continue
         ref_id = clf.assigned_ref_id or best_ref.get(clf.original_name, "")
         if (
             clf.redundancy_identity < DUPLICATE_MIN_IDENTITY

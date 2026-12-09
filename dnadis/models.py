@@ -275,7 +275,10 @@ class ContigClassification:
     rearrangement_candidates: Optional[str] = None  # Comma-separated off-target chromosomes (e.g., "chr2A,chr5B")
     # Circularity + relative depth (orthogonal annotations; drive circular_element)
     is_circular: Optional[bool] = None  # Circular contig per assembler evidence; None if unknown
-    depth_ratio: Optional[float] = None  # depth_median / chromosomal-baseline median depth (copy-number signal)
+    depth_ratio: Optional[float] = None  # depth_median / single-copy depth (copy-number signal)
+    # bp in 10 kb depth bins at >= 1.5x single-copy depth (analysis/copy_number.py):
+    # copies assembled as one, or amplified sequence.  None without read depth.
+    collapsed_bp: Optional[int] = None
     # Own-assembly redundancy (detection/redundancy.py): the region of a
     # chromosome-length contig that best explains this contig, and the depth
     # of that region.  None for chromosome-length contigs and contigs with no
@@ -284,7 +287,7 @@ class ContigClassification:
     redundancy_region: Optional[str] = None  # "start-end" on the target (1-based)
     redundancy_cov: Optional[float] = None  # fraction of this contig in that region
     redundancy_identity: Optional[float] = None  # gap-compressed identity there
-    target_depth_ratio: Optional[float] = None  # median depth of the region / baseline
+    target_depth_ratio: Optional[float] = None  # median depth of the region / single-copy depth
     # Why scaffolding kept this contig out of joins (own_assembly_copy,
     # chimeric_fragment, gap_ambiguous, no_gap_bracket,
     # out_of_reference_order); None otherwise
@@ -753,6 +756,9 @@ class ChromRefSummary:
     n_copies: int = 0      # copies among the chrom_assigned contigs (ref_copy values)
     state: str = "absent"  # see comparison.CHROM_STATE_LEVELS
     n_gaps: int = 0        # scaffold gaps in its chrom_assigned contigs
+    # copies with >= copy_number.COLLAPSED_COPY_FRAC of their length at >= 1.5x
+    # single-copy depth: each holds two or more copies of the chromosome
+    n_collapsed: int = 0
 
 
 @dataclass
@@ -852,6 +858,11 @@ class AssemblyResult:
     gap_bp: int = 0
     contig_n50: int = 0
     contig_l50: int = 0
+    # Read depth of one copy (analysis/copy_number.py:single_copy_depth) and the
+    # chromosome-set bp (chrom_assigned + chrom_fragment) at >= 1.5x that depth.
+    # None without read depth.
+    single_copy_depth: Optional[float] = None
+    collapsed_bp: Optional[int] = None
 
     # Organelle contigs (1 when complete, the set size when partial) and the
     # fraction of the organelle reference they cover

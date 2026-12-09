@@ -875,3 +875,70 @@ def test_contig_summary_writes_telomere_status_columns_last(tmp_path):
     assert header[-2:] == ["telomere_5p_status", "telomere_3p_status"]
     assert row[-2:] == ["present", "wrong_strand"]
     assert len(row) == len(header)
+
+
+# ---------------------------------------------------------------------------
+# Collapsed copies (collapsed_bp from read depth)
+# ---------------------------------------------------------------------------
+class TestCollapsedCopies:
+    def _clfs(self):
+        # chr1: one copy collapsed over 80% of its length; chr2: two copies,
+        # the second in two pieces of which only one is collapsed (40% of it).
+        a = _anchor("a", 1, True, True)
+        a.contig_len, a.collapsed_bp = 1_000_000, 800_000
+        b1 = _make_classification("b1", assigned_ref_id="chr2")
+        b1.ref_copy, b1.collapsed_bp = 1, 10_000
+        b2 = _make_classification("b2", assigned_ref_id="chr2")
+        b2.ref_copy, b2.collapsed_bp = 2, 800_000
+        b3 = _make_classification("b3", assigned_ref_id="chr2")
+        b3.ref_copy, b3.collapsed_bp = 2, 0
+        b3.contig_len = 1_000_000
+        frag = _make_classification("f", "chrom_fragment", 100_000)
+        frag.collapsed_bp = 50_000
+        return [a, b1, b2, b3, frag]
+
+    def test_n_collapsed_copies(self):
+        from dnadis.analysis.copy_number import n_collapsed_copies as _n_collapsed_copies
+
+        a, b1, b2, b3, _ = self._clfs()
+        assert _n_collapsed_copies([a]) == 1
+        assert _n_collapsed_copies([b1, b2, b3]) == 0
+        b3.collapsed_bp = 300_000  # 1.1 of 2 Mb
+        assert _n_collapsed_copies([b1, b2, b3]) == 1
+        b1.collapsed_bp = b2.collapsed_bp = b3.collapsed_bp = None  # no read depth
+        assert _n_collapsed_copies([b1, b2, b3]) == 0
+
+    def test_result_and_tsvs(self, tmp_path):
+        clfs = self._clfs()
+        r = _make_assembly_result(
+            classifications=clfs, tmp_path=tmp_path,
+            ref_lengths_norm={"chr1": 1_000_000, "chr2": 1_000_000})
+        assert r.collapsed_bp == 800_000 + 10_000 + 800_000 + 50_000
+        assert r.chrom_ref_coverage["chr1"].n_collapsed == 1
+        assert r.chrom_ref_coverage["chr2"].n_collapsed == 0
+        r.single_copy_depth = 21.5
+
+        out = tmp_path / "comparison_summary.tsv"
+        write_comparison_summary_tsv(out, [r])
+        header, row = (line.split("\t") for line in out.read_text().splitlines())
+        got = dict(zip(header, row))
+        assert got["n_chr_collapsed"] == "1"
+        assert got["single_copy_depth"] == "21.50"
+        assert got["collapsed_bp"] == str(r.collapsed_bp)
+
+        out = tmp_path / "chromosome_completeness.tsv"
+        write_chromosome_completeness_tsv(
+            out, [r], {"chr1": 1_000_000, "chr2": 1_000_000, "chr3": 1_000_000})
+        lines = [line.split("\t") for line in out.read_text().splitlines()]
+        col = lines[0].index("n_collapsed")
+        assert {row[0]: row[col] for row in lines[1:]} == {"chr1": "1", "chr2": "0", "chr3": "0"}
+
+    def test_no_read_depth_leaves_columns_empty(self, tmp_path):
+        r = _make_assembly_result(tmp_path=tmp_path)
+        assert r.collapsed_bp is None and r.single_copy_depth is None
+        out = tmp_path / "comparison_summary.tsv"
+        write_comparison_summary_tsv(out, [r])
+        header, row = (line.split("\t") for line in out.read_text().splitlines())
+        got = dict(zip(header, row))
+        assert got["collapsed_bp"] == "" and got["single_copy_depth"] == ""
+        assert got["n_chr_collapsed"] == ""

@@ -25,7 +25,7 @@ params:
   # Version of the TSV columns and values this template reads.  Bump it when
   # the template starts to need columns or values that older dnadis runs did
   # not write; refresh_reports.py then refuses to re-render older outputs.
-  output_schema: 6
+  output_schema: 7
 output:
   html_document:
     self_contained: __SELF_CONTAINED__
@@ -116,7 +116,7 @@ require_columns(comp_df, c("n_chr_t2t", "n_chr_gapped", "n_chr_split", "n_chr_mu
                 "comparison_summary.tsv")
 require_columns(ref_lengths, c("has_5p_telomere", "has_3p_telomere"), "ref_lengths.tsv")
 require_columns(compl_df, c("n_contigs", "is_chromosome_scale", "has_both_telomeres",
-                            "n_fragment", "n_copies", "state", "n_gaps"),
+                            "n_fragment", "n_copies", "state", "n_gaps", "n_collapsed"),
                 "chromosome_completeness.tsv")
 # Scaffold gaps (N runs) in the input sequences, for the contig-level N50s.
 any_gaps <- any(comp_df$n_gaps > 0, na.rm = TRUE)
@@ -1486,7 +1486,7 @@ ct_has <- has_any_chrom
 ```
 
 ```{r contiguity_cmp_intro, eval=ct_has, results='asis'}
-cat('<p class="section-intro">Per-reference-chromosome <b>assembly state</b> across assemblies — a companion to <b>Overview</b> (which encodes copy number and identity). Cell colour reflects how the chromosome is reconstructed from its assigned contigs. Assigned contigs that overlap on the reference are separate copies; contigs that tile it are pieces of one copy. <b>T2T</b>: every copy is one contig with telomeres at both ends and no scaffold gaps; <b>T2T with gaps</b>: as T2T, but at least one copy contains scaffold gaps (N runs) from the input; <b>single contig</b>: every copy is one contig; <b>split</b>: at least one copy is in two or more pieces; <b>fragments only</b>: only chromosome fragments (below the chromosome-length cutoff) are assigned; <b>absent</b>: nothing is assigned. A <b>&times;N badge</b> marks chromosomes assembled in N copies. A <b>+N badge</b> marks chromosomes that also carry N fragment contigs (often divergent duplicates or eccDNA rather than a broken chromosome); it does not change the state colour.</p>')
+cat('<p class="section-intro">Per-reference-chromosome <b>assembly state</b> across assemblies — a companion to <b>Overview</b> (which encodes copy number and identity). Cell color reflects how the chromosome is reconstructed from its assigned contigs. Assigned contigs that overlap on the reference are separate copies; contigs that tile it are pieces of one copy. <b>T2T</b>: every copy is one contig with telomeres at both ends and no scaffold gaps; <b>T2T with gaps</b>: as T2T, but at least one copy contains scaffold gaps (N runs) from the input; <b>single contig</b>: every copy is one contig; <b>split</b>: at least one copy is in two or more pieces; <b>fragments only</b>: only chromosome fragments (below the chromosome-length cutoff) are assigned; <b>absent</b>: nothing is assigned. A <b>&times;N badge</b> marks chromosomes assembled in N copies. A <b>+N badge</b> marks chromosomes that also carry N fragment contigs (often divergent duplicates or eccDNA rather than a broken chromosome); it does not change the state color. A <b>+Nc badge</b> marks N collapsed copies: copies with at least half their length at 1.5&times; single-copy read depth or more, which hold two or more copies of the chromosome assembled as one.</p>')
 ```
 
 ```{r contiguity_cmp_heatmap, eval=ct_has, fig.width=10, fig.height=max(3, n_asm * 0.34 + 2.4)}
@@ -1506,10 +1506,13 @@ ctdf <- compl_df %>%
                      "\nState: ", chrom_state_labels[as.character(state)],
                      "\nAssigned contigs: ", n_contigs,
                      "\nCopies: ", n_copies,
+                     ifelse(n_collapsed > 0,
+                            paste0(" (", n_collapsed, " collapsed: \u22651.5\u00d7 single-copy depth)"), ""),
                      "\nFragment contigs: ", n_fragment,
                      ifelse(n_gaps > 0, paste0("\nScaffold gaps: ", n_gaps), "")),
     badge = trimws(paste0(ifelse(n_copies > 1, paste0("\u00d7", n_copies), ""),
-                          ifelse(n_fragment > 0, paste0(" +", n_fragment), "")))
+                          ifelse(n_fragment > 0, paste0(" +", n_fragment), ""),
+                          ifelse(n_collapsed > 0, paste0(" +", n_collapsed, "c"), "")))
   )
 
 p_ct_hm <- ggplot(ctdf, aes(x = chrom_num, y = assembly, fill = state)) +
@@ -1519,8 +1522,9 @@ p_ct_hm <- ggplot(ctdf, aes(x = chrom_num, y = assembly, fill = state)) +
     # ggplot2 >= 3.5 draws no key for a state absent from the data unless
     # the layer asks for one, leaving a label without a swatch.
     show.legend = TRUE) +
-  # ×N copy badge and +N fragment-load badge (fragment contigs on top of the
-  # assigned ones).  A small white chip keeps it legible over any fill.
+  # ×N copy badge, +N fragment-load badge (fragment contigs on top of the
+  # assigned ones) and +Nc collapsed-copy badge.  A small white chip keeps it
+  # legible over any fill.
   ggiraph::geom_label_interactive(
     data = ctdf %>% filter(nzchar(badge)),
     aes(label = badge, tooltip = tooltip,
