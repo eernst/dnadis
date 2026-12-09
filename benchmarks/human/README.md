@@ -132,8 +132,8 @@ chromosome, and are compared on it.
 
 ## Baseline
 
-dnadis cd46f5f (2026-12-09), `run_dnadis.sh --cluster`, all five queries in
-one run (1 h 56 min from scratch on 1e14c9e; the cd46f5f rerun reused its
+dnadis with the reference-span gate (#106, 2026-12-09), `run_dnadis.sh --cluster`, all five queries in
+one run (1 h 56 min from scratch on 1e14c9e; the #106 rerun reused its
 alignments):
 
 | Query | hard | scored | unmatched calls |
