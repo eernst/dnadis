@@ -198,20 +198,127 @@ def test_calls_in_unscored_regions_stay_unmatched(tmp_path, results):
     assert [c["rearrangement_type"] for _, c in extra] == ["translocation"]
 
 
+SG_HEADER = "contig\toriginal_name\tclassification\tassigned_ref_id\tquery_subgenome\tseq_identity_vs_ref\n"
+
+
+def _hybrid(tmp_path: Path, rows, calls=()) -> Path:
+    res = tmp_path / "hyb"
+    _write(res / "h" / "h.contig_summary.tsv", SG_HEADER, rows)
+    if calls:
+        _write(res / "h" / "h.rearrangements.tsv", RE_HEADER, calls)
+    return res
+
+
+def test_subgenome_sets_follow_name_prefix(tmp_path):
+    res = _hybrid(tmp_path, [
+        ("chr1_s1", "hsa_chr1_MATERNAL", "chrom_assigned", "chr1", "s1", 0.997),
+        ("chr1_s2", "ptr_chr1_hap1_hsa1", "chrom_assigned", "chr1", "s2", 0.986),
+        ("chr2_s2_p1", "ptr_chr12_hap1_hsa2a", "chrom_assigned", "chr2", "s2", 0.985),
+        ("chr2_s1", "hsa_chr2_MATERNAL", "chrom_assigned", "chr2", "s2", 0.997),
+        ("chrX", "hsa_chrX_MATERNAL", "chrom_assigned", "chrX", "", 0.998),
+        ("contig_1", "hsa_chrM", "organelle_complete", "", "", ""),
+    ])
+    inv = _inv(tmp_path, [
+        ("sg1", "h", "chr1", "ref", "", "", "subgenome", 0, "subgenome:hsa_=s1,ptr_=s2", "scored", "yes"),
+        ("sg2", "h", "chr2", "ref", "", "", "subgenome", 0, "subgenome:hsa_=s1,ptr_=s2", "scored", "yes"),
+        ("none_x", "h", "chrX", "ref", "", "", "subgenome", 0, "subgenome:none", "hard", "yes"),
+        ("none_1", "h", "chr1", "ref", "", "", "subgenome", 0, "subgenome:none", "hard", "yes"),
+        ("empty", "h", "chr3", "ref", "", "", "subgenome", 0, "subgenome:none", "hard", "yes"),
+        ("all", "h", "*", "ref", "", "", "subgenome", 0, "subgenome:hsa_=s1,ptr_=s2", "scored", "yes"),
+    ])
+    out = {o.exp.id: o for o in ev.evaluate(res, inv)}
+    assert {k: o.status for k, o in out.items()} == {
+        "sg1": "pass", "sg2": "fail", "none_x": "pass", "none_1": "fail", "empty": "fail",
+        "all": "fail"}
+    assert "hsa_chrX_MATERNAL(chrX)=none" in out["all"].observed
+    assert out["sg1"].observed == "s1:1, s2:1"
+    assert out["sg2"].observed == "hsa_chr2_MATERNAL(chr2)=s2@0.997"
+
+
+def test_malformed_subgenome_spec_is_an_error(tmp_path):
+    res = _hybrid(tmp_path, [("c", "hsa_chr1", "chrom_assigned", "chr1", "", 0.997)])
+    inv = _inv(tmp_path, [("typo", "h", "chr1", "ref", "", "", "subgenome", 0, "subgenome:hsa_s1", "hard", "yes")])
+    with pytest.raises(ValueError, match="typo"):
+        ev.evaluate(res, inv)
+
+
+def test_typed_call_prefix_and_any_chromosome(tmp_path):
+    rows = [("chr2_p1", "hsa_chr2_MATERNAL", "chrom_assigned", "chr2", "s1", 0.997)]
+    human_fission = ("chr2_p1", "hsa_chr2_MATERNAL", "chr2", "fission", "", 0, 100, 0, 100, 100, "+", "high")
+    res = _hybrid(tmp_path, rows, [human_fission])
+    inv = _inv(tmp_path, [
+        ("ptr", "h", "chr2", "ref", "", "", "fission", 0, "call:fission@ptr_", "scored", "yes"),
+        ("any", "h", "*", "ref", "", "", "fission", 0, "call:fission", "scored", "yes"),
+    ])
+    out = {o.exp.id: o.status for o in ev.evaluate(res, inv)}
+    assert out == {"ptr": "fail", "any": "pass"}
+    # Only the prefixed row: the human-copy fission stays a candidate false positive.
+    assert len(ev.unmatched_calls(inv[:1], ev.read_results(res, ["h"]))) == 1
+
+
+def test_typed_call_matches_type_chromosome_and_confidence(tmp_path):
+    rows = [("chr2_s2_p1", "ptr_chr12_hap1_hsa2a", "chrom_assigned", "chr2", "s2", 0.985)]
+    fission = ("chr2_s2_p1", "ptr_chr12_hap1_hsa2a", "chr2", "fission", "", 0, 100, 0, 100, 100, "+")
+    inv = _inv(tmp_path, [("fis", "h", "chr2", "ref", "", "", "fission", 0, "call:fission", "scored", "yes")])
+    res = _hybrid(tmp_path, rows, [fission + ("high",)])
+    [o] = ev.evaluate(res, inv)
+    assert o.status == "pass"
+    assert ev.unmatched_calls(inv, ev.read_results(res, ["h"])) == []
+    res = _hybrid(tmp_path, rows, [fission + ("low",)])
+    assert ev.evaluate(res, inv)[0].status == "fail"
+
+
+def _load_make_hybrid():
+    path = _EVAL_PATH.with_name("make_hybrid.py")
+    spec = importlib.util.spec_from_file_location("human_benchmark_make_hybrid", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_make_hybrid_keeps_maternal_and_renames(tmp_path, monkeypatch):
+    import gzip
+    mh = _load_make_hybrid()
+    monkeypatch.setattr(mh, "N_HUMAN_NUCLEAR", 2)
+    monkeypatch.setattr(mh, "N_CHIMP", 2)
+    human, chimp = tmp_path / "h.fa.gz", tmp_path / "c.fa.gz"
+    with gzip.open(human, "wt") as fh:
+        fh.write(">chr1_MATERNAL desc\nACGT\nAC\n>chr1_PATERNAL\nTTTT\n>chrX_MATERNAL\nGG\n>chrM\nCC\n")
+    with gzip.open(chimp, "wt") as fh:
+        fh.write(">chr12_hap1_hsa2a\nAAAA\n>chrX_hap1_hsaX\nCCCC\n")
+    monkeypatch.setattr(mh, "source_files", lambda: {mh.HUMAN: human.name, mh.CHIMP: chimp.name})
+    out = tmp_path / "hyb.fa"
+    assert mh.main([str(tmp_path), out.name]) == 0
+    assert out.read_text() == (">hsa_chr1_MATERNAL\nACGT\nAC\n>hsa_chrX_MATERNAL\nGG\n>hsa_chrM\nCC\n"
+                               ">ptr_chr12_hap1_hsa2a\nAAAA\n>ptr_chrX_hap1_hsaX\nCCCC\n")
+    assert mh.is_current(out, human, chimp)
+    # A changed input (or builder) invalidates the record.
+    st = chimp.stat()
+    os.utime(chimp, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    assert not mh.is_current(out, human, chimp)
+    monkeypatch.setattr(mh, "N_CHIMP", 3)
+    with pytest.raises(SystemExit):
+        mh.build(human, chimp, tmp_path / "bad.fa")
+    assert not (tmp_path / "bad.fa").exists() and not (tmp_path / "bad.fa.part").exists()
+
+
 def test_shipped_inventory_parses():
     inv = ev.read_inventory()
     assert len({e.id for e in inv}) == len(inv)
     queries = {e.query for e in inv}
-    assert queries == {"chm13v1.0", "chm13v2.0_noY", "hg002v1.1", "grch38"}
+    assert queries == {"chm13v1.0", "chm13v2.0_noY", "hg002v1.1", "grch38", "hsa_ptr_hybrid"}
     for e in inv:
         assert e.check in ("hard", "scored", "info"), e.id
         assert e.coord_system in ("ref", "query"), e.id
         kind = e.expected.split(":", 1)[0]
-        assert kind in ("inversion", "no_call", "state", "copies", "class", "not_class", "none"), e.id
+        assert kind in ("inversion", "no_call", "state", "copies", "class", "not_class",
+                        "call", "subgenome", "none"), e.id
         if kind in ("inversion",) or (kind == "no_call" and e.chrom != "*"):
             assert e.start is not None and e.end is not None and e.start < e.end, e.id
         if e.check != "info":
             assert e.verified, f"{e.id}: unverified rows must be check=info"
+        if kind == "subgenome":
+            ev._subgenome_sets(e)  # raises on a malformed spec
 
 
 @pytest.mark.integration

@@ -30,6 +30,17 @@ Each inventory row names one expectation (``expected``):
     ``contig_summary.tsv`` classification of the contig whose
     ``original_name`` is ``chrom`` (``*_random``-style globs allowed with
     ``not_class``: every matching contig must pass).
+``call:<TYPE>`` / ``call:<TYPE>@<PREFIX>``
+    A ``medium``/``high`` ``rearrangements.tsv`` row of that
+    ``rearrangement_type`` (e.g. ``fission``) whose assigned reference is
+    ``chrom`` (``*``: any), on a contig whose ``original_name`` starts with
+    ``PREFIX`` when one is given; no coordinates.
+``subgenome:<PREFIX>=<SET>,...`` / ``subgenome:none``
+    Every ``chrom_assigned`` contig assigned to one of ``chrom`` (``*``: any
+    chromosome) has the
+    ``query_subgenome`` that the prefix of its ``original_name`` maps to
+    (``hsa_=s1,ptr_=s2``); with ``none``, an empty one (the chromosome was
+    not split).
 ``none``
     Documented, not expected to be visible to dnadis (``detectable=no``).
 
@@ -39,7 +50,7 @@ integration test asserts them), ``scored`` rows count towards recall
 
 Writes ``benchmark_report.tsv`` (one row per inventory row) and
 ``unmatched_calls.tsv`` (medium/high rearrangement calls that match no
-expected inversion: candidate false positives) to ``--out`` (default RESULTS_DIR).
+expected inversion or ``call:`` row: candidate false positives) to ``--out`` (default RESULTS_DIR).
 """
 from __future__ import annotations
 
@@ -240,6 +251,60 @@ def _check_class(qr: QueryResults, exp: Expectation) -> Tuple[bool, str]:
     return True, f"{len(rows)} contigs"
 
 
+def _on_chroms(exp: Expectation, ref_id: Optional[str]) -> bool:
+    """Whether *ref_id* is one of the row's chromosomes (``*``: any)."""
+    return bool(ref_id) and (exp.chrom == "*" or ref_id in _expand_chroms(exp.chrom))
+
+
+def _typed_calls(qr: QueryResults, exp: Expectation) -> List[Dict[str, str]]:
+    """Medium/high calls of the ``call:<TYPE>[@PREFIX]`` row's type on its
+    chromosome, on contigs named with PREFIX when one is given."""
+    want, _, prefix = exp.expected.split(":", 1)[1].partition("@")
+    return [c for c in qr.calls
+            if c["rearrangement_type"] == want and c["confidence"] in CALL_CONFIDENCES
+            and _on_chroms(exp, c.get("assigned_ref_id"))
+            and c.get("original_name", "").startswith(prefix)]
+
+
+def _subgenome_sets(exp: Expectation) -> Dict[str, str]:
+    """``PREFIX -> SET`` of a ``subgenome:`` row (empty for ``none``)."""
+    want = exp.expected.split(":", 1)[1]
+    if want == "none":
+        return {}
+    sets: Dict[str, str] = {}
+    for part in want.split(","):
+        prefix, eq, sg = part.partition("=")
+        if not eq or not prefix.strip() or not sg.strip():
+            raise ValueError(f"{exp.id}: expected subgenome:<PREFIX>=<SET>,... or "
+                             f"subgenome:none, got {exp.expected!r}")
+        sets[prefix.strip()] = sg.strip()
+    return sets
+
+
+def _check_subgenome(qr: QueryResults, exp: Expectation) -> Tuple[bool, str]:
+    sets = _subgenome_sets(exp)
+    rows = [r for r in qr.contigs
+            if r.get("classification") == "chrom_assigned"
+            and _on_chroms(exp, r.get("assigned_ref_id"))]
+    if not rows:
+        return False, "no chrom_assigned contig"
+    bad = []
+    for r in rows:
+        name, got = r.get("original_name", ""), (r.get("query_subgenome") or "").strip()
+        expected = next((sg for prefix, sg in sets.items() if name.startswith(prefix)), "")
+        if got != expected:
+            ident = r.get("seq_identity_vs_ref") or ""
+            bad.append(f"{name}({r['assigned_ref_id']})={got or 'none'}"
+                       + (f"@{ident}" if ident else ""))
+    if bad:
+        return False, "; ".join(bad[:6]) + (f"; +{len(bad) - 6} more" if len(bad) > 6 else "")
+    counts: Dict[str, int] = {}
+    for r in rows:
+        sg = (r.get("query_subgenome") or "").strip() or "none"
+        counts[sg] = counts.get(sg, 0) + 1
+    return True, ", ".join(f"{k}:{v}" for k, v in sorted(counts.items()))
+
+
 def evaluate_one(exp: Expectation, qr: QueryResults) -> Outcome:
     if exp.expected == "none":
         return Outcome(exp, "not_scored", "")
@@ -259,25 +324,37 @@ def evaluate_one(exp: Expectation, qr: QueryResults) -> Outcome:
     if kind in ("class", "not_class"):
         ok, obs = _check_class(qr, exp)
         return Outcome(exp, "pass" if ok else "fail", obs)
+    if kind == "call":
+        hits = _typed_calls(qr, exp)
+        return Outcome(exp, "pass" if hits else "fail", _describe(hits))
+    if kind == "subgenome":
+        ok, obs = _check_subgenome(qr, exp)
+        return Outcome(exp, "pass" if ok else "fail", obs)
     raise ValueError(f"{exp.id}: unknown expectation {exp.expected!r}")
 
 
 def unmatched_calls(inventory: List[Expectation], results: Dict[str, QueryResults]):
     """Medium/high calls that match no expected call of their query.
 
-    Only rows expecting a call (``inversion``) can explain a call: one inside
-    a ``none`` or ``no_call`` region is a candidate false positive too.
+    Only rows expecting a call (``inversion``, ``call:<TYPE>``) can explain a
+    call: one inside a ``none`` or ``no_call`` region is a candidate false
+    positive too.
     """
     out = []
     for q, qr in results.items():
-        expected_calls = [e for e in inventory if e.query == q and e.expected == "inversion"]
+        expected_inv = [e for e in inventory if e.query == q and e.expected == "inversion"]
+        expected_typed = [e for e in inventory
+                          if e.query == q and expectation_kind(e) == "call"]
         for c in qr.calls:
             if c["confidence"] not in CALL_CONFIDENCES:
                 continue
-            if not any(c in _calls_overlapping(QueryResults(calls=[c]), e, MIN_OVERLAP,
-                                               types=("inversion",))
-                       for e in expected_calls):
-                out.append((q, c))
+            one = QueryResults(calls=[c])
+            if any(c in _calls_overlapping(one, e, MIN_OVERLAP, types=("inversion",))
+                   for e in expected_inv):
+                continue
+            if any(_typed_calls(one, e) for e in expected_typed):
+                continue
+            out.append((q, c))
     return out
 
 
