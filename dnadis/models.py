@@ -534,7 +534,9 @@ class RdnaConsensus:
         sequence: The consensus/exemplar DNA sequence
         length: Length of the consensus sequence
         n_copies_extracted: Number of individual 45S copies extracted
-        n_copies_clustered: Number of copies in the largest cluster
+        n_copies_clustered: Number of copies in the largest cluster, among
+            the copies clustered (an even sample of at most
+            rdna_consensus.MAX_CLUSTER_COPIES when more were extracted)
         method: Method used to derive consensus ("cdhit+mafft", "cdhit_rep", "blast_central")
         sub_features: List of annotated sub-features (18S, ITS1, 5.8S, ITS2, 28S)
         source_contig: Contig from which the exemplar was extracted (if applicable)

@@ -538,7 +538,7 @@ By default, the tool builds a species-specific consensus 45S rDNA sequence from 
 **Pipeline:**
 1. Extract rDNA array regions from the assembly using BLAST against a reference 45S sequence (hits are joined across hit-free stretches up to the largest expected repeat unit, so an array including its IGS is one region)
 2. Detect the repeat period as the most common distance between recurrences of the same k-mer within array regions, within the expected repeat unit range (5–25 kb; 30–60 kb with `--rdna-ref human`)
-3. Cluster individual copies and select a consensus representative
+3. Cluster individual copies and select a consensus representative (an even sample of 300 copies along the arrays when there are more, so a fully assembled NOR does not give cd-hit-est and MAFFT thousands of units)
 4. Annotate rRNA sub-features (18S, 5.8S, 25S/28S) and internal transcribed spacers (ITS1, ITS2) using Infernal/cmscan with Rfam covariance models (or the reference's feature TSV, see below); the consensus is rotated to start at 18S, since a copy cut from the array at any point can split a gene across its ends
 5. Annotate every contig with the consensus; hits covering none of the transcribed region (18S to 25S/28S) are not loci, since the IGS of some species (Alu, L1 and other repeats in mammals) shares sequence with the rest of the genome. Write GFF3 file with hierarchical feature structure (rRNA_gene parent with rRNA and ITS children)
 6. Reclassify contigs that are mostly rDNA (array span ≥ `--rdna-min-cov` of the contig) as `rDNA`, including chromosome fragments; chromosome-length contigs with a reference assignment are not reclassified

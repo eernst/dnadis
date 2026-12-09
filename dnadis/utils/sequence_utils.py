@@ -12,7 +12,13 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-from dnadis.utils.io_utils import BgzfWriter, is_gzip_path, open_maybe_gzip, open_text_writer
+from dnadis.utils.io_utils import (
+    BgzfWriter,
+    is_gzip_path,
+    merge_intervals,
+    open_maybe_gzip,
+    open_text_writer,
+)
 from dnadis.utils.logging_config import get_logger
 
 logger = get_logger("sequence_utils")
@@ -336,6 +342,75 @@ def calculate_gc_content_fasta(fasta_path: Path) -> Dict[str, float]:
     if name is not None:
         gc_contents[name] = (gc_count / total_count) if total_count > 0 else 0.0
 
+    return gc_contents
+
+
+def calculate_gc_content_excluding(
+    fasta_path: Path,
+    exclude: Dict[str, List[Tuple[int, int]]],
+) -> Dict[str, float]:
+    """GC content of the listed sequences with the given intervals left out.
+
+    Streams through the FASTA and counts bases only in sequences named in
+    ``exclude``.  Intervals are 0-based, half-open ``(start, end)`` and may
+    overlap.  As in calculate_gc_content_fasta(), only A/C/G/T count toward
+    the denominator.  A sequence with no unambiguous base left is omitted.
+
+    Args:
+        fasta_path: Path to FASTA file (plain or gzipped)
+        exclude: Sequence name -> intervals to leave out
+
+    Returns:
+        Dict mapping each listed sequence found in the FASTA to the GC content
+        (0.0-1.0) of its remaining bases
+    """
+    masks = {n: merge_intervals(ivs)[0] for n, ivs in exclude.items() if ivs}
+    gc_contents: Dict[str, float] = {}
+    name: Optional[str] = None
+    spans: List[Tuple[int, int]] = []
+    span_i = pos = gc_count = total_count = 0
+
+    def _count(seq: str) -> None:
+        nonlocal gc_count, total_count
+        seq = seq.upper()
+        g_c = seq.count("G") + seq.count("C")
+        gc_count += g_c
+        total_count += g_c + seq.count("A") + seq.count("T")
+
+    def _finish() -> None:
+        if name is not None and total_count > 0:
+            gc_contents[name] = gc_count / total_count
+
+    with open_maybe_gzip(fasta_path, "rt") as fh:
+        for line in fh:
+            if line.startswith(">"):
+                _finish()
+                name = line[1:].strip().split()[0]
+                if name not in masks:
+                    name = None
+                    continue
+                spans = masks[name]
+                span_i = pos = gc_count = total_count = 0
+                continue
+            if name is None:
+                continue
+            seq = line.strip()
+            start, end = pos, pos + len(seq)
+            pos = end
+            # Count the parts of [start, end) outside the masked spans
+            while span_i < len(spans) and spans[span_i][1] <= start:
+                span_i += 1
+            cur = start
+            j = span_i
+            while j < len(spans) and spans[j][0] < end and cur < end:
+                s, e = spans[j]
+                if s > cur:
+                    _count(seq[cur - start:s - start])
+                cur = max(cur, e)
+                j += 1
+            if cur < end:
+                _count(seq[cur - start:])
+    _finish()
     return gc_contents
 
 

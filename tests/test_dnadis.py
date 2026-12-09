@@ -3838,3 +3838,321 @@ def test_fragment_debris_min_identity_defaults_by_mode():
     # An explicit value wins; a config template's empty value is unset.
     assert fragment_debris_min_identity_for("nucleotide", 0.95) == 0.95
     assert fragment_debris_min_identity_for("nucleotide", "") == 0.98
+
+
+def test_calculate_gc_content_excluding_matches_brute_force(tmp_path):
+    """Masked GC agrees with slicing the sequence, for spans that cross line
+    breaks, overlap, touch the ends and include Ns."""
+    import random
+    from dnadis.utils.sequence_utils import calculate_gc_content_excluding
+
+    rng = random.Random(7)
+    seqs = {
+        "a": "".join(rng.choice("ACGTN") for _ in range(1000)),
+        "b": "".join(rng.choice("ACGT") for _ in range(500)),
+        "c": "GGGG",
+    }
+    fa = tmp_path / "q.fa"
+    with open(fa, "w") as fh:
+        for name, seq in seqs.items():
+            fh.write(f">{name} desc\n")
+            for i in range(0, len(seq), 7):
+                fh.write(seq[i:i + 7] + "\n")
+    exclude = {
+        "a": [(0, 13), (100, 250), (240, 300), (995, 1000)],
+        "c": [(0, 4)],  # nothing left: omitted
+    }
+    got = calculate_gc_content_excluding(fa, exclude)
+
+    keep = [True] * len(seqs["a"])
+    for s, e in exclude["a"]:
+        for i in range(s, e):
+            keep[i] = False
+    rest = "".join(b for b, k in zip(seqs["a"], keep) if k)
+    acgt = sum(rest.count(b) for b in "ACGT")
+    assert set(got) == {"a"}
+    assert got["a"] == pytest.approx((rest.count("G") + rest.count("C")) / acgt)
+
+
+def test_rdna_array_does_not_lower_chromosome_confidence(tmp_path):
+    """A GC-rich 45S array inside an otherwise ideal chromosome must not push
+    it to low confidence: the array is left out of the GC deviation (the
+    SC566 Chr01 case, where a 2.4 Mb NOR array moved GC from 1.95 to 3.9
+    reference SDs)."""
+    from dnadis.classification.classifier import classify_all_contigs
+    from dnadis.detection.rdna_consensus import gc_excluding_rdna_arrays, rdna_gc_mask_spans
+
+    # 200 kb at GC 0.44 with a 20 kb array at GC 0.56 (100-120 kb):
+    # whole-contig GC 0.452, six reference SDs above the mean.
+    background = "GGGGGCCCCCC" + "A" * 7 + "T" * 7   # 11/25 = 0.44
+    array_unit = "GGGGGGGCCCCCCC" + "A" * 6 + "T" * 5  # 14/25 = 0.56
+    seq = background * 4000 + array_unit * 800 + background * 3200
+    fa = tmp_path / "asm.fa"
+    fa.write_text(">chr1\n" + "\n".join(seq[i:i + 80] for i in range(0, len(seq), 80)) + "\n")
+    query_gc = {"chr1": 0.452}
+
+    # Seed BLAST hits (1-based, inclusive) with IGS-like gaps between them
+    hits = {"chr1": [(100_001, 105_000), (108_001, 113_000), (116_001, 120_000)]}
+    spans = rdna_gc_mask_spans(hits, {"chr1"}, {"chr1": 200_000}, max_gap=25_000)
+    assert spans == {"chr1": [(100_000, 120_000)]}
+    gc_ex = gc_excluding_rdna_arrays(fa, spans)
+    assert gc_ex["chr1"] == pytest.approx(0.44)
+
+    ev = _minimal_chain_evidence(
+        [_make_macro_row("chr1", "chr1A", "+", 0, 200_000, 190_000, 0, 200_000)],
+        {("chr1", "chr1A"): 0.997},
+        {("chr1", "chr1A"): 200_000},
+    )
+
+    def classify(query_gc_ex_rdna):
+        clfs = classify_all_contigs(
+            query_fasta=fa,
+            query_lengths={"chr1": 200_000},
+            best_ref={"chr1": "chr1A"},
+            chr_like_minlen=50_000,
+            ev=ev,
+            ref_gene_counts={},
+            chrC_contig=None,
+            chrM_contig=None,
+            organelle_debris=set(),
+            rdna_contigs=set(),
+            cobionts={},
+            chromosome_debris=set(),
+            other_debris=set(),
+            add_subgenome_suffix=None,
+            query_gc=query_gc,
+            query_gc_ex_rdna=query_gc_ex_rdna,
+            ref_gc_mean=0.44,
+            ref_gc_std=0.002,
+            ref_lengths={"chr1A": 200_000},
+            synteny_mode="nucleotide",
+        )
+        (clf,) = [c for c in clfs if c.original_name == "chr1"]
+        return clf
+
+    whole = classify(None)
+    assert whole.classification == "chrom_assigned"
+    assert whole.gc_deviation == pytest.approx(6.0)
+    assert whole.classification_confidence == "low"
+
+    masked = classify(gc_ex)
+    assert masked.classification == "chrom_assigned"
+    assert masked.gc_deviation == pytest.approx(0.0, abs=1e-6)
+    assert masked.gc_content == pytest.approx(0.452)  # whole contig, as reported
+    assert masked.classification_confidence == "high"
+
+
+def test_blast_cache_keyed_on_options(tmp_path, monkeypatch):
+    """A cached BLAST output is rerun when max_hsps changes (the rDNA seed
+    search once kept 100 hits per contig and must not reuse those)."""
+    import dnadis.detection.blast as blast
+
+    calls = []
+
+    def fake_call(cmd, **kw):
+        calls.append(cmd)
+        Path(cmd[cmd.index("-out") + 1]).write_text("hit\n")
+        return 0
+
+    monkeypatch.setattr(blast, "have_exe", lambda exe: True)
+    monkeypatch.setattr(blast.subprocess, "call", fake_call)
+    q = tmp_path / "q.fa"
+    q.write_text(">a\nACGT\n")
+    out = tmp_path / "out.txt"
+
+    blast.run_blastn_megablast(q, [str(tmp_path / "db")], out, threads=1, max_hsps=100)
+    blast.run_blastn_megablast(q, [str(tmp_path / "db")], out, threads=1, max_hsps=100)
+    assert len(calls) == 1  # same options: reused
+    blast.run_blastn_megablast(q, [str(tmp_path / "db")], out, threads=1, max_hsps=50000)
+    assert len(calls) == 2
+    assert calls[-1][calls[-1].index("-max_hsps") + 1] == "50000"
+
+
+def test_rdna_gc_mask_spans_skips_mostly_rdna_contigs():
+    """A contig more than half rDNA keeps its whole GC (no mask), so its
+    deviation is never judged on a few kb of flank."""
+    from dnadis.detection.rdna_consensus import rdna_gc_mask_spans
+
+    hits = {
+        "chr1": [(1_001, 2_000)],                 # 1% masked
+        "frag": [(1, 30_000), (40_001, 75_000)],  # 75% masked: kept whole
+        "other": [(1, 100)],                      # not a candidate
+    }
+    lengths = {"chr1": 100_000, "frag": 100_000, "other": 100_000}
+    spans = rdna_gc_mask_spans(hits, {"chr1", "frag"}, lengths, max_gap=25_000)
+    assert spans == {"chr1": [(1_000, 2_000)]}
+
+
+def test_gc_without_rdna_arrays_masks_baseline_too(tmp_path):
+    """The CLI wiring: chromosome GC without its arrays feeds both the
+    per-contig deviation and the assembly baseline."""
+    from dnadis.cli import _gc_without_rdna_arrays
+
+    bg = "GGGGGCCCCCC" + "A" * 7 + "T" * 7   # 0.44
+    arr = "GGGGGGGCCCCCCC" + "A" * 6 + "T" * 5  # 0.56
+    seqs = {
+        "chr1": bg * 4000 + arr * 800 + bg * 3200,  # 200 kb, 20 kb array
+        "chr2": bg * 8000,
+        "frag": bg * 400,
+    }
+    fa = tmp_path / "asm.fa"
+    fa.write_text("".join(f">{n}\n{s}\n" for n, s in seqs.items()))
+    qry_gc = {"chr1": 0.452, "chr2": 0.44, "frag": 0.44}
+    gc_ex, mean, std = _gc_without_rdna_arrays(
+        qry=fa,
+        qry_gc=qry_gc,
+        qry_lengths={n: len(s) for n, s in seqs.items()},
+        rdna_hit_intervals={"chr1": [(100_001, 110_000), (112_001, 120_000)]},
+        contigs={"chr1", "chr2", "frag"},
+        chromosome_contigs={"chr1", "chr2"},
+        max_gap=25_000,
+        fallback_mean=None,
+        fallback_std=None,
+    )
+    assert gc_ex == {"chr1": pytest.approx(0.44)}
+    assert mean == pytest.approx(0.44)
+    assert std == pytest.approx(0.0, abs=1e-9)
+
+    # No chromosome contigs: the reference baseline is used
+    _, mean, std = _gc_without_rdna_arrays(
+        qry=fa, qry_gc=qry_gc, qry_lengths={"chr1": 200_000}, rdna_hit_intervals={},
+        contigs=set(), chromosome_contigs=set(), max_gap=25_000,
+        fallback_mean=0.43, fallback_std=0.002,
+    )
+    assert (mean, std) == (0.43, 0.002)
+
+
+def test_makeblastdb_rebuilds_for_another_fasta(tmp_path, monkeypatch):
+    """A database built from one FASTA is rebuilt when pointed at another,
+    even an older one (switching --rdna-ref), and adopted when unrecorded."""
+    import os
+    import dnadis.detection.blast as blast
+
+    built = []
+
+    def fake_call(cmd, **kw):
+        built.append(cmd[cmd.index("-in") + 1])
+        Path(cmd[cmd.index("-out") + 1] + ".nsq").write_text("db")
+        return 0
+
+    monkeypatch.setattr(blast, "have_exe", lambda exe: True)
+    monkeypatch.setattr(blast.subprocess, "call", fake_call)
+    a, b = tmp_path / "a.fa", tmp_path / "b.fa"
+    a.write_text(">a\nACGT\n")
+    b.write_text(">b\nACGTACGT\n")
+    os.utime(b, (1, 1))  # older than any database
+    db = tmp_path / "db"
+
+    blast.run_makeblastdb(a, db)
+    blast.run_makeblastdb(a, db)
+    assert len(built) == 1
+    blast.run_makeblastdb(b, db)
+    assert built == [str(a), str(b)]
+
+    # A database from before the source was recorded is adopted
+    Path(f"{db}.source").unlink()
+    blast.run_makeblastdb(b, db)
+    assert len(built) == 2 and Path(f"{db}.source").exists()
+
+
+def test_blast_adopts_unrecorded_output_unless_told_not_to(tmp_path, monkeypatch):
+    """An output from before options were recorded is reused (no blastn
+    needed); the rDNA seed search, whose options changed, reruns."""
+    import dnadis.detection.blast as blast
+
+    calls = []
+    monkeypatch.setattr(blast, "have_exe", lambda exe: False)
+    monkeypatch.setattr(blast.subprocess, "call", lambda cmd, **kw: calls.append(cmd) or 0)
+    q = tmp_path / "q.fa"
+    q.write_text(">a\nACGT\n")
+    out = tmp_path / "out.txt"
+    out.write_text("hit\n")
+
+    blast.run_blastn_megablast(q, [str(tmp_path / "db")], out, threads=1, max_hsps=100)
+    assert not calls and Path(f"{out}.args").exists()
+
+    Path(f"{out}.args").unlink()
+    with pytest.raises(RuntimeError, match="blastn executable not found"):
+        blast.run_blastn_megablast(q, [str(tmp_path / "db")], out, threads=1,
+                                   max_hsps=50000, reuse_unrecorded=False)
+
+
+def test_failed_blastn_leaves_no_output(tmp_path, monkeypatch):
+    """A blastn run that fails partway leaves no output (or options record)
+    for the next run to reuse: it writes to <output>.tmp, renamed on success."""
+    import dnadis.detection.blast as blast
+
+    def failing_call(cmd, **kw):
+        Path(cmd[cmd.index("-out") + 1]).write_text("half of the hits\n")
+        return 1
+
+    monkeypatch.setattr(blast, "have_exe", lambda exe: True)
+    monkeypatch.setattr(blast.subprocess, "call", failing_call)
+    q = tmp_path / "q.fa"
+    q.write_text(">a\nACGT\n")
+    out = tmp_path / "out.txt"
+    with pytest.raises(RuntimeError, match="blastn failed"):
+        blast.run_blastn_megablast(q, [str(tmp_path / "db")], out, threads=1)
+    assert not out.exists()
+    assert not Path(f"{out}.args").exists()
+    assert not Path(f"{out}.tmp").exists()
+
+
+def test_makeblastdb_rebuilds_unfinished_build(tmp_path, monkeypatch):
+    """Database files left by a makeblastdb run that was killed (the
+    <db>.building marker is still there) are rebuilt, not adopted."""
+    import dnadis.detection.blast as blast
+
+    built = []
+
+    def fake_call(cmd, **kw):
+        built.append(cmd)
+        Path(cmd[cmd.index("-out") + 1] + ".nsq").write_text("db")
+        return 0
+
+    monkeypatch.setattr(blast, "have_exe", lambda exe: True)
+    monkeypatch.setattr(blast.subprocess, "call", fake_call)
+    fa = tmp_path / "a.fa"
+    fa.write_text(">a\nACGT\n")
+    db = tmp_path / "db"
+
+    # A killed build: partial files and the marker, no source record
+    Path(f"{db}.nsq").write_text("partial")
+    Path(f"{db}.building").write_text("x\n")
+    blast.run_makeblastdb(fa, db)
+    assert len(built) == 1
+    assert not Path(f"{db}.building").exists() and Path(f"{db}.source").exists()
+
+    blast.run_makeblastdb(fa, db)
+    assert len(built) == 1  # finished build: reused
+
+
+def test_rdna_seed_blast_warns_at_hsp_cap(tmp_path, monkeypatch):
+    """A contig whose seed hits reach the max_hsps cap is reported, since
+    its array span (and GC mask) may be cut short."""
+    import dnadis.detection.rdna as rdna
+
+    warned = []
+    monkeypatch.setattr(rdna.logger, "warning", lambda msg, *a, **k: warned.append(msg))
+    monkeypatch.setattr(rdna, "RDNA_SEED_MAX_HSPS", 3)
+    monkeypatch.setattr(rdna, "run_makeblastdb", lambda *a, **k: None)
+
+    def fake_blast(query_fasta, db_paths, output_path, **kw):
+        rows = [("capped", i * 100 + 1, i * 100 + 90) for i in range(3)] + [("fine", 1, 90)]
+        output_path.write_text("".join(
+            f"{q}\tref\t99.0\t90\t0\t0\t{s}\t{e}\t1\t90\t0\t100\n" for q, s, e in rows))
+
+    monkeypatch.setattr(rdna, "run_blastn_megablast", fake_blast)
+    ref = tmp_path / "ref.fa"
+    ref.write_text(">ref\nACGT\n")
+    (tmp_path / "rdna").mkdir()
+    rdna.detect_rdna_contigs(
+        query_fasta=tmp_path / "q.fa",
+        query_lengths={"capped": 1000, "fine": 1000},
+        rdna_ref=ref,
+        work_dir=tmp_path / "rdna",
+        threads=1,
+        min_coverage=0.5,
+        exclude_contigs=set(),
+    )
+    assert len(warned) == 1 and warned[0].startswith("capped:")
