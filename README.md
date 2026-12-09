@@ -97,10 +97,10 @@ No user configuration is required. The feature runs automatically whenever multi
 - [BLAST+](https://blast.ncbi.nlm.nih.gov/) ≥ 2.10 (for `-mt_mode`) - organelle/rDNA detection
 
 **Optional:**
-- [minimap2](https://github.com/lh3/minimap2) or [mm2plus](https://github.com/lh3/mm2plus) - nucleotide synteny QA and read alignment for depth analysis
-- [samtools](https://github.com/samtools/samtools) - BAM/CRAM handling for depth analysis
-- [mosdepth](https://github.com/brentp/mosdepth) - efficient depth calculation
-- [rasusa](https://github.com/mbhall88/rasusa) - FASTQ downsampling for depth analysis
+- [minimap2](https://github.com/lh3/minimap2) or [mm2plus](https://github.com/lh3/mm2plus) - nucleotide synteny QA and read mapping for depth analysis
+- [samtools](https://github.com/samtools/samtools) - BAM/CRAM handling for depth analysis; `bgzip` (htslib) decompresses BGZF reads in parallel
+- [mosdepth](https://github.com/brentp/mosdepth) - window depth from the sorted BAM
+- [isa-l](https://github.com/intel/isa-l) (`igzip`) or [pigz](https://zlib.net/pigz/) - faster decompression of non-BGZF gzipped reads (optional; `gzip` otherwise)
 - [tidk](https://github.com/tolkit/telomeric-identifier) ≥ 0.5.0 - telomere calls (`tidk ends`) and finding the telomere repeat from the reference sequence ends; without it, a built-in caller with the same rules is used and `--telomere-motif` defaults to TTTAGGG
 - [centrifuger](https://github.com/mourisl/centrifuger) - cobiont detection
 - [taxonkit](https://github.com/shenwei356/taxonkit) + NCBI taxonomy database - taxonomic lineage for cobiont table (see below)
@@ -147,7 +147,7 @@ conda create -n dnadis -c conda-forge -c bioconda \
     miniprot gffread blast mm2plus 'tidk>=0.5.0' \
     ragtag \
     mafft trimal iqtree \
-    samtools mosdepth rasusa \
+    samtools mosdepth isa-l \
     centrifuger taxonkit infernal cd-hit \
     executorlib pysqa h5py \
     r-base r-ggplot2 r-dplyr r-readr r-stringr r-tibble r-tidyr \
@@ -280,23 +280,29 @@ Gap-compressed identity (minimap2 `de`) is used because accessions differ by ins
 | `--reads` | Reads for depth analysis (FASTQ/BAM/CRAM). Auto-detects format. | none |
 | `--reads-type` | Read type: `lrhq`, `r9`, or `sr` | lrhq |
 | `--skip-depth` | Skip depth analysis even if `--reads` provided | off |
-| `--depth-window-size` | Window size for mosdepth | 1000 |
-| `--depth-target-coverage` | Target coverage for downsampling before alignment (0 to disable) | 0 |
-| `--keep-depth-bam` | Keep aligned BAM file after depth analysis | off |
+| `--depth-window-size` | Window size for depth | 1000 |
+| `--depth-fast-chaining` / `--no-depth-fast-chaining` | With `lrhq` reads, align with `-x lr:hqae --rmq=no -U50,200` (2–2.75× less mapping CPU in maize), or with `-x lr:hqae` unchanged | on |
+| `--depth-target-coverage` | Sample reads to this coverage of the assembly while streaming them to the mapper (0: all reads) | 0 |
+| `--depth-sampling` | `bernoulli` (each read with a fixed probability) or `head` (reads from the start of the file) | bernoulli |
+| `--keep-depth-bam` | Keep the aligned BAM after depth analysis | off |
 
 The `--reads` option accepts:
 - FASTQ files (`.fq`, `.fastq`, `.fq.gz`, `.fastq.gz`)
 - Unaligned BAM/CRAM files (will be aligned with minimap2)
 - Pre-aligned BAM/CRAM files (used directly)
 
-Read type to minimap2 preset mapping:
-- `lrhq` → `-x lr:hqae` (PacBio HiFi, ONT R10; high-quality long reads with error rate < 1%)
+Read type to mapper settings:
+- `lrhq` (PacBio HiFi, ONT R10; high-quality long reads with error rate < 1%) → `-x lr:hqae --rmq=no -U50,200` (`-x lr:hqae` with `--no-depth-fast-chaining`)
 - `r9` → `-x map-ont` (ONT R9 reads, standard accuracy)
 - `sr` → `-x sr` (Illumina short reads)
 
-**Read downsampling**: If `--depth-target-coverage` is set to a non-zero value (e.g., 20 for 20X coverage), reads are automatically downsampled before alignment using rasusa (for FASTQ) or samtools (for BAM/CRAM). This reduces computational time while maintaining sufficient coverage for depth-based quality assessment. Pre-aligned BAM/CRAM files are not downsampled. Default: 0 (disabled).
+**Depth**: reads are aligned (`-a`), sorted, and mosdepth computes window depth (`read_depth/depth.regions.bed.gz`); the BAM is kept with `--keep-depth-bam` (read evidence for the fusion misjoin check). Depth from chaining-only mapping (PAF, no base-level alignment or sort) was benchmarked and not adopted: on a maize assembly it matched on chromosomes but was off by −20% to +50% (10th–90th percentile) on repeat-rich unplaced scaffolds.
 
-**Depth caching**: Alignment and depth results are cached and automatically reused on subsequent runs if inputs match. Use `--keep-depth-bam` to retain the aligned BAM file after depth calculation (default: deleted to save space). Cached depth results can be reused even if the BAM is deleted.
+**Faster alignment**: in maize, lr:hqae spends most of its CPU chaining through high-copy minimizers, not on base-level alignment. By default (`--depth-fast-chaining`) alignment uses plain DP chaining and a lower occurrence cap (`--rmq=no -U50,200`); `--no-depth-fast-chaining` keeps lr:hqae as is. Compared with lr:hqae on the same reads, mapping CPU was 2–2.75× lower, per-contig depth matched within 1.2%, and the BAM kept 93–98% of the clipped-read sites the fusion misjoin check uses (~25% fewer supplementary alignments). Read depth on all reads of a 2.4 Gb maize assembly (46× ONT) went from 3 h 18 min to ~1 h 32 min on 32 threads. See `benchmarks/read_depth/README.md`.
+
+**Read sampling**: reads are read once and streamed to the mapper (BGZF with `bgzip -@`, other gzip with `igzip`/`pigz`/`gzip`, BAM/CRAM with `samtools fastq`); nothing is written to disk. With `--depth-target-coverage` (e.g. 20), only enough reads for that coverage of the assembly are mapped. `--depth-sampling bernoulli` (default) keeps each read with probability target bases ÷ estimated total bases (from the first 5,000 reads' bases per file byte times the file size; seeded, so reruns pick the same reads) and reads the whole file; decompression runs alongside the mapper and adds little wall time. `head` takes reads from the start of the file and stops reading there. It is only safe when file order is unrelated to anything that changes depth: a file joining several runs or plants is in run order, and on a merged maize ONT file the first reads put unplaced scaffolds at ~30% lower depth than the whole set. It is wrong for reads in genome order: a BAM/CRAM declaring `SO:coordinate` is sampled with `bernoulli` instead, and a head sample that covers under half of the contigs ≥ 1 Mb is redone with `bernoulli`. Sampling trades accuracy for time: at 15–25× a few `target_depth_ratio` values near 0.75 cross it compared with all reads. Depth columns reflect the sampled coverage; `depth_ratio` and `target_depth_ratio` are relative and do not depend on it. Pre-aligned BAM/CRAM files are used as they are. Default: 0 (all reads).
+
+**Depth caching**: Alignment and depth results are cached and automatically reused on subsequent runs if inputs and depth settings match. Use `--keep-depth-bam` to retain the aligned BAM file after depth calculation (default: deleted to save space). Cached depth results can be reused even if the BAM is deleted.
 
 ### Synteny mode selection
 

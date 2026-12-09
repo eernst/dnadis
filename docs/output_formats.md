@@ -125,11 +125,11 @@ These columns provide the underlying evidence used to determine classification c
 
 ### Read Depth Columns
 
-These columns are populated when `--reads` is provided. They contain per-contig read depth statistics computed by mosdepth.
+These columns are populated when `--reads` is provided. They contain per-contig read depth statistics from 1 kb window depths (`--depth-window-size`): computed by mosdepth from a sorted BAM of the reads aligned to the assembly. With `--depth-target-coverage`, absolute depths reflect the sampled coverage; `depth_ratio` and `target_depth_ratio` do not depend on it.
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `depth_mean` | float | Mean read depth across the contig (computed by mosdepth) |
+| `depth_mean` | float | Mean read depth across the contig |
 | `depth_median` | float | Median read depth across the contig |
 | `depth_std` | float | Standard deviation of read depth across windows |
 | `depth_breadth_1x` | float | Fraction of bases with ≥1x coverage (0.0-1.0) |

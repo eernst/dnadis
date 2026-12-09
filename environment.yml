@@ -34,8 +34,8 @@ dependencies:
 
   # --- Read depth & BAM handling ---
   - samtools
-  - mosdepth
-  - rasusa
+  - mosdepth     # depth from a BAM (--depth-method bam / --keep-depth-bam)
+  - isa-l        # igzip: fast decompression of non-BGZF gzipped reads
   - pysam        # read evidence for misjoin calls (dnadis misjoin --bam)
 
   # --- Telomeres ---
