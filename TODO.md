@@ -87,3 +87,15 @@ Before widening:
 - A fragment is dropped only beside a neighbour that stays. If host pieces
   can be dropped too, fragments inside them may then be kept, so recount the
   dropped fragments after widening.
+
+## Size filter for rearrangements in the reports
+
+The rearrangements section of the assembly report has an interactive
+minimum-confidence filter (radio buttons, `filterRearr()` in
+`assembly_report.tmpl.Rmd`), but no way to hide calls by size. Add a
+minimum-span control (e.g. a slider or preset thresholds such as 100 kb,
+1 Mb, 10 Mb on `span_bp`) that combines with the confidence filter: a row
+shows only when it passes both. The confidence labels show call counts per
+level; with both filters, those counts should reflect the current span
+threshold. Check whether the comparison report's rearrangement summaries
+(the `Rearr` count per assembly) need the same control.
