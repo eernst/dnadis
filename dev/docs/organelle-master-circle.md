@@ -331,15 +331,70 @@ u1. 601 kb is the shortest single circle through these reads. dnadis should
 write it and report the over-cap visits, not force a shorter sequence.
 
 (Node names in the polished-input runs differ: there, u6 was u25 and u5 was
-u17.)
+u17. Node numbering is now deterministic. Earlier prototype runs hashed
+k-mers with Python's per-process salted `hash`, so names could change between
+pass 1 and pass 2. The SC566 rerun with the fixed hash gives the same circle
+and the same node set under new names.)
+
+## Maize L53 and Cateto, from the assembly GFA alone
+
+Inputs:
+
+* the hifiasm `p_utg` GFA only (`--gfa`, seeded against B73 chrM, AGPv3);
+* the pre-polish curated chrM contigs, used only as a containment check
+  (`--check-fasta`);
+* reads: L53 ULK reads, and all Cateto reads.
+
+Containment is measured in 5 kb windows of each contig and 2 kb windows of
+B73 chrM (569,630 bp), as for SC566. Aligning whole contigs at once
+under-reports rearranged contigs. For example, it gave 84% for L53
+`scaffold_35`, whose missing 34 kb is in the circle at MAPQ 60.
+
+| | SC566 (GFA unitigs) | L53 | Cateto |
+|---|---|---|---|
+| mito unitigs (seed components) | 8 (1) | 26 (1) | 9 (1) |
+| graph nodes, homogenizing edits | 6, 0 | 27, 0 | 18, 0 |
+| distinct sequence | 424 kb | 556 kb | 533 kb |
+| single-copy depth | 302x | 235x | 122x |
+| removed / left out | 0 / 0 | 0 / 3 (1.6-1.8 kb, 0-1x) | 0 / 1 (1.3 kb) |
+| **circle** | **601,016 bp** | **678,920 bp** | **566,042 bp** |
+| configurations | 2 | 8 | 4 |
+| visits over the depth cap | 3 nodes +1 | 7 nodes +1 | 2 nodes +1 |
+| read junctions not in the graph (≥ 2 reads) | none | 6 (64, 13, 9, 5, 3, 2 reads) | 3 (15, 14, 8 reads) |
+| input contigs in circle (5 kb windows ≥ 99.5%) | ptg000019l 1.000 | scaffold_17 1.000, _35 0.977, _38 1.000, _69 1.000 | scaffold_14 0.994 |
+| reference windows in circle at ≥ 90% / ≥ 99.5% | 0.983 / 0.983 | 0.996 / 0.996 | 0.905 / 0.884 |
+
+Observations:
+
+* **One seed component covers each mitogenome.** With no polishing damage
+  in the input, nothing needs homogenizing and almost nothing is removed.
+  L53's four chrM pieces (`organelle_partial`, 988 kb in total) come out as
+  one 679 kb circle. Cateto's 776 kb walk becomes a 566 kb circle.
+* **L53 matches B73 closely** (99.6% of B73 windows at ≥ 99.5%). **Cateto
+  does not:** 90.5% of B73 is present, and only 63% at ≥ 99.99%.
+  * The ~59 kb of B73 chrM that Cateto's mito unitigs lack aligns only to
+    nuclear unitigs, so it is probably absent from Cateto's mitogenome.
+  * Cateto therefore carries a different cytoplasm from B73. The circle
+    follows the reads, not the reference, as intended.
+* **Over-cap visits and read junctions missing from the graph.** Both maize
+  lines have read-supported junctions that the hifiasm graph lacks: L53
+  u14- -> u16+ with 64 reads against 235x single-copy depth, and Cateto
+  u2+ -> u4+ and u13+ -> u15- with 14-15 reads against 122x. These
+  are minor arrangements at about 10-30% frequency, probably recombination
+  across repeats shorter than k, which the graph cannot represent. They are
+  also the likely reason the circle needs over-cap visits. Since dnadis
+  cannot spell a junction the inputs do not contain, it reports them (see
+  Limitations).
+* L53's 8 configurations and Cateto's 4 are equally short circles. They
+  differ only in the order of repeat exits.
 
 ## Comparison with organelle assemblers
 
 | Tool | Input | Result |
 |---|---|---|
 | Oatk 1.0 `pathfinder` (OatkDB v20230921 magnoliopsida) | hifiasm p_utg organelle components | linear only: 866 + 177 kb (read depth) or 626 + 218 + 177 kb (hifiasm `rd:i`). Contains the whole 601 kb circle |
-| Oatk 1.0, from reads (`syncasm`, k 1001 and 501) | SC566 reads | *running* |
-| PMAT2 2.2.0 `autoMito` (no correction, and in HiFi mode) | SC566 reads | *running* |
+| Oatk 1.0, from reads (`syncasm`, k 1001 and 501) | SC566 reads | k 501: crashed (bus error) after k-mer counting. k 1001: *running* |
+| PMAT2 2.2.0 `autoMito` (no correction, and in HiFi mode) | SC566 reads | *running*. Both runs logged an internal error (exit 134) from the bundled assembler and continued |
 
 ## CLI and output changes
 
@@ -421,13 +476,19 @@ bounded by the reads on the chrM contigs.
   write the minimum set of circles consistent with the depth caps (the
   circulation without the connectivity cuts), as `chrM_sub1`, ... in a
   separate FASTA.
-* **Thresholds from one genome.** The depth rules (0.15x removal, 0.5x
-  optional, ≥ 5 kb) and max_div 1% are tuned on SC566 only. Before turning
-  `auto` on, test on:
-  * L53 and Cateto chrM (from GFA, and from the polished contigs to exercise
-    `suspect_polish`);
+* **Thresholds from few genomes.** The depth rules (0.15x removal, 0.5x
+  optional, ≥ 5 kb) and max_div 1% were tuned on SC566. On L53 and Cateto
+  from the GFA they barely apply: no removals, and only 1.3-1.8 kb nodes are
+  left out. Still to test before turning `auto` on:
+  * L53 from its polished contig, to exercise `suspect_polish` (~15 kb
+    altered);
   * a plastome (it should reduce to today's unit);
-  * a simulated recombining mitogenome.
+  * a simulated recombining mitogenome;
+  * an assembly without a GFA (e.g. Flye).
+* **Minor arrangements across short repeats.** Read junctions the graph
+  lacks (L53, Cateto: 8-64 reads, 10-30% of single-copy depth) cannot be
+  added, because the graph has no sequence for them. They should be listed
+  in `<asm>.chrM_graph.tsv` with their read counts.
 * **Polished contigs without reads or GFA.** Nothing can be checked. The
   circle is built from the contig as is and reported as `unverified`.
 * **Homogenizing drops copy variants.** A real SNP between two copies of a
@@ -457,7 +518,11 @@ bounded by the reads on the chrM contigs.
   read-supported circle. Pass 1 writes the node FASTA; map the reads to it;
   pass 2 reruns with the PAF.
   * `--fasta` inputs, plus `--gfa`, `--gfa-paf` and `--target` for a GFA
-    subgraph.
+    subgraph. Either kind of input alone is enough.
+  * `--check-fasta` sequences are only checked for containment, not added to
+    the graph.
+  * Node names are deterministic (blake2b k-mer hash), so pass 1 and pass 2
+    agree.
   * Writes `*.circle.fa`, `*.nodes.tsv` (depth, cap, visits, status) and
     `*.junctions.tsv` (read-spanned junctions, whether in the graph, circle
     uses).
@@ -471,3 +536,6 @@ bounded by the reads on the chrM contigs.
   * `unitigs_only/`: the same graph from the unitigs alone.
   * `allele_u15_u24/`: the per-read allele test.
   * `oatk/`, `pmat2/`: tool comparisons.
+* Maize working files: `al-tolerance/results/maize_chrM/{l53,cateto}/`
+  hold `nodes.fa`, `reads_vs_nodes.v2.paf` and
+  `<line>.{circle.fa,nodes.tsv,junctions.tsv}`.

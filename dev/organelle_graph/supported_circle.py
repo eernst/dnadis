@@ -79,7 +79,9 @@ def connected_within(g, u, v, max_bp):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--fasta", nargs="+", required=True)
+    ap.add_argument("--fasta", nargs="*", default=[], help="input sequences (graph input)")
+    ap.add_argument("--check-fasta", nargs="*", default=[],
+                    help="sequences only checked for containment in the circle")
     ap.add_argument("--gfa", help="add the chrM subgraph segments of this GFA")
     ap.add_argument("--gfa-paf", help="GFA segments vs organelle references")
     ap.add_argument("--target", help="chrM reference name in --gfa-paf")
@@ -97,6 +99,8 @@ def main(argv=None):
     ap.add_argument("-o", "--out", default="circle")
     a = ap.parse_args(argv)
 
+    if not a.fasta and not a.gfa:
+        ap.error("give --fasta and/or --gfa")
     seqs = {}
     for f in a.fasta:
         seqs.update(read_fasta(f))
@@ -107,8 +111,8 @@ def main(argv=None):
         gg = read_gfa(a.gfa, keep_seq=sub)
         print("GFA chrM subgraph: " + ", ".join(f"{x} ({gg.length[x]:,} bp)" for x in sorted(sub)))
         print("  seed components: " + "; ".join(f"{len(c)} segs, {ref_bp(c):,} ref bp" for c in comps))
-        seqs.update({x: gg.seq[x] for x in sub})
-        inputs.update({x: gg.seq[x] for x in sub})
+        seqs.update({x: gg.seq[x] for x in sorted(sub)})
+        inputs.update({x: gg.seq[x] for x in sorted(sub)})
     seqs, g, edits = d.homogenize(seqs, set(), a.k, a.minimap2, a.max_div, print)
     segs_all = sorted(g.length, key=lambda s: int(s[1:]))
     print(f"graph: {len(segs_all)} nodes after {len(edits)} homogenizing edits")
@@ -192,6 +196,8 @@ def main(argv=None):
           f"(>= 2 reads): " + (", ".join(f"{u[0]}{u[1]}->{v[0]}{v[1]} ({c})" for (u, v), c in novel)
                                or "none"))
     print("walk: " + ",".join(s + o for s, o in walk))
+    for f in a.check_fasta:
+        inputs.update(read_fasta(f))
     for cn, cs in inputs.items():
         if True:
             h = minimap2(a.minimap2, {"c": out + out[:200000]}, {cn: cs}, "asm5", ["-N", "50", "-p", "0.1"])

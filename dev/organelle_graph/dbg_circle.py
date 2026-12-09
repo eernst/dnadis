@@ -31,6 +31,7 @@ assembly graph.  Steps:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import math
 import sys
 from collections import Counter, defaultdict
@@ -47,6 +48,12 @@ from master_circle import (FLIP, Graph, Node, minimap2, orient_rotate, read_fast
 
 # ------------------------------------------------------------------ dBG ----
 
+def _khash(kmer: str) -> int:
+    # Deterministic across processes (Python's str hash is salted per process),
+    # so node names written in one run match the graph rebuilt in the next
+    return int.from_bytes(hashlib.blake2b(kmer.encode(), digest_size=8).digest(), "little")
+
+
 def build_dbg(seqs: Dict[str, str], circular: Set[str], k: int):
     """Compacted de Bruijn graph; returns (Graph with overlaps k-1, k-mer
     counts per unitig: mean occurrences in the input)."""
@@ -62,8 +69,8 @@ def build_dbg(seqs: Dict[str, str], circular: Set[str], k: int):
         r = rc(s)
         prev = None
         for i in range(L - k + 1):
-            hf = hash(s[i:i + k])
-            hb = hash(r[L - i - k:L - i])
+            hf = _khash(s[i:i + k])
+            hb = _khash(r[L - i - k:L - i])
             node = (hf, "+") if hf < hb else (hb, "-")
             if node[0] not in rep:
                 rep[node[0]] = (name, i, node[1] == "+")
