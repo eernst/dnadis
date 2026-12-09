@@ -3938,3 +3938,29 @@ def test_rdna_array_does_not_lower_chromosome_confidence(tmp_path):
     assert masked.gc_deviation == pytest.approx(0.0, abs=1e-6)
     assert masked.gc_content == pytest.approx(0.452)  # whole contig, as reported
     assert masked.classification_confidence == "high"
+
+
+def test_blast_cache_keyed_on_options(tmp_path, monkeypatch):
+    """A cached BLAST output is rerun when max_hsps changes (the rDNA seed
+    search once kept 100 hits per contig and must not reuse those)."""
+    import dnadis.detection.blast as blast
+
+    calls = []
+
+    def fake_call(cmd, **kw):
+        calls.append(cmd)
+        Path(cmd[cmd.index("-out") + 1]).write_text("hit\n")
+        return 0
+
+    monkeypatch.setattr(blast, "have_exe", lambda exe: True)
+    monkeypatch.setattr(blast.subprocess, "call", fake_call)
+    q = tmp_path / "q.fa"
+    q.write_text(">a\nACGT\n")
+    out = tmp_path / "out.txt"
+
+    blast.run_blastn_megablast(q, [str(tmp_path / "db")], out, threads=1, max_hsps=100)
+    blast.run_blastn_megablast(q, [str(tmp_path / "db")], out, threads=1, max_hsps=100)
+    assert len(calls) == 1  # same options: reused
+    blast.run_blastn_megablast(q, [str(tmp_path / "db")], out, threads=1, max_hsps=50000)
+    assert len(calls) == 2
+    assert calls[-1][calls[-1].index("-max_hsps") + 1] == "50000"

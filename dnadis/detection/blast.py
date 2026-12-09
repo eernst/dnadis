@@ -89,7 +89,16 @@ def run_blastn_megablast(
         taxidlist: Optional path to file containing taxids to restrict search
         err_path: Optional path for stderr output
     """
-    if output_path.exists():
+    # Options that change the hits; a cached output is reused only when the
+    # sidecar written with it (<output>.args) records the same ones.
+    opts = f"-max_hsps {max_hsps} -max_target_seqs {max_target_seqs}"
+    if taxidlist and taxidlist.exists():
+        opts += f" -taxidlist {taxidlist}"
+    args_path = Path(f"{output_path}.args")
+    cached_opts = args_path.read_text().strip() if args_path.exists() else None
+    if output_path.exists() and cached_opts != opts:
+        logger.info(f"BLAST options changed since {output_path}; re-running")
+    elif output_path.exists():
         # Check if query or any DB is newer than output
         out_mtime = output_path.stat().st_mtime
         input_mtime = query_fasta.stat().st_mtime if query_fasta.exists() else 0
@@ -162,6 +171,7 @@ def run_blastn_megablast(
 
     if ret != 0:
         raise RuntimeError(f"blastn failed with return code {ret}")
+    args_path.write_text(opts + "\n")
 
 
 def parse_blast_coverage(

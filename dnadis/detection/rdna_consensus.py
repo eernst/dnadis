@@ -53,9 +53,10 @@ MIN_REPEAT_PERIOD = 5000
 MAX_REPEAT_PERIOD = 25000
 DEFAULT_PERIOD_BOUNDS: Tuple[int, int] = (MIN_REPEAT_PERIOD, MAX_REPEAT_PERIOD)
 
-# Bump when region extraction or period detection changes, so cached
+# Bump when region extraction, period detection or the seed hits (v5: rdna.py
+# RDNA_SEED_MAX_HSPS) change, so cached
 # intermediates in an existing work directory are rebuilt.
-_CACHE_VERSION = 4
+_CACHE_VERSION = 5
 
 
 def _reset_stale_work_dir(

@@ -158,6 +158,10 @@ def prepare_rdna_reference(rdna_ref_arg: Optional[str | Path]) -> Optional[Path]
     return None
 
 
+# Most rDNA seed hits kept per contig (see detect_rdna_contigs())
+RDNA_SEED_MAX_HSPS = 50000
+
+
 def detect_rdna_contigs(
     query_fasta: Path,
     query_lengths: Dict[str, int],
@@ -184,14 +188,16 @@ def detect_rdna_contigs(
     run_makeblastdb(rdna_ref, rdna_db, err_path=work_dir / "makeblastdb_rdna.err")
 
     # Run BLAST
-    # rDNA arrays are highly repetitive; use higher max_hsps to capture full coverage
+    # rDNA arrays are highly repetitive.  max_hsps caps the hits per contig,
+    # and a unit gives 2-4 HSPs, so 100 covered only ~1.2 Mb of a 2.4 Mb NOR
+    # array; allow for arrays of thousands of units.
     blast_out = work_dir / "rdna_blast.txt"
     run_blastn_megablast(
         query_fasta=query_fasta,
         db_paths=[str(rdna_db)],
         output_path=blast_out,
         threads=threads,
-        max_hsps=100,
+        max_hsps=RDNA_SEED_MAX_HSPS,
         err_path=work_dir / "blastn_rdna.err",
     )
 
