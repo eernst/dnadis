@@ -1568,3 +1568,125 @@ def test_fission_copy_counts_once_as_a_subgenome_copy():
     _place([a, b, h], rows)
     copies = _subgenome_copies([a, b, h])
     assert sorted(c.original_name for c in copies) in (["A", "H"], ["B", "H"])
+
+
+# ---------------------------------------------------------------------------
+# Reference-span gate: copies of a short reference repeat
+# ---------------------------------------------------------------------------
+
+def _repeat_copy_rows(strand: str = "+", ref_span: int = 12_000,
+                      ref_id: str = "chrB") -> list:
+    """ctgA (assigned to chrA) holding six blocks of 40 kb, 50 kb apart,
+    each aligned over the same ``ref_span`` bp of ``ref_id``: copies of a
+    satellite or retrotransposon the reference holds a few kb of, chained
+    in pairs.  With ``ref_span`` >= 300 kb the same blocks tile the
+    reference instead: a real segment."""
+    rows = _on_target_outside((50_000_000, 50_290_000))
+    step = ref_span // 6 if ref_span >= 300_000 else 0
+    for i in range(6):
+        q = 50_000_000 + i * 50_000
+        r0 = 1_000_000 + i * step
+        r1 = r0 + (step if step else ref_span)
+        rows.append(_macro_row("ctgA", _LONG, ref_id, qstart=q, qend=q + 40_000,
+                               chain_id=10 + i, strand=strand, union_bp=11_000,
+                               n_segments=2, gene_count=0,
+                               ref_start=r0, ref_end=r1))
+    return rows
+
+
+def _repeat_partner_rows(ref_span: int) -> list:
+    """ctgB (assigned to chrB) with a 2 Mb run to chrA over ``ref_span`` bp."""
+    rows = [_macro_row("ctgB", 150_000_000, "chrB", qstart=0, qend=150_000_000,
+                       union_bp=150_000_000, n_segments=1, gene_count=0,
+                       ref_start=0, ref_end=150_000_000)]
+    for i in range(4):
+        q = 70_000_000 + i * 500_000
+        r0 = 5_000_000 + (i * ref_span // 4)
+        rows.append(_macro_row("ctgB", 150_000_000, "chrA", qstart=q,
+                               qend=q + 500_000, chain_id=2 + i,
+                               union_bp=500_000, n_segments=1, gene_count=0,
+                               ref_start=r0, ref_end=r0 + max(ref_span // 4, 1)))
+    return rows
+
+
+def test_repeat_copies_over_short_reference_span_not_called():
+    """A run 290 kb long on the query over 12 kb of reference is not a
+    translocation, reciprocal partner or not."""
+    rows = _repeat_copy_rows() + _repeat_partner_rows(2_000_000)
+    assert _ctgA_chrB(_run(rows)) == []
+
+
+def test_real_segment_with_the_same_query_layout_is_called():
+    rows = _repeat_copy_rows(ref_span=300_000) + _repeat_partner_rows(2_000_000)
+    calls = _ctgA_chrB(_run(rows))
+    assert len(calls) == 1
+    assert calls[0].rearrangement_type == "reciprocal_translocation"
+    assert (calls[0].ref_start, calls[0].ref_end) == (1_000_000, 1_300_000)
+
+
+def test_single_block_of_chained_copies_is_not_called():
+    """Chaining joins two copies 120 kb apart, aligned to the same 10.7 kb
+    of reference, into one block: 133 kb of query, 22 kb aligned."""
+    rows = _on_target_outside((13_214_733, 13_348_237))
+    rows.append(_macro_row("ctgA", _LONG, "chrB", qstart=13_214_733,
+                           qend=13_348_237, chain_id=10, strand="-",
+                           union_bp=21_931, n_segments=2, gene_count=0,
+                           ref_start=16_509_814, ref_end=16_520_495))
+    rows += _repeat_partner_rows(2_000_000)
+    assert _ctgA_chrB(_run(rows)) == []
+
+
+def test_repeat_run_on_partner_is_not_reciprocal_evidence():
+    """A real chrB segment on ctgA stays a plain translocation when ctgB's
+    only run to chrA is repeat copies over 12 kb of reference."""
+    rows = _repeat_copy_rows(ref_span=300_000) + _repeat_partner_rows(12_000)
+    calls = _ctgA_chrB(_run(rows))
+    assert [c.rearrangement_type for c in calls] == ["translocation"]
+    assert not [c for c in _run(rows) if c.contig == "ctgB"
+                and c.partner_ref_id == "chrA"]
+
+
+@pytest.mark.parametrize("ref_span, called", [(12_000, False), (300_000, True)])
+def test_inverted_repeat_copies_need_reference_span(ref_span, called):
+    """Inverted copies of a short repeat on the contig's own reference are
+    not an inversion; inverted blocks tiling 300 kb of it are."""
+    rows = [r for r in _repeat_copy_rows(strand="-", ref_span=ref_span,
+                                         ref_id="chrA")]
+    on_target = [r for r in rows if r[5] == "+"]
+    # Give the on-target blocks reference coordinates (collinear with the
+    # query), so only the inverted run is in question.
+    rows = [r[:17] + (r[7], r[8]) if r in on_target else r for r in rows]
+    inv = [c for c in _run(rows) if c.rearrangement_type == "inversion"]
+    assert bool(inv) is called
+
+
+def test_small_inversion_shorter_on_a_divergent_reference_is_called():
+    """A 51.5 kb inversion that spans 47.4 kb of a divergent reference
+    (indels) is called: the reference gate is a ratio, not 50 kb."""
+    rows = [
+        _macro_row("ctgA", _LONG, "chrA", qstart=0, qend=23_000_000,
+                   union_bp=23_000_000, n_segments=1, gene_count=0,
+                   ref_start=0, ref_end=23_000_000),
+        _macro_row("ctgA", _LONG, "chrA", qstart=23_028_358, qend=23_079_888,
+                   chain_id=2, strand="-", union_bp=51_530, n_segments=1,
+                   gene_count=0, ref_start=23_020_000, ref_end=23_067_431),
+        _macro_row("ctgA", _LONG, "chrA", qstart=23_100_000, qend=_LONG,
+                   chain_id=3, union_bp=_LONG - 23_100_000, n_segments=1,
+                   gene_count=0, ref_start=23_090_000, ref_end=_LONG),
+    ]
+    inv = [c for c in _run(rows) if c.rearrangement_type == "inversion"]
+    assert len(inv) == 1
+    assert inv[0].confidence == "medium"
+
+
+def test_megabase_run_over_a_short_reference_repeat_is_not_called():
+    """A 5.4 Mb run of satellite copies over 12 kb of reference."""
+    rows = _on_target_outside((50_000_000, 55_400_000))
+    for i in range(54):
+        q = 50_000_000 + i * 100_000
+        rows.append(_macro_row("ctgA", _LONG, "chrB", qstart=q,
+                               qend=q + 100_000, chain_id=10 + i,
+                               union_bp=40_000, n_segments=3, gene_count=0,
+                               ref_start=3_614_916, ref_end=3_626_546))
+    rows += _repeat_partner_rows(2_000_000)
+    assert _ctgA_chrB(_run(rows)) == []
