@@ -1965,6 +1965,9 @@ def _run_assembly_phases(
             gaps_bed=gaps_bed,
             compleasm_chrs_summary=compleasm_chrs_sum,
             compleasm_non_chrs_summary=compleasm_non_sum,
+            reference_compleasm_tsv=(
+                ref_ctx.compleasm.tsv() if ref_ctx.compleasm else None
+            ),
             rearrangements_tsv=rearrangements_tsv,
             self_contained=not args.no_self_contained_html,
         ):
@@ -3209,14 +3212,13 @@ def main():
     pairwise_pairs: list[tuple[str, Path]] = []
 
     with create_executor(cluster_config, output_dir=output_dir) as executor:
-        # Submit reference compleasm immediately so it runs in parallel with
-        # the per-assembly pipelines.  If it waited until run_phylogeny() at
-        # the end, it would be a straggler that only starts after every
-        # assembly's own compleasm has finished.
-        from dnadis.phylogeny.pipeline import submit_reference_compleasm
-        ref_compleasm_future = submit_reference_compleasm(
+        # Reference compleasm: the BUSCO baseline in every report and the
+        # reference leaf of the species tree.  With --cluster it is submitted
+        # now, beside the per-assembly pipelines, so it is not a straggler
+        # that starts only after every assembly's own compleasm.
+        from dnadis.detection.compleasm import submit_reference_compleasm
+        ref_ctx.compleasm = submit_reference_compleasm(
             args, ref_ctx, output_dir, executor, cluster_config,
-            n_taxa=n_total + len(outgroup_assemblies),
         )
 
         if cluster_config.enabled and n_total > 1:
@@ -3577,8 +3579,9 @@ def main():
 
         # --- Cross-assembly phylogeny (still inside executor scope) ---
         # Runs after all per-assembly compleasm results are available.
-        # Submits the reference compleasm and IQ-TREE jobs through the
-        # executor so SLURM submission works in --cluster mode.
+        # Submits the IQ-TREE job through the executor so SLURM submission
+        # works in --cluster mode; the reference leaf comes from the
+        # reference compleasm run started above.
         phylogeny_result = None
         # Outgroup-only assemblies are excluded from `results` but still count
         # toward the leaf total, so gate on regular + outgroup runs combined.
@@ -3600,13 +3603,20 @@ def main():
                     executor=executor,
                     cluster_config=cluster_config,
                     reference_name=args.reference_name or Path(args.ref).stem,
-                    ref_compleasm_future=ref_compleasm_future,
+                    ref_compleasm_future=(
+                        None if args.phylo_skip_reference else ref_ctx.compleasm
+                    ),
                     outgroup_results=outgroup_results,
                 )
             except Exception as e:
                 logger.error(f"Phylogeny pipeline failed: {e}")
         elif n_phylo_taxa >= 2 and not args.skip_phylogeny and not args.compleasm_lineage:
             logger.info("Phylogeny skipped (no --compleasm-lineage)")
+
+        # Collect the reference compleasm job before the executor closes (it
+        # cancels jobs nobody waited for) and write its TSV, also when no
+        # report or tree read it (--skip-plot, one assembly).
+        ref_compleasm_tsv = ref_ctx.compleasm.tsv() if ref_ctx.compleasm else None
 
     # --- executor is now closed ---
 
@@ -3657,6 +3667,7 @@ def main():
                 assembly_sort_order=args.assembly_sort_order,
                 phylogeny_treefile=(phylogeny_result.treefile if phylogeny_result else None),
                 phylogeny_outgroup=(phylogeny_result.outgroup if phylogeny_result else None),
+                reference_compleasm_tsv=ref_compleasm_tsv,
             ):
                 logger.error("Comparison report generation failed.")
 

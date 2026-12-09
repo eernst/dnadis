@@ -44,6 +44,9 @@ class ReferenceContext:
     # for the reference and every assembly
     telomere_motif: str = "TTTAGGG"
     telomere_caller: str = "builtin"
+    # Reference compleasm run (detection.compleasm.ReferenceCompleasm), set by
+    # main() inside the executor scope; None when compleasm is off
+    compleasm: Optional[object] = field(default=None, repr=False, compare=False)
 
 
 # ----------------------------

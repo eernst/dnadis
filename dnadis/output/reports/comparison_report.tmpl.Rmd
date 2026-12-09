@@ -15,6 +15,7 @@ params:
   pairwise_macro_blocks_tsvs: "__PAIRWISE_MACRO_TSVS__"
   pairwise_names: "__PAIRWISE_NAMES__"
   reference_name: "__REFNAME__"
+  reference_compleasm_tsv: "__REF_COMPLEASM__"
   comparison_name: "__CMP_NAME__"
   synteny_mode: "__SYNTENY_MODE__"
   chr_like_minlen: "__CHRLIKE__"
@@ -835,7 +836,22 @@ busco_df <- comp_df %>%
     non_I  = as.numeric(compleasm_non_chrs_I),
     non_M  = as.numeric(compleasm_non_chrs_M)
   ) %>%
-  filter(!is.na(chrs_S)) %>%
+  filter(!is.na(chrs_S))
+
+# Reference baseline row (same lineage, nuclear chromosomes vs. the rest of
+# the reference), first and set apart from the assemblies
+compleasm_ref <- read_reference_compleasm(params$reference_compleasm_tsv)
+has_ref_busco <- !is.null(compleasm_ref) && !is.na(compleasm_ref$chrs_S)
+if (has_ref_busco) {
+  busco_df <- bind_rows(
+    compleasm_ref %>%
+      transmute(Assembly = sprintf("%s (reference)", reference),
+                chrs_S, chrs_D, chrs_F, chrs_I, chrs_M,
+                non_S, non_D, non_F, non_I, non_M),
+    busco_df)
+}
+
+busco_df <- busco_df %>%
   rowwise() %>%
   mutate(
     chrs_bar = make_busco_bar(chrs_S, chrs_D, chrs_F, chrs_I, chrs_M),
@@ -850,14 +866,22 @@ busco_df <- comp_df %>%
 
 lineage_name <- comp_df$compleasm_lineage[!is.na(comp_df$compleasm_lineage) &
                                            comp_df$compleasm_lineage != ""][1]
+# Rows linking to an assembly report (all but the reference row)
+asm_rows <- setdiff(seq_len(nrow(busco_df)), if (has_ref_busco) 1L)
 
 busco_df %>%
   gt() %>%
   fmt(columns = c(chrs_bar, non_bar), fns = function(x) lapply(x, html)) %>%
-  fmt(columns = Assembly, fns = function(x) lapply(asm_report_link(x), html)) %>%
+  fmt(columns = Assembly, rows = asm_rows,
+      fns = function(x) lapply(asm_report_link(x), html)) %>%
   fmt_number(columns = c(chrs_S, chrs_D, chrs_F, chrs_I, chrs_M,
                           non_S, non_D, non_F, non_I, non_M),
              decimals = 1) %>%
+  { if (has_ref_busco)
+      tab_style(., style = list(cell_text(style = "italic"),
+                                cell_borders(sides = "bottom", weight = px(2))),
+                locations = cells_body(rows = 1))
+    else . } %>%
   cols_label(
     chrs_bar = "", chrs_S = "% S", chrs_D = "D", chrs_F = "F",
     chrs_I = "I", chrs_M = "M",

@@ -302,6 +302,33 @@ require_columns <- function(df, cols, what) {
   invisible(df)
 }
 
+# The reference's BUSCO completeness (reference/reference.compleasm_summary.tsv:
+# one row, comparison_summary.tsv's compleasm_* columns, with chrs = nuclear
+# chromosomes and non_chrs = every other reference sequence), as a one-row
+# tibble with columns reference, lineage, chrs_N..chrs_M, non_N..non_M.
+# NULL when the path is empty or missing (compleasm off, or a run that
+# predates the reference baseline).
+read_reference_compleasm <- function(path) {
+  if (is.null(path) || !nzchar(path) || !file.exists(path)) return(NULL)
+  df <- readr::read_tsv(path, col_types = readr::cols(.default = readr::col_character()),
+                        show_col_types = FALSE)
+  if (nrow(df) == 0) return(NULL)
+  sets <- c("chrs", "non_chrs")
+  codes <- c("N", "S", "D", "F", "I", "M")
+  require_columns(df, c("reference", "compleasm_lineage",
+                        as.vector(outer(paste0("compleasm_", sets, "_"), codes, paste0))),
+                  "reference.compleasm_summary.tsv")
+  out <- tibble::tibble(reference = df$reference[1], lineage = df$compleasm_lineage[1])
+  for (set in sets) {
+    short <- if (set == "chrs") "chrs" else "non"
+    for (code in codes) {
+      out[[paste0(short, "_", code)]] <-
+        suppressWarnings(as.numeric(df[[paste0("compleasm_", set, "_", code)]][1]))
+    }
+  }
+  out
+}
+
 # ---------------------------------------------------------------------------
 # Per-chromosome contiguity / under-assembly accounting
 # ---------------------------------------------------------------------------

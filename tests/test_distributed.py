@@ -268,26 +268,37 @@ class TestExecutorlibWrapperShutdown:
 
 
 class TestSubmitReferenceCompleasm:
-    def _args(self):
-        return types.SimpleNamespace(
-            skip_phylogeny=False, compleasm_lineage="liliopsida", skip_compleasm=False,
-            phylo_skip_reference=False, threads=4, compleasm_library=None, compleasm_path=None)
+    def _args(self, **kw):
+        base = dict(compleasm_lineage="liliopsida", skip_compleasm=False, threads=4,
+                    compleasm_library=None, compleasm_path=None,
+                    reference_name=None, ref="ref.fa")
+        base.update(kw)
+        return types.SimpleNamespace(**base)
 
-    def test_not_submitted_without_a_tree(self, tmp_path):
-        from dnadis.phylogeny.pipeline import submit_reference_compleasm
+    def _submit(self, args, tmp_path, cluster):
+        from dnadis.detection.compleasm import submit_reference_compleasm
         ex = LocalExecutor()
         with patch.object(ex, "submit") as submit:
-            fut = submit_reference_compleasm(self._args(), types.SimpleNamespace(ref="ref.fa"),
-                                             tmp_path, ex, ClusterConfig(), n_taxa=1)
-        assert fut is None and not submit.called
+            rc = submit_reference_compleasm(
+                args, types.SimpleNamespace(ref=Path("ref.fa")), tmp_path, ex, cluster)
+        return rc, submit
 
-    def test_submitted_for_two_taxa(self, tmp_path):
-        from dnadis.phylogeny.pipeline import submit_reference_compleasm
-        ex = LocalExecutor()
-        with patch.object(ex, "submit", return_value="future") as submit:
-            fut = submit_reference_compleasm(self._args(), types.SimpleNamespace(ref="ref.fa"),
-                                             tmp_path, ex, ClusterConfig(), n_taxa=2)
-        assert fut == "future" and submit.called
+    def test_not_submitted_without_compleasm(self, tmp_path):
+        for args in (self._args(compleasm_lineage=None), self._args(skip_compleasm=True)):
+            rc, submit = self._submit(args, tmp_path, ClusterConfig())
+            assert rc is None and not submit.called
+
+    def test_local_runs_when_needed(self, tmp_path):
+        """The local executor runs jobs on submission: wait for the first report."""
+        rc, submit = self._submit(self._args(), tmp_path, ClusterConfig())
+        assert rc is not None and not submit.called
+        assert rc.reference_name == "ref"  # --reference-name, else the FASTA stem
+
+    def test_cluster_submits_at_once(self, tmp_path):
+        rc, submit = self._submit(self._args(reference_name="Ref v1"), tmp_path,
+                                  ClusterConfig(enabled=True))
+        assert submit.called and rc.reference_name == "Ref v1"
+        assert submit.call_args.kwargs["output_dir"] == tmp_path / "reference" / "compleasm"
 
 
 class TestCreateExecutor:

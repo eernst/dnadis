@@ -12,8 +12,9 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
+import threading
 from collections import defaultdict
-from typing import Iterable, List, Tuple
+from typing import Callable, Iterable, List, Tuple
 
 from dnadis.models import CompleasmResult, ContigClassification
 from dnadis.utils.io_utils import file_exists_and_valid, have_exe
@@ -322,16 +323,29 @@ def derive_chrs_non_chrs_compleasm(
     Returns ``(chrs_result, non_chrs_result)``.  Either can be ``None``
     if the full-table cannot be read.
     """
-    if full_result is None or full_result.full_table_path is None:
-        return None, None
-    if not file_exists_and_valid(full_result.full_table_path):
-        return None, None
-
     contig_to_split: dict = {}
     for clf in classifications:
         cat = "chrs" if clf.classification in ("chrom_assigned", "chrom_fragment") else "non_chrs"
         contig_to_split[clf.original_name] = cat
         contig_to_split[clf.new_name] = cat
+    # Hits on contigs dnadis did not classify (compleasm ran on a FASTA whose
+    # contig didn't survive into the classification list) are skipped rather
+    # than misattributed.
+    return _split_full_table(full_result, contig_to_split.get, chrs_out_dir, non_chrs_out_dir)
+
+
+def _split_full_table(
+    full_result: CompleasmResult,
+    split_of: Callable[[str], Optional[str]],
+    chrs_out_dir: Path,
+    non_chrs_out_dir: Path,
+) -> Tuple[Optional[CompleasmResult], Optional[CompleasmResult]]:
+    """Split a full-table into ``chrs``/``non_chrs`` by ``split_of(contig)``
+    (``None`` skips the hit) and write a compleasm-format result for each."""
+    if full_result is None or full_result.full_table_path is None:
+        return None, None
+    if not file_exists_and_valid(full_result.full_table_path):
+        return None, None
 
     per_split_status: dict = {"chrs": defaultdict(list), "non_chrs": defaultdict(list)}
     raw_lines: dict = {"chrs": [], "non_chrs": []}
@@ -352,12 +366,8 @@ def derive_chrs_non_chrs_compleasm(
             if status == "Missing":
                 continue
             contig = cols[2] if len(cols) >= 3 else ""
-            split = contig_to_split.get(contig)
+            split = split_of(contig)
             if split is None:
-                # Hit on a contig dnadis did not classify (e.g. compleasm
-                # ran on a FASTA whose contig didn't survive into the
-                # per-contig classification list).  Skip rather than
-                # misattribute.
                 continue
             per_split_status[split][bid].append(status)
             raw_lines[split].append(stripped)
@@ -398,3 +408,149 @@ def derive_chrs_non_chrs_compleasm(
         return parse_compleasm_summary(summary_path)
 
     return _build("chrs", chrs_out_dir), _build("non_chrs", non_chrs_out_dir)
+
+
+# ---------------------------------------------------------------------------
+# Reference baseline
+# ---------------------------------------------------------------------------
+
+REFERENCE_COMPLEASM_COLUMNS = [
+    "reference",
+    "compleasm_lineage",
+    "compleasm_chrs_N", "compleasm_chrs_S", "compleasm_chrs_D",
+    "compleasm_chrs_F", "compleasm_chrs_I", "compleasm_chrs_M",
+    "compleasm_non_chrs_N", "compleasm_non_chrs_S", "compleasm_non_chrs_D",
+    "compleasm_non_chrs_F", "compleasm_non_chrs_I", "compleasm_non_chrs_M",
+]
+
+
+def derive_reference_compleasm(
+    full_result: CompleasmResult,
+    ref_dir: Path,
+) -> Tuple[Optional[CompleasmResult], Optional[CompleasmResult]]:
+    """Split a whole-reference compleasm run into nuclear chromosomes
+    (``chrs``, the counterpart of a query's chromosome contigs) and every
+    other sequence (``non_chrs``: unplaced scaffolds, organelles), under
+    ``ref_dir/compleasm_chrs`` and ``ref_dir/compleasm_non_chrs``."""
+    from dnadis.utils.reference_utils import is_nuclear_chromosome
+
+    return _split_full_table(
+        full_result,
+        lambda contig: "chrs" if is_nuclear_chromosome(contig) else "non_chrs",
+        ref_dir / "compleasm_chrs",
+        ref_dir / "compleasm_non_chrs",
+    )
+
+
+def write_reference_compleasm_tsv(
+    path: Path,
+    reference_name: str,
+    chrs: Optional[CompleasmResult],
+    non_chrs: Optional[CompleasmResult],
+) -> None:
+    """One-row TSV with the reference's BUSCO completeness, in the
+    ``compleasm_*`` columns of ``comparison_summary.tsv``."""
+    lineage = chrs.lineage if chrs else (non_chrs.lineage if non_chrs else "")
+    row = [
+        reference_name,
+        lineage,
+        *(chrs.tsv_fields() if chrs else [""] * 6),
+        *(non_chrs.tsv_fields() if non_chrs else [""] * 6),
+    ]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "\t".join(REFERENCE_COMPLEASM_COLUMNS) + "\n" + "\t".join(row) + "\n"
+    )
+
+
+class ReferenceCompleasm:
+    """The reference's compleasm run, shared by every assembly's report and
+    the species tree.
+
+    ``start`` submits the whole-reference job and returns its future.  With
+    ``eager`` (``--cluster``) the job is submitted at once and runs beside
+    the assemblies; otherwise (the local executor runs jobs on submission)
+    it runs when first needed, after the first assembly's own compleasm.
+    :meth:`tsv` waits for it once (thread-safe: assemblies render their
+    reports concurrently in ``--cluster`` mode), splits it into nuclear
+    chromosomes and the rest and writes ``reference.compleasm_summary.tsv``.
+    A failed job leaves the reports without a reference row.
+    """
+
+    def __init__(self, start: Callable[[], object], ref_dir: Path,
+                 reference_name: str, eager: bool = False):
+        self._start = start
+        self.ref_dir = ref_dir
+        self.reference_name = reference_name
+        self._lock = threading.Lock()
+        self._future = start() if eager else None
+        self._done = False
+        self._full: Optional[CompleasmResult] = None
+        self._tsv: Optional[Path] = None
+
+    def result(self) -> Optional[CompleasmResult]:
+        """The whole-reference result (``None`` when the job failed), so the
+        object stands in for the job's future."""
+        self._resolve()
+        return self._full
+
+    def tsv(self) -> Optional[Path]:
+        """Path of ``reference.compleasm_summary.tsv`` (``None`` without a result)."""
+        self._resolve()
+        return self._tsv
+
+    def _resolve(self) -> None:
+        with self._lock:
+            if self._done:
+                return
+            self._done = True
+            try:
+                if self._future is None:
+                    self._future = self._start()
+                self._full = self._future.result()
+            except Exception as e:
+                logger.warning(f"Reference compleasm failed: {e}")
+                return
+            if self._full is None:
+                return
+            chrs, non_chrs = derive_reference_compleasm(self._full, self.ref_dir)
+            if chrs is None and non_chrs is None:
+                return
+            path = self.ref_dir / "reference.compleasm_summary.tsv"
+            write_reference_compleasm_tsv(path, self.reference_name, chrs, non_chrs)
+            if chrs:
+                logger.done(f"Compleasm reference chromosomes: {chrs.summary_line()}")
+            self._tsv = path
+
+
+def submit_reference_compleasm(args, ref_ctx, output_dir: Path, executor, cluster_config):
+    """Compleasm on the whole reference, with the queries' lineage, library
+    and executable, into ``{output_dir}/reference/compleasm`` (reused by
+    reruns).  Returns a :class:`ReferenceCompleasm` (submitted at once with
+    ``--cluster``), or ``None`` when compleasm is off."""
+    if not args.compleasm_lineage or args.skip_compleasm:
+        return None
+    ref_dir = output_dir / "reference"
+    use_cluster = bool(cluster_config and cluster_config.enabled)
+    spec = None
+    threads = args.threads
+    if use_cluster:
+        from dnadis.utils.resource_estimation import estimate_compleasm_resources
+        spec = estimate_compleasm_resources(ref_ctx.ref, cluster_config)
+        threads = spec.cores
+
+    def start():
+        return executor.submit(
+            run_compleasm,
+            fasta=ref_ctx.ref,
+            output_dir=ref_dir / "compleasm",
+            lineage=args.compleasm_lineage,
+            threads=threads,
+            library_path=args.compleasm_library,
+            compleasm_exe=args.compleasm_path,
+            resource_spec=spec,
+        )
+
+    return ReferenceCompleasm(
+        start, ref_dir, args.reference_name or Path(args.ref).stem, eager=use_cluster,
+    )

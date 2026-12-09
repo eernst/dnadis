@@ -16,6 +16,7 @@ For information on log files, see the `--log-file` option in the main [README](.
 | `*.segments.tsv` | Individual synteny segments (protein alignments) |
 | `*.macro_blocks.tsv` | Aggregated synteny chains/macro-blocks |
 | `*.ref_lengths.tsv` | Reference chromosome lengths |
+| `reference/reference.compleasm_summary.tsv` | The reference's BUSCO completeness, the baseline in the reports' BUSCO tables (with `--compleasm-lineage`; see [reference.compleasm_summary.tsv](#referencecompleasm_summarytsv)) |
 | `*.cobionts.tsv` | Detailed cobiont summary with taxonomic lineage (if cobionts detected) |
 | `*.rdna_annotations.gff3` | Hierarchical rRNA gene annotations with sub-features (produced by default; skip with `--skip-rdna-consensus`) |
 | `*.chrs.scaffolds.agp` | Scaffold structure with `--scaffold` (see [chrs.scaffolds.agp](#chrsscaffoldsagp)) |
@@ -485,6 +486,25 @@ Multi-assembly runs only: one row per reference chromosome and assembly (`{prefi
 | `n_gaps` | integer | Scaffold gaps in its `chrom_assigned` contigs (sum of their `n_gaps`) |
 
 `comparison_summary.tsv` counts each assembly's chromosomes by state (`n_chr_t2t`, `n_chr_gapped`, `n_chr_single`, `n_chr_split`, `n_chr_fragments_only`, `n_chr_absent`), plus chromosomes in more than one copy (`n_chr_multi_copy`) and chromosomes with `chrom_fragment` contigs (`n_chr_with_fragments`). Its contiguity columns cover the whole input: `n50`/`l50` over the input sequences, `contig_n50`/`contig_l50` over the pieces between scaffold gaps (equal to `n50`/`l50` when the input has no gaps), and `n_gaps`/`gap_bp` (scaffold gaps and their bp).
+
+## reference.compleasm_summary.tsv
+
+With `--compleasm-lineage` (and not `--skip-compleasm`), compleasm also runs once per dnadis run on the whole reference FASTA, with the queries' lineage, `--compleasm-library` and `--compleasm-path`, in `{output_dir}/reference/compleasm/` (with `--cluster` as a SLURM job beside the assemblies' jobs). A rerun reuses its `summary.txt`. The species tree takes its reference leaf from the same run. Like a query's, the full table is split into two subsets, written in compleasm format to `reference/compleasm_chrs/` and `reference/compleasm_non_chrs/`:
+
+- `chrs`: nuclear chromosomes (`kind` = `nuclear` in `ref_lengths.tsv`), the counterpart of a query's `chrom_assigned` + `chrom_fragment` contigs;
+- `non_chrs`: every other reference sequence (unplaced scaffolds, organelles).
+
+`reference/reference.compleasm_summary.tsv` has one row, in the `compleasm_*` columns of `comparison_summary.tsv`:
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `reference` | string | `--reference-name`, else the reference FASTA's stem |
+| `compleasm_lineage` | string | Lineage as compleasm reports it (e.g. `poales_odb10`) |
+| `compleasm_chrs_N` | integer | BUSCOs in the lineage |
+| `compleasm_chrs_S`, `_D`, `_F`, `_I`, `_M` | float | Single-copy, duplicated, fragmented, interspersed and missing BUSCOs on the nuclear chromosomes (% of N; `I` is always 0 in a derived subset) |
+| `compleasm_non_chrs_N`, `_S`, `_D`, `_F`, `_I`, `_M` | | The same for the other reference sequences |
+
+The assembly report adds a "Reference chromosomes" row to its BUSCO Completeness table, and the comparison report a first row for the reference (both subsets), so a query's missing or duplicated BUSCOs can be read against the reference's. Without the file (compleasm off or unavailable, the reference job failed, or a run made before it existed) the tables have no reference row.
 
 ## chrs.scaffolds.agp
 

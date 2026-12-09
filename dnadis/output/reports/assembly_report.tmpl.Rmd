@@ -14,6 +14,7 @@ params:
   gaps_bed: "__GAPS__"
   compleasm_chrs_summary: "__COMPLEASM_CHRS__"
   compleasm_non_chrs_summary: "__COMPLEASM_NONCHRS__"
+  reference_compleasm_tsv: "__REF_COMPLEASM__"
   rearrangements_tsv: "__REARRANGEMENTS__"
   assembly_name: "__ASMNAME__"
   reference_name: "__REFNAME__"
@@ -244,6 +245,8 @@ parse_compleasm <- function(path) {
 }
 compleasm_chrs <- parse_compleasm(params$compleasm_chrs_summary)
 compleasm_non <- parse_compleasm(params$compleasm_non_chrs_summary)
+# Reference baseline: the same lineage on the reference's nuclear chromosomes
+compleasm_ref <- read_reference_compleasm(params$reference_compleasm_tsv)
 has_compleasm <- !is.null(compleasm_chrs) || !is.null(compleasm_non)
 ```
 
@@ -741,6 +744,15 @@ if (!is.null(compleasm_non)) {
     N = compleasm_non$n_total
   )
 }
+if (!is.null(compleasm_ref) && !is.na(compleasm_ref$chrs_S)) {
+  rows[[length(rows) + 1]] <- tibble(
+    Dataset = sprintf("Reference chromosomes (%s)", compleasm_ref$reference),
+    S = compleasm_ref$chrs_S, D = compleasm_ref$chrs_D,
+    Frag = compleasm_ref$chrs_F, Inter = compleasm_ref$chrs_I,
+    M = compleasm_ref$chrs_M,
+    N = compleasm_ref$chrs_N
+  )
+}
 busco_df <- bind_rows(rows)
 
 make_busco_bar <- function(s, d, f, i, m) {
@@ -782,6 +794,10 @@ busco_df %>%
   ) %>%
   cols_width(bar ~ px(240)) %>%
   cols_align(align = "center", columns = c(S, D, Frag, Inter, M, N)) %>%
+  tab_style(
+    style = cell_text(style = "italic"),
+    locations = cells_body(rows = startsWith(Dataset, "Reference "))
+  ) %>%
   tab_header(
     title = md("**BUSCO Completeness**"),
     subtitle = md(sprintf("Lineage: **%s** | %d total BUSCOs",
