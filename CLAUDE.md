@@ -227,7 +227,7 @@ dnadis/
 | 17 | Writing FASTA outputs | |
 | 18 | Writing summary TSV | |
 
-The phases fall into five groups: evidence (1–11), classification (12), annotation (13–15), scaffolding (16) and outputs (17–18). The depth result is collected at the start of phase 12, so in `--cluster` runs the wait for the read-alignment job counts toward phase 12's time.
+The phases fall into five groups: evidence (1–11), classification (12), annotation (13–15), scaffolding (16) and outputs (17–18). The depth result is collected at the start of phase 12, so in `--cluster` runs the wait for the read-alignment job counts toward phase 12's time. Without `--cluster` the step's result is taken at once, so its errors (and Ctrl-C) stop the run in phase 2; with `--cluster` a depth job that has already failed stops it before phases 4 and 7 (`_raise_if_failed()`), and `run_assembly()`, a wrapper around `_run_assembly_phases()`, cancels the depth job when the assembly fails before collecting it. A compleasm failure (phase 15) is logged and the run continues without BUSCO results, since the outputs come after it.
 
 Reference preparation (`prepare_reference()`) runs before phase 1 and is not numbered — it produces the shared `ReferenceContext`. Multi-assembly orchestration (assembly headers, pairwise synteny, comparison report) also runs outside the per-assembly phase sequence.
 
