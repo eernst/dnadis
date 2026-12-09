@@ -149,6 +149,11 @@ def _check_r_dependencies() -> bool:
     return True
 
 
+def _existing(path: Optional[Path]) -> str:
+    """Escaped absolute path of an optional input, or "" when it is absent."""
+    return _abs_esc(path) if path and Path(path).exists() else ""
+
+
 def run_assembly_report(
     summary_tsv: Path,
     ref_lengths_tsv: Path,
@@ -168,6 +173,7 @@ def run_assembly_report(
     gaps_bed: Optional[Path] = None,
     compleasm_chrs_summary: Optional[Path] = None,
     compleasm_non_chrs_summary: Optional[Path] = None,
+    reference_compleasm_tsv: Optional[Path] = None,
     top_n_cobionts: int = 10,
     rearrangements_tsv: Optional[Path] = None,
     self_contained: bool = False,
@@ -205,7 +211,8 @@ def run_assembly_report(
     rearr_str = _abs_esc(rearrangements_tsv) if rearrangements_tsv and rearrangements_tsv.exists() else ""
 
     filled = (
-        tmpl.replace("__SUMMARY__", _abs_esc(summary_tsv))
+        tmpl.replace("__REF_COMPLEASM__", _existing(reference_compleasm_tsv))
+        .replace("__SUMMARY__", _abs_esc(summary_tsv))
         .replace("__REF__", _abs_esc(ref_lengths_tsv))
         .replace("__SEGMENTS__", _abs_esc(segments_tsv))
         .replace("__EVIDENCE__", _abs_esc(chain_summary_tsv))
@@ -255,6 +262,7 @@ def run_comparison_report(
     assembly_sort_order: str = "input",
     phylogeny_treefile: Optional[Path] = None,
     phylogeny_outgroup: Optional[str] = None,
+    reference_compleasm_tsv: Optional[Path] = None,
 ) -> bool:
     """Generate cross-assembly comparison HTML report.
 
@@ -339,7 +347,8 @@ def run_comparison_report(
         pw_names_str = ""
 
     filled = (
-        tmpl.replace("__COMPARISON_TSV__", _abs_esc(comparison_tsv))
+        tmpl.replace("__REF_COMPLEASM__", _existing(reference_compleasm_tsv))
+        .replace("__COMPARISON_TSV__", _abs_esc(comparison_tsv))
         .replace("__COMPLETENESS_TSV__", _abs_esc(completeness_tsv))
         .replace("__REF_LENGTHS_TSV__", _abs_esc(ref_lengths_tsv))
         .replace("__PER_ASM_TSVS__", per_asm_tsvs)

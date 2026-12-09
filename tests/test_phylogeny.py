@@ -13,7 +13,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from dnadis.detection.compleasm import derive_chrs_non_chrs_compleasm
+from dnadis.detection.compleasm import (
+    REFERENCE_COMPLEASM_COLUMNS,
+    ReferenceCompleasm,
+    derive_chrs_non_chrs_compleasm,
+    derive_reference_compleasm,
+)
 from dnadis.models import CompleasmResult, ContigClassification
 from dnadis.phylogeny.busco_extraction import (
     LeafBuscos,
@@ -391,6 +396,75 @@ def test_derive_split_counts_correctly(tmp_path):
     # And the derived full_tables are persisted under the lineage subdir
     assert (chrs_dir / full.lineage / "full_table_busco_format.tsv").exists()
     assert (non_dir / full.lineage / "full_table_busco_format.tsv").exists()
+
+
+# --------------------------------------------------------------------------
+# Reference BUSCO baseline
+# --------------------------------------------------------------------------
+def _reference_full_table(tmp_path):
+    ft_dir = tmp_path / "reference" / "compleasm" / "eukaryota_odb12"
+    ft_dir.mkdir(parents=True)
+    return _write_full_table(ft_dir / "full_table_busco_format.tsv", [
+        ("gA", "Complete",   "Chr01",       1, 100, "+", 90.0, 99),
+        ("gB", "Duplicated", "Chr02",       1, 100, "+", 90.0, 99),
+        ("gB", "Duplicated", "scaffold_15", 1, 100, "+", 90.0, 99),
+        ("gC", "Fragmented", "chrC",        1, 100, "+", 30.0, 99),
+        ("gD", "Missing"),
+    ])
+
+
+def test_derive_reference_splits_nuclear_chromosomes(tmp_path):
+    """Nuclear chromosomes are the reference's chrs; scaffolds and organelles the rest."""
+    full = _mk_compleasm(_reference_full_table(tmp_path), n_total=4)
+    chrs, non = derive_reference_compleasm(full, tmp_path / "reference")
+    assert (chrs.n_single, chrs.n_duplicated, chrs.n_fragmented, chrs.n_missing) == (2, 0, 0, 2)
+    assert (non.n_single, non.n_duplicated, non.n_fragmented, non.n_missing) == (1, 0, 1, 2)
+    assert (tmp_path / "reference" / "compleasm_chrs" / "summary.txt").exists()
+
+
+class _Future:
+    def __init__(self, value=None, exc=None):
+        self.value, self.exc = value, exc
+
+    def result(self):
+        if self.exc:
+            raise self.exc
+        return self.value
+
+
+def test_reference_compleasm_writes_tsv_once(tmp_path):
+    full = _mk_compleasm(_reference_full_table(tmp_path), n_total=4)
+    starts = []
+
+    def start():
+        starts.append(1)
+        return _Future(full)
+
+    rc = ReferenceCompleasm(start, tmp_path / "reference", "Ref v1")
+    assert not starts  # local executor: not run until a report needs it
+    tsv = rc.tsv()
+    assert rc.tsv() == tsv and rc.result() is full and len(starts) == 1
+    header, row = tsv.read_text().splitlines()
+    assert header.split("\t") == REFERENCE_COMPLEASM_COLUMNS
+    fields = dict(zip(REFERENCE_COMPLEASM_COLUMNS, row.split("\t")))
+    assert fields["reference"] == "Ref v1"
+    assert fields["compleasm_lineage"] == "eukaryota_odb12"
+    assert fields["compleasm_chrs_N"] == "4"
+    assert fields["compleasm_chrs_S"] == "50.00"
+    assert fields["compleasm_non_chrs_F"] == "25.00"
+
+
+def test_reference_compleasm_eager_and_failed(tmp_path):
+    starts = []
+
+    def start():
+        starts.append(1)
+        return _Future(exc=RuntimeError("job died"))
+
+    rc = ReferenceCompleasm(start, tmp_path / "reference", "Ref", eager=True)
+    assert len(starts) == 1  # --cluster: submitted beside the assemblies
+    assert rc.tsv() is None and rc.result() is None
+    assert not (tmp_path / "reference" / "reference.compleasm_summary.tsv").exists()
 
 
 # --------------------------------------------------------------------------

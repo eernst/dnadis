@@ -325,7 +325,7 @@ Read type to minimap2 preset mapping:
 | `--compleasm-path` | Path to compleasm executable. If unset, auto-detects from a `compleasm` conda environment or `PATH`. | auto-detect |
 | `--skip-compleasm` | Skip compleasm even if `--compleasm-lineage` is specified | off |
 
-When `--compleasm-lineage` is set, phase 15 runs compleasm once on the full assembly and splits its results by classification: chromosomal contigs (`chrom_assigned` and `chrom_fragment`) and non-chromosome contigs (everything else). Results are included in the per-assembly unified HTML report and in the multi-assembly `comparison_summary.tsv`.
+When `--compleasm-lineage` is set, phase 15 runs compleasm once on the full assembly and splits its results by classification: chromosomal contigs (`chrom_assigned` and `chrom_fragment`) and non-chromosome contigs (everything else). Results are included in the per-assembly unified HTML report and in the multi-assembly `comparison_summary.tsv`. Compleasm also runs once on the reference (cached in `reference/compleasm/`); its nuclear chromosomes are the baseline row of both reports' BUSCO tables (`reference/reference.compleasm_summary.tsv`, see [docs/output_formats.md](docs/output_formats.md#referencecompleasm_summarytsv)).
 
 ### Phylogeny (species tree) options
 

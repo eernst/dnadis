@@ -1,15 +1,16 @@
 """Cross-assembly species-tree pipeline (top-level orchestrator).
 
-Runs after all per-assembly pipelines have completed.  Submits any
-heavy compute (reference compleasm, IQ-TREE) through the executor passed
-in so SLURM submission still works when ``--cluster`` is set.
+Runs after all per-assembly pipelines have completed.  Submits IQ-TREE
+through the executor passed in so SLURM submission still works when
+``--cluster`` is set; the reference compleasm run is started by ``main()``
+(``detection.compleasm.submit_reference_compleasm``) and shared with the
+reports.
 """
 from __future__ import annotations
 
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from dnadis.detection.compleasm import run_compleasm
 from dnadis.models import (
     AssemblyResult,
     CompleasmResult,
@@ -40,53 +41,6 @@ logger = get_logger("phylogeny")
 # a handful of genes to give bootstrap values any meaning.
 _MIN_LEAVES = 3
 _MIN_GENES = 4
-
-
-def submit_reference_compleasm(
-    args,
-    ref_ctx: ReferenceContext,
-    output_dir: Path,
-    executor,
-    cluster_config,
-    n_taxa: int,
-):
-    """Submit the reference compleasm job at the start of the executor scope.
-
-    Called from ``main()`` right after the executor opens, in parallel with
-    the per-assembly pipelines, so the reference run doesn't become a
-    straggler that only starts once every assembly has finished.  Returns
-    a future whose ``.result()`` yields a :class:`CompleasmResult` (or
-    ``None``), or ``None`` if the reference run is not needed.
-
-    ``n_taxa`` counts the query assemblies, phylogeny-only outgroups
-    included.  With fewer than two no tree is built, so nothing would
-    collect the job and the executor would wait for it at shutdown.
-    """
-    if args.skip_phylogeny or n_taxa < 2:
-        return None
-    if not args.compleasm_lineage or args.skip_compleasm:
-        return None
-    if args.phylo_skip_reference:
-        return None
-
-    ref_compleasm_dir = output_dir / "reference" / "compleasm"
-    use_cluster = cluster_config.enabled if cluster_config else False
-    ref_compleasm_spec = None
-    ref_threads = args.threads
-    if use_cluster:
-        from dnadis.utils.resource_estimation import estimate_compleasm_resources
-        ref_compleasm_spec = estimate_compleasm_resources(ref_ctx.ref, cluster_config)
-        ref_threads = ref_compleasm_spec.cores
-    return executor.submit(
-        run_compleasm,
-        fasta=ref_ctx.ref,
-        output_dir=ref_compleasm_dir,
-        lineage=args.compleasm_lineage,
-        threads=ref_threads,
-        library_path=args.compleasm_library,
-        compleasm_exe=args.compleasm_path,
-        resource_spec=ref_compleasm_spec if use_cluster else None,
-    )
 
 
 def iqtree_settings(args) -> Tuple[Optional[str], bool, int]:
@@ -123,9 +77,11 @@ def run_phylogeny(
 ) -> Optional[PhylogenyResult]:
     """Build a species tree from per-leaf single-copy BUSCOs.
 
-    ``ref_compleasm_future`` is the future returned by
-    :func:`submit_reference_compleasm` at the top of the executor scope;
-    pass ``None`` here only when running without a reference leaf.
+    ``ref_compleasm_future`` is the
+    :class:`~dnadis.detection.compleasm.ReferenceCompleasm` (or a future
+    whose ``.result()`` is a :class:`CompleasmResult`) that ``main()``
+    starts at the top of the executor scope; ``None`` leaves the reference
+    out of the tree (``--phylo-skip-reference``).
 
     Returns ``None`` when the tree cannot be built (insufficient compleasm
     data, missing tools, too few taxa or shared genes).
