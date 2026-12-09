@@ -1482,6 +1482,44 @@ def rdna_span_coverage(
     return coverage
 
 
+def gc_excluding_rdna_arrays(
+    query_fasta: Path,
+    rdna_hit_intervals: Dict[str, List[Tuple[int, int]]],
+    contigs: Set[str],
+    max_gap: int = MAX_REPEAT_PERIOD,
+) -> Dict[str, float]:
+    """GC content of ``contigs`` with their rDNA array spans left out.
+
+    A 45S array is GC-rich (about 0.55 in plants against 0.40-0.45 for the
+    nuclear genome), so a multi-megabase NOR array shifts a chromosome's GC
+    by several reference standard deviations without saying anything about
+    whether the chromosome is assigned correctly.  Spans are the seed BLAST
+    hits joined across hit-free stretches of up to ``max_gap`` bp (one repeat
+    unit), as for the array regions extracted for the consensus.
+
+    Args:
+        query_fasta: Query assembly FASTA
+        rdna_hit_intervals: Per-contig rDNA BLAST hit intervals (1-based,
+            inclusive, as returned by detect_rdna_contigs())
+        contigs: Contigs to compute GC for; others are skipped
+        max_gap: Largest hit-free stretch bridged within an array span (bp)
+
+    Returns:
+        Dict of contig -> GC content outside its rDNA spans, for the contigs
+        in ``contigs`` that have rDNA hits
+    """
+    from dnadis.utils.sequence_utils import calculate_gc_content_excluding
+
+    exclude = {
+        contig: [(s - 1, e) for s, e in rdna_span_segments(ivs, max_gap)]
+        for contig, ivs in rdna_hit_intervals.items()
+        if contig in contigs and ivs
+    }
+    if not exclude:
+        return {}
+    return calculate_gc_content_excluding(query_fasta, exclude)
+
+
 def identify_rdna_contigs_from_loci(
     loci: List[RdnaLocus],
     query_lengths: Dict[str, int],

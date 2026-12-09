@@ -1651,6 +1651,7 @@ def classify_all_contigs(
     ref_norm_to_orig: Optional[Dict[str, str]] = None,
     organelle_partial: Optional[Dict[str, List[str]]] = None,
     query_gc: Optional[Dict[str, float]] = None,
+    query_gc_ex_rdna: Optional[Dict[str, float]] = None,
     ref_gc_mean: Optional[float] = None,
     ref_gc_std: Optional[float] = None,
     asm_gc_mean: Optional[float] = None,
@@ -1707,7 +1708,8 @@ def classify_all_contigs(
 
     Common to both modes:
     - GC deviation baselines:
-      - chrom_assigned: compared to reference nuclear GC
+      - chrom_assigned, chrom_fragment: compared to reference nuclear GC,
+        with the contig's rDNA array spans left out (query_gc_ex_rdna)
       - other categories: compared to assembly chromosome GC
     - Coverage: Alignment coverage fraction (0.0-1.0)
     - Identity: Alignment identity (0.0-1.0)
@@ -1730,6 +1732,10 @@ def classify_all_contigs(
         other_debris: Set of other debris contigs (from ref/protein alignment)
         add_subgenome_suffix: Optional subgenome suffix to add
         query_gc: Dict of contig name -> GC content (0.0-1.0)
+        query_gc_ex_rdna: Dict of contig name -> GC content outside its rDNA
+            array spans (gc_excluding_rdna_arrays()).  Where present it
+            replaces query_gc in the deviation from the reference GC, so a
+            large, GC-rich NOR array does not count against a chromosome.
         ref_gc_mean: Mean GC content of reference nuclear chromosomes
         ref_gc_std: Standard deviation of reference GC content
         asm_gc_mean: Mean GC content of assembly chromosome contigs
@@ -1755,10 +1761,11 @@ def classify_all_contigs(
     ref_gene_density = compute_reference_gene_density(qr_cluster_metrics, best_ref)
 
     # Helper to compute GC deviation vs REFERENCE (for chrom_assigned validation)
+    # rDNA array spans are left out of the contig's GC (query_gc_ex_rdna).
     def _gc_deviation_vs_ref(contig: str) -> Optional[float]:
         if query_gc is None or ref_gc_mean is None or ref_gc_std is None:
             return None
-        gc = query_gc.get(contig)
+        gc = (query_gc_ex_rdna or {}).get(contig, query_gc.get(contig))
         if gc is None:
             return None
         if ref_gc_std == 0 or ref_gc_std < 0.001:

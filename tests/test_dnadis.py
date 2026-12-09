@@ -3838,3 +3838,103 @@ def test_fragment_debris_min_identity_defaults_by_mode():
     # An explicit value wins; a config template's empty value is unset.
     assert fragment_debris_min_identity_for("nucleotide", 0.95) == 0.95
     assert fragment_debris_min_identity_for("nucleotide", "") == 0.98
+
+
+def test_calculate_gc_content_excluding_matches_brute_force(tmp_path):
+    """Masked GC agrees with slicing the sequence, for spans that cross line
+    breaks, overlap, touch the ends and include Ns."""
+    import random
+    from dnadis.utils.sequence_utils import calculate_gc_content_excluding
+
+    rng = random.Random(7)
+    seqs = {
+        "a": "".join(rng.choice("ACGTN") for _ in range(1000)),
+        "b": "".join(rng.choice("ACGT") for _ in range(500)),
+        "c": "GGGG",
+    }
+    fa = tmp_path / "q.fa"
+    with open(fa, "w") as fh:
+        for name, seq in seqs.items():
+            fh.write(f">{name} desc\n")
+            for i in range(0, len(seq), 7):
+                fh.write(seq[i:i + 7] + "\n")
+    exclude = {
+        "a": [(0, 13), (100, 250), (240, 300), (995, 1000)],
+        "c": [(0, 4)],  # nothing left: omitted
+    }
+    got = calculate_gc_content_excluding(fa, exclude)
+
+    keep = [True] * len(seqs["a"])
+    for s, e in exclude["a"]:
+        for i in range(s, e):
+            keep[i] = False
+    rest = "".join(b for b, k in zip(seqs["a"], keep) if k)
+    acgt = sum(rest.count(b) for b in "ACGT")
+    assert set(got) == {"a"}
+    assert got["a"] == pytest.approx((rest.count("G") + rest.count("C")) / acgt)
+
+
+def test_rdna_array_does_not_lower_chromosome_confidence(tmp_path):
+    """A GC-rich 45S array inside an otherwise ideal chromosome must not push
+    it to low confidence: the array is left out of the GC deviation (the
+    SC566 Chr01 case, where a 2.4 Mb NOR array moved GC from 1.95 to 3.9
+    reference SDs)."""
+    from dnadis.classification.classifier import classify_all_contigs
+    from dnadis.detection.rdna_consensus import gc_excluding_rdna_arrays
+
+    # 200 kb at GC 0.44 with a 20 kb array at GC 0.56 (100-120 kb):
+    # whole-contig GC 0.452, six reference SDs above the mean.
+    background = "GGGGGCCCCCC" + "A" * 7 + "T" * 7   # 11/25 = 0.44
+    array_unit = "GGGGGGGCCCCCCC" + "A" * 6 + "T" * 5  # 14/25 = 0.56
+    seq = background * 4000 + array_unit * 800 + background * 3200
+    fa = tmp_path / "asm.fa"
+    fa.write_text(">chr1\n" + "\n".join(seq[i:i + 80] for i in range(0, len(seq), 80)) + "\n")
+    query_gc = {"chr1": 0.452}
+
+    # Seed BLAST hits (1-based, inclusive) with IGS-like gaps between them
+    hits = {"chr1": [(100_001, 105_000), (108_001, 113_000), (116_001, 120_000)]}
+    gc_ex = gc_excluding_rdna_arrays(fa, hits, contigs={"chr1"}, max_gap=25_000)
+    assert gc_ex["chr1"] == pytest.approx(0.44)
+
+    ev = _minimal_chain_evidence(
+        [_make_macro_row("chr1", "chr1A", "+", 0, 200_000, 190_000, 0, 200_000)],
+        {("chr1", "chr1A"): 0.997},
+        {("chr1", "chr1A"): 200_000},
+    )
+
+    def classify(query_gc_ex_rdna):
+        clfs = classify_all_contigs(
+            query_fasta=fa,
+            query_lengths={"chr1": 200_000},
+            best_ref={"chr1": "chr1A"},
+            chr_like_minlen=50_000,
+            ev=ev,
+            ref_gene_counts={},
+            chrC_contig=None,
+            chrM_contig=None,
+            organelle_debris=set(),
+            rdna_contigs=set(),
+            cobionts={},
+            chromosome_debris=set(),
+            other_debris=set(),
+            add_subgenome_suffix=None,
+            query_gc=query_gc,
+            query_gc_ex_rdna=query_gc_ex_rdna,
+            ref_gc_mean=0.44,
+            ref_gc_std=0.002,
+            ref_lengths={"chr1A": 200_000},
+            synteny_mode="nucleotide",
+        )
+        (clf,) = [c for c in clfs if c.original_name == "chr1"]
+        return clf
+
+    whole = classify(None)
+    assert whole.classification == "chrom_assigned"
+    assert whole.gc_deviation == pytest.approx(6.0)
+    assert whole.classification_confidence == "low"
+
+    masked = classify(gc_ex)
+    assert masked.classification == "chrom_assigned"
+    assert masked.gc_deviation == pytest.approx(0.0, abs=1e-6)
+    assert masked.gc_content == pytest.approx(0.452)  # whole contig, as reported
+    assert masked.classification_confidence == "high"

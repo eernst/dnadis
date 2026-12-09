@@ -1373,6 +1373,24 @@ def _run_assembly_phases(
         if depth_stats:
             logger.done(f"Depth analysis complete for {len(depth_stats)} contigs")
 
+    # A large 45S array (GC ~0.55) can move a chromosome's GC several
+    # reference SDs away from the mean; leave the arrays out of the GC that
+    # chromosome confidence is checked against.
+    qry_gc_ex_rdna: Dict[str, float] = {}
+    if rdna_hit_intervals:
+        from dnadis.detection.rdna import rdna_period_bounds
+        from dnadis.detection.rdna_consensus import gc_excluding_rdna_arrays
+        qry_gc_ex_rdna = gc_excluding_rdna_arrays(
+            query_fasta=qry,
+            rdna_hit_intervals=rdna_hit_intervals,
+            contigs={c for c, r in best_ref.items() if r},
+            max_gap=rdna_period_bounds(ref_ctx.rdna_ref, getattr(args, "rdna_unit_range", None))[1],
+        )
+        for contig, gc_ex in sorted(qry_gc_ex_rdna.items()):
+            gc = qry_gc.get(contig)
+            if gc is not None and abs(gc - gc_ex) >= 0.0005:
+                logger.info(f"GC of {contig} without its rDNA arrays: {gc_ex:.4f} (whole contig {gc:.4f})")
+
     # cobionts_filtered (coverage >= threshold) was computed before the debris
     # phase so low-coverage hits could be debris-screened; reuse it here.
 
@@ -1394,6 +1412,7 @@ def _run_assembly_phases(
         add_subgenome_suffix=args.add_subgenome_suffix,
         ref_norm_to_orig=ref_norm_to_orig,
         query_gc=qry_gc,
+        query_gc_ex_rdna=qry_gc_ex_rdna,
         ref_gc_mean=ref_gc_mean,
         ref_gc_std=ref_gc_std,
         asm_gc_mean=asm_gc_mean,
