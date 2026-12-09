@@ -583,6 +583,9 @@ def test_query_batch_option_holds_whole_query(tmp_path, monkeypatch):
 def test_available_memory_prefers_slurm_allocation(monkeypatch):
     import dnadis.utils.resource_estimation as re_
 
+    monkeypatch.setattr(re_, "_cgroup_memory_limits", lambda: [])
+    monkeypatch.setattr(re_, "_physical_memory_bytes", lambda: 1_000_000_000_000)
+    monkeypatch.setattr(re_, "_mem_available_bytes", lambda: 500_000_000_000)
     monkeypatch.delenv("SLURM_MEM_PER_CPU", raising=False)
     monkeypatch.setenv("SLURM_MEM_PER_NODE", "65536")
     assert re_.available_memory_gb() == 64.0
@@ -590,15 +593,94 @@ def test_available_memory_prefers_slurm_allocation(monkeypatch):
     monkeypatch.setenv("SLURM_MEM_PER_CPU", "4096")
     monkeypatch.setenv("SLURM_CPUS_ON_NODE", "8")
     assert re_.available_memory_gb() == 32.0
+    # A cgroup limit below the allocation (a salloc shell on a login node)
+    # wins.
+    monkeypatch.setattr(re_, "_cgroup_memory_limits", lambda: [16_000_000_000])
+    assert re_.available_memory_gb() == 16.0
 
     # Outside SLURM: the smallest of RAM, cgroup limits and available memory.
     monkeypatch.delenv("SLURM_MEM_PER_CPU")
     monkeypatch.setattr(re_, "_cgroup_memory_limits", lambda: [64_000_000_000])
-    monkeypatch.setattr(re_, "_mem_available_bytes", lambda: 500_000_000_000)
     assert re_.available_memory_gb() == 64.0
     monkeypatch.setattr(re_, "_cgroup_memory_limits", lambda: [])
     monkeypatch.setattr(re_, "_mem_available_bytes", lambda: 2_000_000_000)
     assert re_.available_memory_gb() == 2.0
+    monkeypatch.setattr(re_, "_mem_available_bytes", lambda: None)
+    monkeypatch.setattr(re_, "_physical_memory_bytes", lambda: 8_000_000_000)
+    assert re_.available_memory_gb() == 8.0
+    monkeypatch.setattr(re_, "_physical_memory_bytes", lambda: None)
+    assert re_.available_memory_gb() is None
+
+
+def _fake_cgroup_tree(tmp_path, fstype, options, cgroup_line, limits):
+    """A /proc/self stand-in plus a cgroup hierarchy with *limits* set."""
+    mnt = tmp_path / "cg"
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    (proc / "mountinfo").write_text(
+        "25 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
+        f"30 25 0:27 / {mnt} rw,nosuid shared:10 - {fstype} cgroup {options}\n"
+    )
+    (proc / "cgroup").write_text(cgroup_line + "\n")
+    rel = cgroup_line.split(":", 2)[2].lstrip("/")
+    (mnt / rel).mkdir(parents=True)
+    for sub, (name, value) in limits.items():
+        (mnt / sub / name).write_text(value + "\n")
+    return proc
+
+
+def test_cgroup_limits_include_ancestors_v1(tmp_path):
+    """v1, memory co-mounted with other controllers: the user slice limit
+    above an unlimited session scope counts."""
+    from dnadis.utils.resource_estimation import _cgroup_memory_limits
+
+    unlimited = "9223372036854771712"
+    proc = _fake_cgroup_tree(
+        tmp_path, "cgroup", "rw,cpuacct,blkio,memory,freezer",
+        "3:cpuacct,blkio,memory,freezer:/user.slice/user-1.slice/session-2.scope",
+        {
+            "": ("memory.limit_in_bytes", unlimited),
+            "user.slice": ("memory.limit_in_bytes", unlimited),
+            "user.slice/user-1.slice": ("memory.limit_in_bytes", "137438949376"),
+            "user.slice/user-1.slice/session-2.scope": ("memory.limit_in_bytes", unlimited),
+        },
+    )
+    limits = _cgroup_memory_limits(proc)
+    assert min(limits) == 137438949376
+
+
+def test_cgroup_limits_include_ancestors_v2(tmp_path):
+    """v2: a limit on the job above the step and task; "max" is no limit."""
+    from dnadis.utils.resource_estimation import _cgroup_memory_limits
+
+    proc = _fake_cgroup_tree(
+        tmp_path, "cgroup2", "rw,nsdelegate",
+        "0::/system.slice/job_1/step_0/task_0",
+        {
+            "system.slice/job_1": ("memory.max", "8589934592"),
+            "system.slice/job_1/step_0": ("memory.max", "max"),
+            "system.slice/job_1/step_0/task_0": ("memory.max", "max"),
+        },
+    )
+    assert _cgroup_memory_limits(proc) == [8589934592]
+    # No memory hierarchy mounted: no limits.
+    (proc / "mountinfo").write_text("25 1 8:1 / / rw - ext4 /dev/sda1 rw\n")
+    assert _cgroup_memory_limits(proc) == []
+
+
+def test_minimap2_memory_small_query_costs_its_own_size():
+    """A query smaller than the 500M batch floor holds only itself."""
+    import dnadis.utils.resource_estimation as re_
+
+    t, q = 150_000_000, 150_000_000
+    assert re_.minimap2_memory_gb(t, 500_000_000, q) == pytest.approx(
+        t * 8 / 1e9 + q * 1.1 * 15 / 1e9 + 2.0
+    )
+    # Without the query size, the batch is costed in full.
+    assert re_.minimap2_memory_gb(t, 500_000_000) == pytest.approx(
+        t * 8 / 1e9 + 0.5 * 15 + 2.0
+    )
+    assert re_.minimap2_request_gb(t, q) < 7.0
 
 
 def test_minimap2_request_gets_whole_batch():
@@ -615,7 +697,7 @@ def test_minimap2_request_gets_whole_batch():
         )
         # The batch passed as -K is what the memory figure covers.
         assert re_.minimap2_memory_gb(
-            target_bp, re_.minimap2_whole_batch_bp(query_bp),
+            target_bp, re_.minimap2_whole_batch_bp(query_bp), query_bp,
         ) <= allocation * re_._MM2_MEMORY_HEADROOM + 1e-6
 
 

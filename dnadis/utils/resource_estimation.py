@@ -13,7 +13,7 @@ from __future__ import annotations
 import gzip
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Optional
 
 from dnadis.utils.distributed import ClusterConfig, ResourceSpec, clamp_resources
@@ -64,31 +64,81 @@ _MM2_BATCH_MARGIN = 1.1
 _MM2_MEMORY_HEADROOM = 0.9  # share of the available memory a batch may plan to use
 
 
-def _cgroup_memory_limits() -> list[int]:
-    """Memory limits (bytes) of this process's cgroups, v2 and v1; [] if none."""
-    paths = [
-        Path("/sys/fs/cgroup/memory.max"),
-        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
-    ]
+def _cgroup_mounts(proc: Path) -> dict[str, tuple[str, Path]]:
+    """cgroup hierarchies holding the memory controller, from mountinfo.
+
+    Keys are "" (v2) and "memory" (v1, whatever the controller is co-mounted
+    with); values are the hierarchy path mounted and the mount point.
+    """
+    mounts: dict[str, tuple[str, Path]] = {}
     try:
-        for line in Path("/proc/self/cgroup").read_text().splitlines():
-            _, controllers, rel = line.split(":", 2)
-            rel = rel.lstrip("/")
-            if controllers == "" and rel:
-                paths.append(Path("/sys/fs/cgroup") / rel / "memory.max")
-            elif "memory" in controllers.split(",") and rel:
-                paths.append(Path("/sys/fs/cgroup/memory") / rel / "memory.limit_in_bytes")
-    except (OSError, ValueError):
-        pass
-    limits = []
-    for path in paths:
-        try:
-            value = path.read_text().strip()
-        except OSError:
+        lines = (proc / "mountinfo").read_text().splitlines()
+    except OSError:
+        return mounts
+    for line in lines:
+        pre, sep, post = line.partition(" - ")
+        fields, fs = pre.split(), post.split()
+        if not sep or len(fields) < 5 or len(fs) < 3:
             continue
-        if value.isdigit():
-            limits.append(int(value))  # "max" (v2) is no limit
+        if fs[0] == "cgroup2":
+            mounts.setdefault("", (fields[3], Path(fields[4])))
+        elif fs[0] == "cgroup" and "memory" in fs[2].split(","):
+            mounts.setdefault("memory", (fields[3], Path(fields[4])))
+    return mounts
+
+
+def _cgroup_memory_limits(proc: Path = Path("/proc/self")) -> list[int]:
+    """Memory limits (bytes) on this process's cgroup and every ancestor up
+    to the hierarchy root, v2 and v1; [] if none.
+
+    Limits sit on ancestors as often as on the process's own cgroup: systemd
+    caps the user slice above the session scope, SLURM the job above the
+    step and task.
+    """
+    mounts = _cgroup_mounts(proc)
+    try:
+        lines = (proc / "cgroup").read_text().splitlines()
+    except OSError:
+        return []
+    limits = []
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        _, controllers, rel = parts
+        if controllers == "":
+            key, name = "", "memory.max"
+        elif "memory" in controllers.split(","):
+            key, name = "memory", "memory.limit_in_bytes"
+        else:
+            continue
+        if key not in mounts:
+            continue
+        mount_root, mount_point = mounts[key]
+        try:
+            sub = PurePosixPath(rel).relative_to(mount_root)
+        except ValueError:
+            sub = PurePosixPath(".")  # path outside the mounted part
+        cgroup_dir = mount_point / sub
+        while True:
+            try:
+                value = (cgroup_dir / name).read_text().strip()
+            except OSError:
+                value = ""
+            if value.isdigit():
+                limits.append(int(value))  # "max" (v2) is no limit
+            if cgroup_dir == mount_point or cgroup_dir.parent == cgroup_dir:
+                break
+            cgroup_dir = cgroup_dir.parent
     return limits
+
+
+def _physical_memory_bytes() -> Optional[int]:
+    """Physical RAM (bytes), or None."""
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (ValueError, OSError, AttributeError):
+        return None
 
 
 def _mem_available_bytes() -> Optional[int]:
@@ -105,38 +155,47 @@ def _mem_available_bytes() -> Optional[int]:
 def available_memory_gb() -> Optional[float]:
     """Memory this process may use, in GB.
 
-    The SLURM allocation when there is one; else the smallest of physical
-    RAM, the process's cgroup limits (containers, systemd slices) and the
-    memory currently available (other processes on a shared host).  None
+    The SLURM allocation when there is one, else the smaller of physical RAM
+    and the memory currently available (other processes on a shared host);
+    either way no more than the cgroup limits of the process and its
+    ancestors (containers, systemd slices, a SLURM job; a shell from salloc
+    runs on the login node with the allocation in its environment).  None
     when none of these is known.
     """
+    limits = [c for c in _cgroup_memory_limits() if c > 0]
+    slurm_gb = None
     per_node = os.environ.get("SLURM_MEM_PER_NODE")
-    if per_node and per_node.isdigit() and int(per_node) > 0:
-        return int(per_node) / 1024
     per_cpu = os.environ.get("SLURM_MEM_PER_CPU")
     cpus = os.environ.get("SLURM_CPUS_ON_NODE")
-    if per_cpu and per_cpu.isdigit() and cpus and cpus.isdigit():
-        return int(per_cpu) * int(cpus) / 1024
-    candidates = list(_cgroup_memory_limits())
-    try:
-        candidates.append(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
-    except (ValueError, OSError, AttributeError):
-        pass
-    available = _mem_available_bytes()
-    if available is not None:
-        candidates.append(available)
-    candidates = [c for c in candidates if c > 0]
+    if per_node and per_node.isdigit() and int(per_node) > 0:
+        slurm_gb = int(per_node) / 1024
+    elif per_cpu and per_cpu.isdigit() and cpus and cpus.isdigit():
+        slurm_gb = int(per_cpu) * int(cpus) / 1024
+    if slurm_gb is not None:
+        return min([slurm_gb] + [c / 1e9 for c in limits])
+    candidates = list(limits)
+    for value in (_physical_memory_bytes(), _mem_available_bytes()):
+        if value is not None and value > 0:
+            candidates.append(value)
     return min(candidates) / 1e9 if candidates else None
 
 
-def minimap2_memory_gb(target_bp: int, batch_bp: int) -> float:
+def minimap2_memory_gb(
+    target_bp: int, batch_bp: int, query_bp: Optional[int] = None,
+) -> float:
     """Memory (GB) of a minimap2 whole-assembly alignment with a mini-batch
     of *batch_bp* query bases (at least minimap2's default batch).
+
+    A batch holds no more than the query, so with *query_bp* (an estimate,
+    given the same margin as -K) a query smaller than the batch is costed
+    at its own size.
     """
-    batch_bp = max(_MM2_DEFAULT_BATCH_BP, batch_bp)
+    in_flight = max(_MM2_DEFAULT_BATCH_BP, batch_bp)
+    if query_bp is not None:
+        in_flight = min(in_flight, int(query_bp * _MM2_BATCH_MARGIN))
     return (
         target_bp * _MM2_INDEX_BYTES_PER_BP / 1e9
-        + batch_bp * _MM2_BATCH_BYTES_PER_BP / 1e9
+        + in_flight * _MM2_BATCH_BYTES_PER_BP / 1e9
         + _MM2_FIXED_GB
     )
 
@@ -151,7 +210,7 @@ def minimap2_request_gb(target_bp: int, query_bp: int) -> float:
     batch: :func:`minimap2_batch_bp` given this much picks the whole batch.
     """
     return minimap2_memory_gb(
-        target_bp, minimap2_whole_batch_bp(query_bp),
+        target_bp, minimap2_whole_batch_bp(query_bp), query_bp,
     ) / _MM2_MEMORY_HEADROOM
 
 

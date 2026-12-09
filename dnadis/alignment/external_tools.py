@@ -194,10 +194,11 @@ def query_batch_option(ref: Path, qry: Path) -> List[str]:
     qry_bp = estimate_fasta_bp(qry)
     memory_gb = available_memory_gb()
     batch_bp = minimap2_batch_bp(ref_bp, qry_bp, memory_gb)
-    if memory_gb is not None and minimap2_memory_gb(ref_bp, batch_bp) > memory_gb:
+    need_gb = minimap2_memory_gb(ref_bp, batch_bp, qry_bp)
+    if memory_gb is not None and need_gb > memory_gb:
         logger.warning(
             f"minimap2 alignment of {qry} to {ref} may need "
-            f"~{minimap2_memory_gb(ref_bp, batch_bp):.0f} GB, more than the "
+            f"~{need_gb:.0f} GB, more than the "
             f"{memory_gb:.0f} GB available"
         )
     elif batch_bp < qry_bp:
