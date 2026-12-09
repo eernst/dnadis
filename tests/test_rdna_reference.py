@@ -267,16 +267,15 @@ def test_consensus_rotates_and_drops_igs_only_loci(tmp_path, monkeypatch):
     assert all(l.start < array_end for l in loci)
 
 
-def test_rdna_blast_searches_chromosome_contigs_for_the_consensus():
-    """The rDNA BLAST covers every contig while the consensus step is on:
-    chromosome-level assemblies carry their rDNA arrays on chromosomes."""
-    import argparse
+def test_rdna_blast_searches_chromosome_contigs():
+    """The rDNA BLAST covers every contig, with or without the consensus
+    step: chromosome-level assemblies carry their rDNA arrays on
+    chromosomes, and their GC check leaves the arrays out."""
     from dnadis.cli import _rdna_blast_all_contigs
     qry, subset = Path("asm.fa"), Path("work/non_chromosome_contigs.fa")
-    assert _rdna_blast_all_contigs(argparse.Namespace(skip_rdna_consensus=False), subset, qry)
-    assert not _rdna_blast_all_contigs(argparse.Namespace(skip_rdna_consensus=True), subset, qry)
+    assert _rdna_blast_all_contigs(subset, qry)
     # Every contig is already in the subset query (no chromosome contigs).
-    assert not _rdna_blast_all_contigs(argparse.Namespace(skip_rdna_consensus=False), qry, qry)
+    assert not _rdna_blast_all_contigs(qry, qry)
 
 
 def test_excluded_contigs_keep_their_rdna_hits(tmp_path, monkeypatch):
@@ -312,3 +311,27 @@ def test_megablast_splits_threads_by_query(tmp_path, monkeypatch):
     cmd = calls[0]
     assert cmd[cmd.index("-num_threads") + 1] == "8"
     assert cmd[cmd.index("-mt_mode") + 1] == "1"
+
+
+def test_clustering_samples_copies_evenly(tmp_path, monkeypatch):
+    """A long array's copies are subsampled evenly before cd-hit-est/MAFFT,
+    so a fully assembled NOR does not give MAFFT thousands of units."""
+    import dnadis.detection.rdna_consensus as rc
+    from dnadis.utils.sequence_utils import read_fasta_sequences, write_fasta
+
+    monkeypatch.setattr(rc, "MAX_CLUSTER_COPIES", 10)
+    seen = {}
+
+    def fake_cdhit(input_fasta, **kw):
+        seen["names"] = list(read_fasta_sequences(input_fasta))
+        return False  # fall through to the BLAST fallback
+
+    monkeypatch.setattr(rc, "run_cdhit_est", fake_cdhit)
+    monkeypatch.setattr(rc, "_blast_all_vs_all_central", lambda fa, wd, t: None)
+    copies = tmp_path / "copies.fa"
+    write_fasta({f"rdna_copy_{i}": "ACGT" * (10 + i) for i in range(100)}, copies)
+
+    seq, method, n = rc.cluster_and_select_exemplar(copies, tmp_path / "work", threads=1)
+    assert seen["names"] == [f"rdna_copy_{i}" for i in range(0, 100, 10)]
+    assert method == "longest_copy" and n == 10
+    assert seq == "ACGT" * 100  # longest of the sample (copy 90)

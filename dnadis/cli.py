@@ -565,16 +565,17 @@ def _resolve_reciprocal_translocations(
     return result
 
 
-def _rdna_blast_all_contigs(args: argparse.Namespace, blast_query_fasta: Path, qry: Path) -> bool:
+def _rdna_blast_all_contigs(blast_query_fasta: Path, qry: Path) -> bool:
     """Whether the phase-5 rDNA BLAST searches every contig instead of the
     non-chromosome subset the other BLAST searches use.
 
-    Only non-chromosome contigs can become rDNA-class, but the consensus step
-    (phase 14) needs hits from every contig: a chromosome-level assembly
-    carries its rDNA arrays on chromosome contigs (acrocentric short arms,
-    NOR ends), so with the subset it finds no arrays.
+    Only non-chromosome contigs can become rDNA-class, but chromosome hits
+    are needed twice: the consensus step (phase 14) finds no arrays without
+    them in a chromosome-level assembly, which carries its arrays on
+    chromosome contigs (acrocentric short arms, NOR ends), and the GC check
+    of chromosome confidence leaves the arrays out (gc_excluding_rdna_arrays()).
     """
-    return not args.skip_rdna_consensus and Path(blast_query_fasta) != Path(qry)
+    return Path(blast_query_fasta) != Path(qry)
 
 
 # ---------------------------------------------------------------------------
@@ -1107,7 +1108,7 @@ def _run_assembly_phases(
     rdna_hits: Dict = {}
     rdna_hit_intervals: Dict[str, list] = {}  # Raw BLAST intervals for consensus building
 
-    rdna_on_all = _rdna_blast_all_contigs(args, blast_query_fasta, qry)
+    rdna_on_all = _rdna_blast_all_contigs(blast_query_fasta, qry)
     rdna_query_fasta = qry if rdna_on_all else blast_query_fasta
     rdna_query_lengths = qry_lengths if rdna_on_all else blast_query_lengths
 
@@ -1232,7 +1233,9 @@ def _run_assembly_phases(
             detect_redundancy,
             query_fasta=qry,
             chromosome_contigs=chromosome_contigs,
-            candidate_contigs=set(qry_lengths) - chromosome_contigs - already_classified,
+            # rDNA calls stay in: a contig copying a chromosome's NOR array
+            # is redundancy worth reporting.
+            candidate_contigs=set(qry_lengths) - chromosome_contigs - organelle_calls.organelle_contigs(),
             work_dir=work_dir / "redundancy",
             threads=_job_threads(debris_spec),
             resource_spec=debris_spec if use_cluster else None,

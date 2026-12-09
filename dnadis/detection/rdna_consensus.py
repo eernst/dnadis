@@ -53,10 +53,13 @@ MIN_REPEAT_PERIOD = 5000
 MAX_REPEAT_PERIOD = 25000
 DEFAULT_PERIOD_BOUNDS: Tuple[int, int] = (MIN_REPEAT_PERIOD, MAX_REPEAT_PERIOD)
 
-# Bump when region extraction, period detection or the seed hits (v5: rdna.py
-# RDNA_SEED_MAX_HSPS) change, so cached
-# intermediates in an existing work directory are rebuilt.
+# Bump when region extraction, period detection or copy clustering changes,
+# so cached intermediates in an existing work directory are rebuilt.  (The
+# seed hits are part of the cache key already.)
 _CACHE_VERSION = 5
+
+# Most rDNA copies passed to cd-hit-est/MAFFT (an even sample beyond this)
+MAX_CLUSTER_COPIES = 300
 
 
 def _reset_stale_work_dir(
@@ -501,6 +504,17 @@ def cluster_and_select_exemplar(
     if len(all_seqs) == 1:
         name = next(iter(all_seqs))
         return all_seqs[name], "single_copy", 1
+
+    # A fully assembled NOR has hundreds to thousands of units; cluster and
+    # align an even sample along the arrays so MAFFT's input stays bounded.
+    if len(all_seqs) > MAX_CLUSTER_COPIES:
+        names = list(all_seqs)
+        step = len(names) / MAX_CLUSTER_COPIES
+        kept = [names[int(i * step)] for i in range(MAX_CLUSTER_COPIES)]
+        logger.info(f"Clustering {len(kept)} of {len(names)} rDNA copies (evenly spaced)")
+        all_seqs = {n: all_seqs[n] for n in kept}
+        copies_fasta = work_dir / "rdna_copies.sample.fa"
+        write_fasta(all_seqs, copies_fasta)
 
     # Try cd-hit-est
     cdhit_prefix = work_dir / "rdna_cdhit"
