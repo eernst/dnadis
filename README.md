@@ -325,7 +325,7 @@ Read type to minimap2 preset mapping:
 | `--compleasm-path` | Path to compleasm executable. If unset, auto-detects from a `compleasm` conda environment or `PATH`. | auto-detect |
 | `--skip-compleasm` | Skip compleasm even if `--compleasm-lineage` is specified | off |
 
-When `--compleasm-lineage` is set, phase 18 runs compleasm once on the full assembly and splits its results by classification: chromosomal contigs (`chrom_assigned` and `chrom_fragment`) and non-chromosome contigs (everything else). Results are included in the per-assembly unified HTML report and in the multi-assembly `comparison_summary.tsv`.
+When `--compleasm-lineage` is set, phase 15 runs compleasm once on the full assembly and splits its results by classification: chromosomal contigs (`chrom_assigned` and `chrom_fragment`) and non-chromosome contigs (everything else). Results are included in the per-assembly unified HTML report and in the multi-assembly `comparison_summary.tsv`.
 
 ### Phylogeny (species tree) options
 
@@ -508,28 +508,28 @@ Enabled by default; skip with `--skip-plot` (requires R with ggplot2 and related
 
 ## Classification Pipeline
 
-Reference preparation runs first: read reference genome, compute GC statistics, prepare organelle/rDNA references, and (in protein mode) extract proteins from GFF3. Then the per-assembly pipeline runs these phases:
+Reference preparation runs first: read reference genome, compute GC statistics, prepare organelle/rDNA references, and (in protein mode) extract proteins from GFF3. Then the per-assembly pipeline runs these phases, grouped as evidence (1–11), classification (12), annotation (13–15), scaffolding (16) and outputs (17–18):
 
 | Phase | Description |
 |-------|-------------|
 | 1 | **Read query assembly** — parse FASTA, compute contig lengths and GC, and record scaffold gaps (N runs) in `*.gaps.bed` |
-| 2 | **Synteny analysis** — protein mode (miniprot) or nucleotide mode (minimap2); chain alignments into synteny blocks and identify chromosome candidates |
-| 3 | **Organelle detection** — BLAST against chrC/chrM references (skip with `--skip-organelles`) |
-| 4 | **rDNA detection** — BLAST against rDNA reference; only non-chromosome contigs can become `rDNA`, but with the consensus step on every contig is searched, since chromosome-level assemblies carry their arrays on chromosomes (skip with `--skip-rdna`) |
-| 5 | **Chromosome debris detection** — high-coverage, high-identity matches to assembled chromosomes (minimap2) |
-| 6 | **Cobiont detection** — centrifuger taxonomic classification with two-gate filtering (score ≥1000, coverage ≥0.50; requires `--centrifuger-idx`) |
-| 7 | **Debris classification** — reference-based debris detection for remaining contigs |
-| 8 | **Gene count statistics** — compute gene proportion metrics (if GFF3 provided) |
-| 9 | **Orientation determination** — determine strand for chromosome contigs based on synteny votes |
-| 10 | **Telomere detection** — scan contig ends for telomeric repeats; the reference sequence ends are scanned once during reference preparation (skip both with `--skip-telomeres`) |
-| 11 | **Classification** — assign all contigs to categories with confidence levels; rename contigs to reference-based names (e.g., `chr1A`, `chr1A_f1`, `contig_1`) |
-| 12 | **Rearrangement detection** — identify contigs with evidence from multiple reference chromosomes (protein mode: events of several genes; translocations and fusions with a homeolog partner `low`), and fissions: one reference chromosome held by complete chromosomes with telomeres at both ends |
-| 13 | **Read depth analysis** — align reads and compute per-contig depth metrics (optional, requires `--reads`) |
+| 2 | **Read depth analysis** — align reads and compute per-contig depth metrics (optional, requires `--reads`). Read alignment needs only the assembly, so it runs first (with `--cluster`, beside the next phases); the depth columns are attached after classification |
+| 3 | **Synteny analysis** — protein mode (miniprot) or nucleotide mode (minimap2); chain alignments into synteny blocks and identify chromosome candidates |
+| 4 | **Organelle detection** — BLAST against chrC/chrM references (skip with `--skip-organelles`) |
+| 5 | **rDNA detection** — BLAST against rDNA reference; only non-chromosome contigs can become `rDNA`, but with the consensus step on every contig is searched, since chromosome-level assemblies carry their arrays on chromosomes (skip with `--skip-rdna`) |
+| 6 | **Chromosome debris detection** — high-coverage, high-identity matches to assembled chromosomes (minimap2) |
+| 7 | **Cobiont detection** — centrifuger taxonomic classification with two-gate filtering (score ≥1000, coverage ≥0.50; requires `--centrifuger-idx`) |
+| 8 | **Debris classification** — reference-based debris detection for remaining contigs |
+| 9 | **Gene count statistics** — compute gene proportion metrics (if GFF3 provided) |
+| 10 | **Orientation determination** — determine strand for chromosome contigs based on synteny votes |
+| 11 | **Telomere detection** — scan contig ends for telomeric repeats; the reference sequence ends are scanned once during reference preparation (skip both with `--skip-telomeres`) |
+| 12 | **Classification** — assign all contigs to categories with confidence levels; rename contigs to reference-based names (e.g., `chr1A`, `chr1A_f1`, `contig_1`); then attach read depth, re-pick organelle genomes by depth and fill the own-assembly redundancy columns |
+| 13 | **Rearrangement detection** — identify contigs with evidence from multiple reference chromosomes (protein mode: events of several genes; translocations and fusions with a homeolog partner `low`), and fissions: one reference chromosome held by complete chromosomes with telomeres at both ends |
 | 14 | **rDNA consensus building** — build species-specific 45S rDNA consensus and annotate rRNA sub-features (skip with `--skip-rdna-consensus`) |
-| 15 | **Reference-guided scaffolding** — order and orient contigs into chromosome-scale pseudomolecules with AGP output (optional, `--scaffold`) |
-| 16 | **Write FASTA outputs** — classified FASTA files (chromosomes, organelles, rDNA, etc.) |
-| 17 | **Write summary TSV** — per-contig classification table, evidence summaries, and visualizations |
-| 18 | **BUSCO completeness evaluation** — compleasm run once on the full assembly, reported for chromosomal and non-chromosome contigs (optional, requires `--compleasm-lineage`; skip with `--skip-compleasm`) |
+| 15 | **BUSCO completeness evaluation** — compleasm run once on the full assembly, reported for chromosomal and non-chromosome contigs (optional, requires `--compleasm-lineage`; skip with `--skip-compleasm`) |
+| 16 | **Reference-guided scaffolding** — order and orient contigs into chromosome-scale pseudomolecules with AGP output (optional, `--scaffold`) |
+| 17 | **Write FASTA outputs** — classified FASTA files (chromosomes, organelles, rDNA, etc.) |
+| 18 | **Write summary TSV** — per-contig classification table, evidence summaries, and visualizations |
 
 ## rDNA Consensus and Annotation
 

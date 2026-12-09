@@ -263,7 +263,7 @@ def estimate_synteny_resources(
     synteny_mode: str,
     config: ClusterConfig,
 ) -> ResourceSpec:
-    """Estimate resources for synteny alignment (phase 2)."""
+    """Estimate resources for synteny alignment (phase 3)."""
     ref_bp = estimate_fasta_bp(ref_path)
     qry_bp = estimate_fasta_bp(qry_path)
 
@@ -311,7 +311,7 @@ def estimate_debris_resources(
     query_path: Path,
     config: ClusterConfig,
 ) -> ResourceSpec:
-    """Estimate resources for chromosome debris detection (phase 5)."""
+    """Estimate resources for chromosome debris detection (phase 6)."""
     qry_bp = estimate_fasta_bp(query_path)
     mem_gb = max(2.0, qry_bp * 8 / 1e9 + 1.0)
     time_min = _scale_time(30, qry_bp)
@@ -329,7 +329,7 @@ def estimate_cobiont_resources(
     centrifuger_idx: str,
     config: ClusterConfig,
 ) -> ResourceSpec:
-    """Estimate resources for cobiont detection (phase 6)."""
+    """Estimate resources for cobiont detection (phase 7)."""
     # Index size drives memory; try .1.cfr first, fall back to prefix.cfr
     idx_path = Path(centrifuger_idx + ".1.cfr")
     if not idx_path.exists():
@@ -406,7 +406,7 @@ def estimate_compleasm_resources(
     fasta_path: Path,
     config: ClusterConfig,
 ) -> ResourceSpec:
-    """Estimate resources for compleasm BUSCO evaluation (phase 18)."""
+    """Estimate resources for compleasm BUSCO evaluation (phase 15)."""
     qry_bp = estimate_fasta_bp(fasta_path)
     # compleasm/miniprot: memory scales modestly with genome size
     mem_gb = max(4.0, qry_bp * 4 / 1e9 + 2.0)
@@ -426,7 +426,7 @@ def estimate_depth_resources(
     assembly_path: Path,
     config: ClusterConfig,
 ) -> ResourceSpec:
-    """Estimate resources for read depth analysis (phase 13)."""
+    """Estimate resources for read depth analysis (phase 2)."""
     asm_bp = estimate_fasta_bp(assembly_path)
     reads_bytes = _file_size_bytes(reads_path)
 
