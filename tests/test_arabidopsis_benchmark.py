@@ -99,6 +99,31 @@ def test_reference_rows_read_ref_lengths(tmp_path, results):
     assert status == {"r1": "pass", "r2": "pass", "rc": "fail"}
 
 
+def test_missing_telomere_call_fails_every_answer(tmp_path):
+    # Empty: a contig without a reference assignment; NA: ref_lengths.tsv
+    # with --skip-telomeres. Neither is "no telomere".
+    res = tmp_path / "res"
+    _write(res / "qa" / "qa.contig_summary.tsv", CS_HEADER, [
+        ("u1", "Chr4", "chrom_unassigned", "", "", "", ""),
+        ("c5", "Chr5", "chrom_assigned", "Chr5", "no", "no", ""),
+    ])
+    _write(res / "reference" / "reference.ref_lengths.tsv", RL_HEADER, [
+        ("Chr4", "Chr4", "NA", 18585056, "nuclear", "NA", "NA"),
+    ])
+    inv = _inv(tmp_path, [
+        (f"{q}_{c}_{want}", q, c, "query", "", "", "telomere", "", f"telomere:{want}", "hard", "yes")
+        for q, c in (("qa", "Chr4"), ("qa", "Chr5"), ("reference", "Chr4"))
+        for want in ("neither", "start", "end", "both")
+    ])
+    out = ev.evaluate(res, inv)
+    assert {o.status for o in out} == {"fail"}
+    obs = {o.exp.id: o.observed for o in out}
+    assert obs["qa_Chr4_neither"] == ("no telomere call: Chr4:has_5p_telomere=empty; "
+                                      "Chr4:has_3p_telomere=empty")
+    assert obs["qa_Chr5_start"] == "no telomere call: Chr5:has_3p_telomere=empty"
+    assert obs["reference_Chr4_neither"].startswith("no telomere call: Chr4:has_5p_telomere=NA")
+
+
 def test_reference_rows_fail_without_reference_dir(tmp_path, results):
     inv = _inv(tmp_path, [
         ("r1", "reference", "Chr1", "query", "", "", "telomere", "", "telomere:both", "hard", "yes"),

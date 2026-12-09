@@ -11,9 +11,9 @@
 #     "benchmarks/arabidopsis/run_dnadis.sh DATA OUT --cluster --partition cpuq \
 #        --max-threads-dist 16 --max-mem-dist 64"
 #
-# The rDNA consensus stays on: it reclassifies contigs that are mostly 45S
-# rDNA as `rDNA`, which the inventory scores. Skipped, since evaluate.py does
-# not score them: compleasm and the HTML report (set DNADIS_BENCH_PLOT=1 to
+# The rDNA consensus stays on (Arabidopsis assemblies are small, and it
+# keeps the run close to a default one), although no inventory row scores
+# it. Skipped: compleasm and the HTML report (set DNADIS_BENCH_PLOT=1 to
 # keep the report).
 set -euo pipefail
 

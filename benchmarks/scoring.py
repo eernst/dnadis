@@ -56,7 +56,7 @@ Each inventory row names one expectation (``expected``):
     (``reversed`` swaps the contig's 5' and 3' ends): ``both``, ``start``
     (only at the end aligned to the start of the reference chromosome),
     ``end`` (only at the other) or ``neither``; ``|`` separates accepted
-    values.
+    values. An end without a call (empty or ``NA``) fails the row.
 ``none``
     Documented, not expected to be visible to dnadis (``detectable=no``).
 
@@ -356,6 +356,19 @@ def _yes(v: Optional[str]) -> bool:
     return (v or "").strip().lower() in ("yes", "true", "1")
 
 
+def _uncalled_ends(rows: List[Dict[str, str]]) -> List[str]:
+    """``name:column=value`` for each end of *rows* without a telomere call
+    (``has_5p_telomere``/``has_3p_telomere`` other than yes/no: empty for a
+    contig without a reference assignment, ``NA`` with --skip-telomeres)."""
+    out = []
+    for r in rows:
+        for col in ("has_5p_telomere", "has_3p_telomere"):
+            v = (r.get(col) or "").strip()
+            if v.lower() not in ("yes", "no"):
+                out.append(f"{r.get('original_name', '')}:{col}={v or 'empty'}")
+    return out
+
+
 def _telomere_ends(rows: List[Dict[str, str]]) -> str:
     """``both``/``start``/``end``/``neither``: telomeres at the reference-start
     and reference-end ends of *rows* taken together."""
@@ -378,6 +391,9 @@ def _check_telomere(qr: QueryResults, exp: Expectation) -> Tuple[bool, str]:
                 and _on_chroms(exp, r.get("assigned_ref_id"))]
     if not rows:
         return False, "no matching contig"
+    uncalled = _uncalled_ends(rows)
+    if uncalled:
+        return False, "no telomere call: " + "; ".join(uncalled[:4])
     got = _telomere_ends(rows)
     names = ",".join(r.get("original_name", "") for r in rows[:3])
     return got in accepted, f"{got} ({names}{'...' if len(rows) > 3 else ''})"
@@ -521,7 +537,7 @@ def main(argv: Optional[List[str]] = None, *, inventory: Path,
         for q, c in extra:
             fh.write(q + "\t" + "\t".join(c.get(k, "") for k in cols) + "\n")
     print(summarize(outcomes))
-    print(f"{len(extra)} medium/high calls match no expected inversion (unmatched_calls.tsv)")
+    print(f"{len(extra)} medium/high calls match no expected call (unmatched_calls.tsv)")
     return 1 if any(o.status == "fail" and o.exp.check == "hard" for o in outcomes) else 0
 
 
