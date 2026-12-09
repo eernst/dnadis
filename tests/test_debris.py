@@ -113,3 +113,46 @@ def test_alignment_rerun_when_contig_sets_change(tmp_path, monkeypatch):
         fasta, lengths, {"chr"}, work, 1, exclude_contigs={"b"})
     assert hits == {"a"}
     assert calls[-1] == ["a"]
+
+
+def test_reference_homology_alignment_reused_until_inputs_change(tmp_path, monkeypatch):
+    import dnadis.classification.classifier as clf
+
+    fasta = tmp_path / "asm.fa"
+    fasta.write_text(">a\n" + "C" * 50 + "\n>b\n" + "G" * 50 + "\n")
+    ref = tmp_path / "ref.fa"
+    ref.write_text(">chr1\n" + "A" * 100 + "\n")
+    lengths = {"a": 50, "b": 50}
+    calls = []
+
+    def fake_minimap2(ref, qry, paf_out, **kw):
+        if paf_out.exists():  # as run_minimap2 reuses an existing PAF
+            return True
+        names = [l[1:].strip() for l in qry.read_text().splitlines() if l.startswith(">")]
+        calls.append(sorted(names))
+        paf_out.write_text("".join(
+            f"{n}\t50\t0\t50\t+\tchr1\t100\t0\t50\t50\t50\t60\n" for n in names))
+        return True
+
+    monkeypatch.setattr(clf, "get_minimap2_exe", lambda: "minimap2")
+    monkeypatch.setattr(clf, "run_minimap2", fake_minimap2)
+    work = tmp_path / "debris"
+
+    def run(remaining):
+        return clf.classify_debris_and_unclassified(
+            remaining_contigs=remaining, query_fasta=fasta, query_lengths=lengths,
+            ref_fasta=ref, chrs_fasta=None, qr_gene_count={}, work_dir=work,
+            threads=1, min_coverage=0.5, min_protein_hits=2)
+
+    debris, unclassified, hits = run({"a", "b"})
+    assert debris == {"a", "b"} and not unclassified
+    assert hits["a"].coverage == pytest.approx(1.0)
+    # Unchanged inputs: the PAF is reused, also after cleanup removed the FASTA.
+    (work / "debris_candidates.fa").unlink()
+    debris, _, _ = run({"a", "b"})
+    assert debris == {"a", "b"}
+    assert len(calls) == 1
+    # A smaller contig set realigns, and the old PAF's contigs are not read.
+    debris, unclassified, _ = run({"a"})
+    assert debris == {"a"} and not unclassified
+    assert calls[-1] == ["a"]

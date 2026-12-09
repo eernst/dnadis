@@ -1333,21 +1333,48 @@ def _run_assembly_phases(
     logger.phase("Phase 8: Debris/unclassified classification")
 
     already_classified = already_classified | set(cobionts_filtered.keys()) | chromosome_contigs
-    remaining_contigs = set(qry_lengths.keys()) - already_classified
-
-    additional_debris, _unclassified, other_debris_hits = classify_debris_and_unclassified(
-        remaining_contigs=remaining_contigs,
-        query_fasta=qry,
-        query_lengths=qry_lengths,
-        ref_fasta=ref,
-        chrs_fasta=None,
-        qr_gene_count=ev.qr_gene_count,
-        work_dir=work_dir / "debris",
-        threads=args.threads,
-        min_coverage=args.debris_min_cov,
-        min_protein_hits=args.debris_min_protein_hits,
-    )
-    other_debris = additional_debris
+    # Contigs that passed the synteny gate (a best_ref) are chrom_fragment or
+    # chrom_debris whatever their reference coverage here (the decision tree
+    # takes them before this evidence), so they are left out of the alignment.
+    remaining_contigs = {
+        c for c in set(qry_lengths.keys()) - already_classified if not best_ref.get(c)
+    }
+    other_debris: Set[str] = set()
+    other_debris_hits: Dict = {}
+    if remaining_contigs:
+        remaining_bp = sum(qry_lengths[c] for c in remaining_contigs)
+        logger.info(
+            f"Reference homology: {len(remaining_contigs)} contigs ({remaining_bp:,} bp) "
+            "without a synteny assignment"
+        )
+        if use_cluster:
+            from dnadis.utils.resource_estimation import estimate_reference_homology_resources
+            homology_spec = estimate_reference_homology_resources(
+                ref, remaining_bp, cluster_config)
+        else:
+            homology_spec = ResourceSpec()
+        homology_future = executor.submit(
+            classify_debris_and_unclassified,
+            remaining_contigs=remaining_contigs,
+            query_fasta=qry,
+            query_lengths={c: qry_lengths[c] for c in remaining_contigs},
+            ref_fasta=ref,
+            chrs_fasta=None,
+            qr_gene_count={
+                k: n for k, n in ev.qr_gene_count.items() if k[0] in remaining_contigs
+            },
+            work_dir=work_dir / "debris",
+            threads=_job_threads(homology_spec),
+            min_coverage=args.debris_min_cov,
+            min_protein_hits=args.debris_min_protein_hits,
+            resource_spec=homology_spec if use_cluster else None,
+        )
+        other_debris, _unclassified, other_debris_hits = homology_future.result()
+        if use_cluster:
+            logger.info(
+                f"Reference homology: {len(other_debris)} debris, "
+                f"{len(_unclassified)} unclassified"
+            )
 
     # --- Phase 9: Gene count statistics ---
     logger.phase("Phase 9: Gene count statistics")

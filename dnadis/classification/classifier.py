@@ -11,6 +11,8 @@ Contains functions for:
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import statistics
 
@@ -30,9 +32,9 @@ from dnadis.models import (
     RdnaHit,
     TelomereResult,
 )
-from dnadis.utils.io_utils import merge_intervals, open_maybe_gzip
+from dnadis.utils.io_utils import file_exists_and_valid, merge_intervals, open_maybe_gzip
 from dnadis.utils.reference_utils import normalize_ref_id, split_chrom_subgenome
-from dnadis.utils.sequence_utils import read_fasta_sequences, write_fasta
+from dnadis.utils.sequence_utils import write_filtered_fasta
 
 logger = get_logger("classifier")
 
@@ -197,6 +199,18 @@ def compute_mean_gene_proportion(
 # ----------------------------
 # Reference-based debris classification
 # ----------------------------
+def _reference_homology_record(
+    query_fasta: Path, ref_fasta: Path, contigs: Set[str],
+) -> str:
+    """What the reference homology alignment was made from."""
+    files = {}
+    for key, path in (("query", query_fasta), ("reference", ref_fasta)):
+        files[key] = str(Path(path).resolve())
+        files[f"{key}_size"] = Path(path).stat().st_size
+    files["contigs_sha256"] = hashlib.sha256("\n".join(sorted(contigs)).encode()).hexdigest()
+    return json.dumps(files, sort_keys=True) + "\n"
+
+
 def classify_debris_and_unclassified(
     remaining_contigs: Set[str],
     query_fasta: Path,
@@ -265,18 +279,26 @@ def classify_debris_and_unclassified(
     contig_identity: Dict[str, float] = {}
 
     if contigs_needing_alignment:
-        # Write subset of contigs to align
+        # The alignment is reused only while its record matches the query and
+        # reference files and the contig set; the record survives `dnadis
+        # cleanup`, which removes the subset FASTA.
         subset_fasta = work_dir / "debris_candidates.fa"
-        query_seqs = read_fasta_sequences(query_fasta)
-        subset_seqs = {k: v for k, v in query_seqs.items() if k in contigs_needing_alignment}
-        if subset_seqs:
-            write_fasta(subset_seqs, subset_fasta)
-
+        paf_out = work_dir / "debris_vs_ref.paf"
+        record_path = paf_out.with_name(paf_out.name + ".inputs")
+        record = _reference_homology_record(query_fasta, ref_fasta, contigs_needing_alignment)
+        current = (
+            file_exists_and_valid(paf_out)
+            and record_path.exists()
+            and record_path.read_text() == record
+        )
+        if not current:
+            paf_out.unlink(missing_ok=True)
+            record_path.unlink(missing_ok=True)
+            write_filtered_fasta(query_fasta, subset_fasta, contigs_needing_alignment)
+        if current or file_exists_and_valid(subset_fasta):
             # Align against reference using minimap2/mm2plus if available
-            if get_minimap2_exe() and subset_fasta.exists():
-                paf_out = work_dir / "debris_vs_ref.paf"
-
-                run_minimap2(
+            if get_minimap2_exe():
+                ok = run_minimap2(
                     ref=ref_fasta,
                     qry=subset_fasta,
                     paf_out=paf_out,
@@ -284,9 +306,11 @@ def classify_debris_and_unclassified(
                     preset="asm20",
                     extra_args=["-c"],  # output CIGAR for identity calculation
                 )
+                if ok and not current:
+                    record_path.write_text(record)
 
                 # Parse PAF to get coverage and identity
-                if paf_out.exists():
+                if ok and paf_out.exists():
                     query_intervals: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
                     query_matches: Dict[str, int] = defaultdict(int)
                     query_alnlen: Dict[str, int] = defaultdict(int)
