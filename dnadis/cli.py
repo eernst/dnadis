@@ -20,9 +20,9 @@ Classification confidence is determined by multiple lines of evidence:
 
 Read depth analysis (optional):
 - Auto-detects read format (FASTQ, BAM, CRAM)
-- Downsamples to target coverage before alignment (optional, disabled by default)
+- Samples reads to a target coverage while streaming them to the mapper (optional, off by default)
 - Aligns with minimap2 using appropriate preset for read type
-- Computes depth statistics with mosdepth (mean, median, std, breadth)
+- Computes depth statistics from read mappings (mean, median, std, breadth)
 
 See README.md for full documentation and examples.
 """
@@ -825,6 +825,8 @@ def _run_assembly_phases(
             window_size=args.depth_window_size,
             target_coverage=args.depth_target_coverage if args.depth_target_coverage > 0 else None,
             keep_bam=args.keep_depth_bam,
+            sampling=args.depth_sampling,
+            fast_chaining=args.depth_fast_chaining,
             resource_spec=depth_spec if use_cluster else None,
         )
         if use_cluster:
@@ -2434,7 +2436,8 @@ def main():
     )
     depth_grp.add_argument(
         "--reads-type", choices=["lrhq", "r9", "sr"], default="lrhq",
-        help="Read type for minimap2 alignment: lrhq (lr:hqae for HiFi/ONT Q20+), r9 (map-ont), sr (sr) [lrhq]",
+        help="Read type for mapping: lrhq (HiFi/ONT Q20+: lr:hqae; see --depth-fast-chaining), "
+             "r9 (map-ont), sr (sr) [lrhq]",
     )
     depth_grp.add_argument(
         "--skip-depth", action="store_true",
@@ -2442,16 +2445,32 @@ def main():
     )
     depth_grp.add_argument(
         "--depth-window-size", type=int, default=1000,
-        help="Window size for mosdepth depth calculation [1000]",
+        help="Window size for depth calculation [1000]",
+    )
+    depth_grp.add_argument(
+        "--depth-fast-chaining", action=argparse.BooleanOptionalAction, default=True,
+        help="With lrhq reads, align with plain DP chaining and a lower "
+             "minimizer occurrence cap (lr:hqae --rmq=no -U50,200): 2-2.75x less mapping CPU in "
+             "maize, same depth, ~25%% fewer supplementary alignments in the BAM. "
+             "--no-depth-fast-chaining uses lr:hqae unchanged [on]",
     )
     depth_grp.add_argument(
         "--depth-target-coverage", type=float, default=0,
-        help="Target coverage (e.g. 20) for downsampling reads before alignment (0 to disable) [0]",
+        help="Sample reads to this coverage of the assembly (e.g. 20) while streaming them to "
+             "the mapper (0: all reads) [0]",
+    )
+    depth_grp.add_argument(
+        "--depth-sampling", choices=["bernoulli", "head"], default="bernoulli",
+        help="How --depth-target-coverage samples: bernoulli keeps each read with a fixed "
+             "probability (seeded; reads the whole file), head takes reads from the start of "
+             "the file (reads less, but biased when the file joins runs or samples that differ, "
+             "and wrong for reads in genome order; a head sample that covers under half of the "
+             "large contigs is redone with bernoulli) [bernoulli]",
     )
     depth_grp.add_argument(
         "--keep-depth-bam",
         action="store_true",
-        help="Keep aligned BAM file after depth analysis (default: delete to save space)",
+        help="Keep aligned BAM file after depth analysis (default: no BAM kept)",
     )
 
     # =========================================================================

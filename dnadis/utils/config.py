@@ -62,7 +62,9 @@ CONFIG_SCHEMA: Dict[str, Dict[str, str]] = {
         "reads_type": "reads_type",
         "skip_depth": "skip_depth",
         "depth_window_size": "depth_window_size",
+        "depth_fast_chaining": "depth_fast_chaining",
         "depth_target_coverage": "depth_target_coverage",
+        "depth_sampling": "depth_sampling",
         "keep_depth_bam": "keep_depth_bam",
     },
     "synteny": {
