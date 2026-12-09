@@ -16,6 +16,7 @@ For information on log files, see the `--log-file` option in the main [README](.
 | `*.segments.tsv` | Individual synteny segments (protein alignments) |
 | `*.macro_blocks.tsv` | Aggregated synteny chains/macro-blocks |
 | `*.ref_lengths.tsv` | Reference chromosome lengths |
+| `reference/reference.compleasm_summary.tsv` | The reference's BUSCO completeness, the baseline in the reports' BUSCO tables (with `--compleasm-lineage`; see [reference.compleasm_summary.tsv](#referencecompleasm_summarytsv)) |
 | `*.cobionts.tsv` | Detailed cobiont summary with taxonomic lineage (if cobionts detected) |
 | `*.rdna_annotations.gff3` | Hierarchical rRNA gene annotations with sub-features (produced by default; skip with `--skip-rdna-consensus`) |
 | `*.chrs.scaffolds.agp` | Scaffold structure with `--scaffold` (see [chrs.scaffolds.agp](#chrsscaffoldsagp)) |
@@ -107,7 +108,7 @@ These columns provide the underlying evidence used to determine classification c
 | Column | Type | Description |
 |--------|------|-------------|
 | `gc_content` | float | GC content of contig (0.0-1.0) |
-| `gc_deviation` | float | How many standard deviations the contig GC differs from baseline (reference GC for chrom_assigned, assembly chromosome GC for others) |
+| `gc_deviation` | float | How many standard deviations the contig GC differs from baseline (reference GC for `chrom_assigned` and `chrom_fragment`, assembly chromosome GC for others, including chromosome fragments rerouted to `rDNA`). For a contig with a reference assignment or of chromosome length it is computed with the contig's rDNA array spans left out (see [Classification Confidence](#classification-confidence)), so it can differ from what `gc_content` (whole contig) gives; `rDNA` contigs use whole-contig GC |
 | `synteny_score` | float | Synteny evidence strength (0.0-1.0); based on gene proportion |
 | `collinearity_score` | float | Fraction of aligned bp that maintains reference coordinate order (0.0-1.0). High values (>0.9) indicate well-ordered synteny; low values (<0.5) suggest rearrangements, chimeras, or misassembly. Only populated for `chrom_assigned` contigs with ≥2 chains. |
 | `cobiont_score` | float | Cobiont evidence strength (0.0-1.0); normalized centrifuger score |
@@ -235,8 +236,10 @@ The `classification_confidence` column indicates how certain the classification 
 
 - **Gene proportion**: Fraction of reference chromosome genes aligned to the query contig
 - **GC deviation**: How many standard deviations (σ) the contig's GC content differs from a GC baseline:
-  - For `chrom_assigned`: compared to reference nuclear genome GC
-  - For all other categories: compared to assembly chromosome GC (more appropriate for divergent genomes)
+  - For `chrom_assigned` and `chrom_fragment`: compared to reference nuclear genome GC
+  - For all other categories: compared to assembly chromosome GC (more appropriate for divergent genomes), the mean and σ of the chromosome-length assigned contigs
+  - 45S rDNA arrays are left out of the contig's GC, and of the chromosome GC the assembly baseline is built from, for contigs with a reference assignment and all chromosome-length contigs. A NOR array is GC-rich (about 0.55 in plants) and can be megabases long, so it can move an otherwise normal chromosome several reference σ from the mean, while saying nothing about whether the chromosome is assigned correctly. What is left out is every span of rDNA seed BLAST hits joined across hit-free stretches of up to one repeat unit (the maximum of the unit range, 25 kb for plants), with no flank and no minimum size; the consensus step (phase 14) extracts its regions the same way but adds 2 kb flanks and skips contigs with under 5 kb of hits. A contig more than half covered by such spans keeps its whole-contig GC, since what remains is too little to judge it by.
+- **Collinearity**: Fraction of aligned bp in reference order (`collinearity_score`), with the number of chains kept
 - **Coverage**: Fraction of contig covered by alignments (0.0-1.0)
 - **Identity**: Alignment identity (0.0-1.0)
 - **Protein hits**: Number of unique reference protein-coding genes with miniprot alignments
@@ -245,8 +248,8 @@ The `classification_confidence` column indicates how certain the classification 
 
 | Classification | High | Medium | Low |
 |---------------|------|--------|-----|
-| `chrom_assigned` | Gene proportion ≥20% AND GC deviation <2σ | Gene proportion 10-20% OR GC deviation 2-3σ | Gene proportion <10% OR GC deviation >3σ |
-| `chrom_fragment` | Identity ≥80% AND GC deviation <2σ | Identity 50-80% OR GC deviation 2-3σ | Identity <50% OR GC deviation >3σ |
+| `chrom_assigned` | See below | See below | See below |
+| `chrom_fragment` | Identity ≥85% (nucleotide) or ≥80% (protein) AND GC deviation ≤2σ | Identity 80-85% (nucleotide) or 50-80% (protein) OR GC deviation 2-3σ | Identity <80% (nucleotide) or <50% (protein) OR GC deviation >3σ |
 | `chrom_unassigned` | — | GC deviation <2σ | GC deviation ≥2σ |
 | `organelle_complete` | Reference coverage ≥98% | Reference coverage <98% | — |
 | `organelle_partial` | — | Always | — |
@@ -257,6 +260,14 @@ The `classification_confidence` column indicates how certain the classification 
 | `chrom_debris` | Coverage ≥90%, identity ≥99.5%, GC deviation <3σ | Coverage 80-90% OR identity 98-99.5% OR GC deviation ≥3σ | Coverage 80-90% or identity <99.5%, AND GC deviation ≥3σ |
 | `debris` | Coverage ≥80% OR ≥5 protein hits | Coverage 50-80% OR 2-5 protein hits | GC deviation >3σ AND no synteny |
 | `unclassified` | — | — | Always (no evidence) |
+
+**`chrom_assigned` confidence** is set in three steps, each applied to the result of the one before:
+
+1. Synteny. Protein mode: `high` with gene proportion ≥20%, `medium` at 10-20%, `low` below 10%. Nucleotide mode: `high` with reference coverage ≥30%, `medium` at 10-30%, `low` below 10% or when the best chain's identity is below 0.80.
+2. GC deviation from the reference (rDNA arrays left out, see above). Over 3σ sets `low`; over 2σ lowers `high` to `medium`.
+3. Collinearity, when at least 3 chains are kept. A score ≥0.9 with ≥5 chains raises `medium` to `high`; a score <0.3 with ≥10 chains sets `low`; otherwise a score <0.5 with ≥5 chains lowers the level by one.
+
+Step 3 can undo a GC demotion to `medium` (2-3σ) but not to `low` (>3σ), so a well-ordered chromosome 2-3σ from the reference GC is still `high`.
 
 ### Assignment Status Values
 
@@ -365,7 +376,7 @@ Aggregated synteny chains (macro-blocks). Each row represents one collinear chai
 
 ## rearrangements.tsv
 
-Candidate structural rearrangements found in phase 12 from `macro_blocks.tsv`, for every contig with an assigned reference. The file is written only when there is at least one call. Each row is one call. A contig can have several rows for the same partner reference: one for each separate run of blocks to that reference. A reference chromosome assembled in several contigs is not a call unless each piece is a complete chromosome (a `fission`, below). The assembly report's contiguity summary shows it, as does the `state` column of `chromosome_completeness.tsv` in multi-assembly runs: `split` when a copy is in two or more `chrom_assigned` contigs, `fragments_only` when only `chrom_fragment` contigs hold it. `chrom_fragment` pieces beside a one-contig copy leave that copy `single`.
+Candidate structural rearrangements found in phase 13 from `macro_blocks.tsv`, for every contig with an assigned reference. The file is written only when there is at least one call. Each row is one call. A contig can have several rows for the same partner reference: one for each separate run of blocks to that reference. A reference chromosome assembled in several contigs is not a call unless each piece is a complete chromosome (a `fission`, below). The assembly report's contiguity summary shows it, as does the `state` column of `chromosome_completeness.tsv` in multi-assembly runs: `split` when a copy is in two or more `chrom_assigned` contigs, `fragments_only` when only `chrom_fragment` contigs hold it. `chrom_fragment` pieces beside a one-contig copy leave that copy `single`.
 
 | Column | Type | Description |
 |--------|------|-------------|
@@ -485,6 +496,25 @@ Multi-assembly runs only: one row per reference chromosome and assembly (`{prefi
 | `n_gaps` | integer | Scaffold gaps in its `chrom_assigned` contigs (sum of their `n_gaps`) |
 
 `comparison_summary.tsv` counts each assembly's chromosomes by state (`n_chr_t2t`, `n_chr_gapped`, `n_chr_single`, `n_chr_split`, `n_chr_fragments_only`, `n_chr_absent`), plus chromosomes in more than one copy (`n_chr_multi_copy`) and chromosomes with `chrom_fragment` contigs (`n_chr_with_fragments`). Its contiguity columns cover the whole input: `n50`/`l50` over the input sequences, `contig_n50`/`contig_l50` over the pieces between scaffold gaps (equal to `n50`/`l50` when the input has no gaps), and `n_gaps`/`gap_bp` (scaffold gaps and their bp).
+
+## reference.compleasm_summary.tsv
+
+With `--compleasm-lineage` (and not `--skip-compleasm`), compleasm also runs once per dnadis run on the whole reference FASTA, with the queries' lineage, `--compleasm-library` and `--compleasm-path`, in `{output_dir}/reference/compleasm/` (with `--cluster` as a SLURM job beside the assemblies' jobs). A rerun reuses its `summary.txt`. The species tree takes its reference leaf from the same run. Like a query's, the full table is split into two subsets, written in compleasm format to `reference/compleasm_chrs/` and `reference/compleasm_non_chrs/`:
+
+- `chrs`: nuclear chromosomes (`kind` = `nuclear` in `ref_lengths.tsv`), the counterpart of a query's `chrom_assigned` + `chrom_fragment` contigs;
+- `non_chrs`: every other reference sequence (unplaced scaffolds, organelles).
+
+`reference/reference.compleasm_summary.tsv` has one row, in the `compleasm_*` columns of `comparison_summary.tsv`:
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `reference` | string | `--reference-name`, else the reference FASTA's stem |
+| `compleasm_lineage` | string | Lineage as compleasm reports it (e.g. `poales_odb10`) |
+| `compleasm_chrs_N` | integer | BUSCOs in the lineage |
+| `compleasm_chrs_S`, `_D`, `_F`, `_I`, `_M` | float | Single-copy, duplicated, fragmented, interspersed and missing BUSCOs on the nuclear chromosomes (% of N; `I` is always 0 in a derived subset) |
+| `compleasm_non_chrs_N`, `_S`, `_D`, `_F`, `_I`, `_M` | | The same for the other reference sequences |
+
+The assembly report adds a "Reference chromosomes" row to its BUSCO Completeness table, and the comparison report a first row for the reference (both subsets), so a query's missing or duplicated BUSCOs can be read against the reference's. Without the file (compleasm off or unavailable, the reference job failed, or a run made before it existed) the tables have no reference row.
 
 ## chrs.scaffolds.agp
 
@@ -639,7 +669,7 @@ Chain identity (macro_blocks and evidence_summary `identity`, `best_chain_identi
 
 A chain any of whose alignments lacks a `de` tag is measured by `matches / aln_len`. Per (contig, reference) values pool all kept chains the same way. The `matches`/`aln_len` (and `best_matches`/`best_aln_len`) columns stay raw PAF counts. `--assign-min-ident` and the `qbp_ident`/`matches_ident` chain scores read the same identity.
 
-Other identities: `redundancy_identity`, `sister_identity`, and the phase-5 `chrom_debris` gate are gap-compressed too, over their own alignments; `organelle_identity` and rDNA identities are BLAST identities.
+Other identities: `redundancy_identity`, `sister_identity`, and the phase-6 `chrom_debris` gate are gap-compressed too, over their own alignments; `organelle_identity` and rDNA identities are BLAST identities.
 
 ### Union Base Pairs (union_bp)
 

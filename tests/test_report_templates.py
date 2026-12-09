@@ -293,6 +293,55 @@ def test_refresh_prefers_current_agp_name(tmp_path):
     assert values["__AGP__"].endswith("asm.scaffolded.agp")
 
 
+def test_refresh_finds_reference_compleasm(tmp_path):
+    """Both reports find the reference BUSCO baseline in the run's reference/."""
+    import refresh_reports
+
+    template = 'params:\n  reference_compleasm_tsv: "__REF_COMPLEASM__"\n'
+    asm_prefix = tmp_path / "asm" / "asm"
+    asm_prefix.parent.mkdir()
+    cmp_prefix = tmp_path / "cmp"
+    for prefix in (asm_prefix, cmp_prefix):
+        values = refresh_reports.build_placeholder_values(
+            "assembly_report", prefix, template, "params:\n")
+        assert values["__REF_COMPLEASM__"] == ""  # older run: no reference row
+    tsv = tmp_path / "reference" / "reference.compleasm_summary.tsv"
+    tsv.parent.mkdir()
+    tsv.write_text("")
+    for prefix in (asm_prefix, cmp_prefix):
+        values = refresh_reports.build_placeholder_values(
+            "assembly_report", prefix, template, "params:\n")
+        assert values["__REF_COMPLEASM__"].endswith("reference/reference.compleasm_summary.tsv")
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_read_reference_compleasm(tmp_path):
+    """The shared R reader takes the TSV the pipeline writes."""
+    from dnadis.detection.compleasm import write_reference_compleasm_tsv
+    from dnadis.models import CompleasmResult
+
+    def res(s):
+        return CompleasmResult(
+            lineage="poales_odb10", n_total=10, n_single=s, n_duplicated=1,
+            n_fragmented=0, n_interspersed=0, n_missing=9 - s,
+            pct_single=10.0 * s, pct_duplicated=10.0, pct_fragmented=0.0,
+            pct_interspersed=0.0, pct_missing=10.0 * (9 - s),
+            summary_path=tmp_path / "summary.txt")
+
+    tsv = tmp_path / "ref.tsv"
+    write_reference_compleasm_tsv(tsv, "BTx623 v5.1", res(8), None)
+    script = f"""
+suppressMessages({{library(dplyr); source("{REPORTS_DIR / 'common.R'}")}})
+r <- read_reference_compleasm("{tsv}")
+stopifnot(r$reference == "BTx623 v5.1", r$lineage == "poales_odb10",
+          r$chrs_S == 80, r$chrs_N == 10, is.na(r$non_S))
+stopifnot(is.null(read_reference_compleasm("")),
+          is.null(read_reference_compleasm("{tmp_path / 'missing.tsv'}")))
+"""
+    res_ = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True)
+    assert res_.returncode == 0, res_.stderr
+
+
 @pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
 def test_species_tree_support_labels_follow_iqtree_command(tmp_path):
     """The comparison report reads which supports IQ-TREE computed from

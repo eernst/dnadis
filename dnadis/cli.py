@@ -185,6 +185,7 @@ from dnadis.classification.classifier import (
     compute_mean_gene_proportion,
     count_genes_per_ref_chrom,
     determine_contig_orientations,
+    gc_deviation,
 )
 from dnadis.output.fasta_output import (
     find_stale_outputs,
@@ -565,16 +566,59 @@ def _resolve_reciprocal_translocations(
     return result
 
 
-def _rdna_blast_all_contigs(args: argparse.Namespace, blast_query_fasta: Path, qry: Path) -> bool:
-    """Whether the phase-4 rDNA BLAST searches every contig instead of the
+def _rdna_blast_all_contigs(blast_query_fasta: Path, qry: Path) -> bool:
+    """Whether the phase-5 rDNA BLAST searches every contig instead of the
     non-chromosome subset the other BLAST searches use.
 
-    Only non-chromosome contigs can become rDNA-class, but the consensus step
-    (phase 14) needs hits from every contig: a chromosome-level assembly
-    carries its rDNA arrays on chromosome contigs (acrocentric short arms,
-    NOR ends), so with the subset it finds no arrays.
+    Only non-chromosome contigs can become rDNA-class, but chromosome hits
+    are needed twice: the consensus step (phase 14) finds no arrays without
+    them in a chromosome-level assembly, which carries its arrays on
+    chromosome contigs (acrocentric short arms, NOR ends), and the GC check
+    of chromosome confidence leaves the arrays out (gc_excluding_rdna_arrays()).
     """
-    return not args.skip_rdna_consensus and Path(blast_query_fasta) != Path(qry)
+    return Path(blast_query_fasta) != Path(qry)
+
+
+def _gc_without_rdna_arrays(
+    qry: Path,
+    qry_gc: Dict[str, float],
+    qry_lengths: Dict[str, int],
+    rdna_hit_intervals: Dict[str, list],
+    contigs: Set[str],
+    chromosome_contigs: Set[str],
+    max_gap: int,
+    fallback_mean: Optional[float],
+    fallback_std: Optional[float],
+) -> Tuple[Dict[str, float], Optional[float], Optional[float]]:
+    """GC of ``contigs`` outside their rDNA arrays, and the assembly baseline.
+
+    A large 45S array (GC ~0.55) can move a chromosome's GC several SDs from
+    the mean.  Returns (contig -> GC without its arrays, for the contigs that
+    have any; assembly chromosome GC mean; its SD), the baseline taken over
+    ``chromosome_contigs`` with their arrays left out.  With no chromosome
+    contigs the baseline falls back to the given (reference) values.
+    """
+    from dnadis.detection.rdna_consensus import gc_excluding_rdna_arrays, rdna_gc_mask_spans
+    from dnadis.utils.logging_config import get_logger
+    logger = get_logger("cli")
+
+    spans = rdna_gc_mask_spans(rdna_hit_intervals, contigs, qry_lengths, max_gap)
+    gc_ex = gc_excluding_rdna_arrays(qry, spans)
+    for contig in sorted(gc_ex):
+        masked = sum(e - s for s, e in spans[contig])
+        logger.info(
+            f"GC of {contig} without {masked:,} bp of rDNA arrays: {gc_ex[contig]:.4f} "
+            f"(whole contig {qry_gc.get(contig, float('nan')):.4f})"
+        )
+
+    asm_gc_nuclear = {c: gc_ex.get(c, g) for c, g in qry_gc.items() if c in chromosome_contigs}
+    if asm_gc_nuclear:
+        mean, std = calculate_gc_stats(asm_gc_nuclear)
+        logger.info(f"Assembly chromosome GC (rDNA arrays left out): mean={mean:.3f}, "
+                    f"std={std:.3f} (n={len(asm_gc_nuclear)})")
+        return gc_ex, mean, std
+    logger.warning("No chromosome contigs for assembly GC baseline, using reference GC")
+    return gc_ex, fallback_mean, fallback_std
 
 
 # ---------------------------------------------------------------------------
@@ -593,6 +637,45 @@ def run_assembly(
 ) -> AssemblyResult:
     """Run the full analysis pipeline for a single query assembly.
 
+    See :func:`_run_assembly_phases` for the arguments.  Jobs submitted in
+    one phase and collected in a later one (read depth) are cancelled when
+    the assembly fails before collecting them, so a failed assembly does not
+    keep a SLURM job running while other assemblies continue.
+    """
+    in_flight: list = []
+    try:
+        return _run_assembly_phases(
+            args, ref_ctx, qry, assembly_name, reads, outprefix,
+            executor=executor, cluster_config=cluster_config,
+            sister_calls=sister_calls, in_flight=in_flight,
+        )
+    except BaseException:
+        for fut in in_flight:
+            if not fut.done():
+                fut.cancel()
+        raise
+
+
+def _raise_if_failed(future) -> None:
+    """Re-raise the error of a finished background job without waiting."""
+    if future is not None and future.done():
+        future.result()
+
+
+def _run_assembly_phases(
+    args,
+    ref_ctx: ReferenceContext,
+    qry: Path,
+    assembly_name: str,
+    reads: Optional[Path],
+    outprefix: Path,
+    executor=None,
+    cluster_config=None,
+    sister_calls: Optional[Dict[str, "SisterCall"]] = None,
+    in_flight: Optional[list] = None,
+) -> AssemblyResult:
+    """Run the phases of :func:`run_assembly`.
+
     Performs synteny analysis, detection (organelle, rDNA, debris,
     cobiont), classification, optional read depth and rDNA consensus,
     scaffolding, and output generation.
@@ -608,6 +691,8 @@ def run_assembly(
             (original contig name -> :class:`SisterCall`).  Calls that change
             an assignment replace the reference assignment after the synteny
             gate; all calls are recorded on the contigs' classifications.
+        in_flight: Receives futures submitted in one phase and collected in
+            a later one, for :func:`run_assembly` to cancel on failure.
 
     Returns:
         :class:`AssemblyResult` summarizing the assembly's classification.
@@ -651,6 +736,10 @@ def run_assembly(
             sys.exit(f"[error] Cannot create output directory {out_dir}: {e}")
         except OSError as e:
             sys.exit(f"[error] Failed to create output directory {out_dir}: {e}")
+
+    # Work directory for intermediate files
+    work_dir = outprefix.parent / f"{outprefix.name}_classification"
+    work_dir.mkdir(parents=True, exist_ok=True)
 
     qry_lengths = read_fasta_lengths(qry)
     logger.info(f"Query contigs: {len(qry_lengths)}")
@@ -710,7 +799,49 @@ def run_assembly(
         """Return thread count: spec.cores in cluster mode, args.threads locally."""
         return spec.cores if use_cluster else args.threads
 
-    # --- Phase 2: Synteny analysis (protein or nucleotide) ---
+    # --- Phase 2: Read depth analysis (optional) ---
+    # Read alignment needs only the assembly, so it starts first.  With
+    # --cluster the job runs beside synteny and the detection phases; its
+    # result is collected before classification.
+    depth_future = None
+    if reads and not args.skip_depth:
+        logger.phase("Phase 2: Read depth analysis")
+        from dnadis.analysis.read_depth import calculate_depth_metrics
+
+        if use_cluster:
+            from dnadis.utils.resource_estimation import estimate_depth_resources
+            depth_spec = estimate_depth_resources(reads, qry, cluster_config)
+        else:
+            depth_spec = ResourceSpec()
+
+        depth_future = executor.submit(
+            calculate_depth_metrics,
+            reads=reads,
+            assembly=qry,
+            contig_lengths=qry_lengths,
+            work_dir=work_dir / "read_depth",
+            threads=_job_threads(depth_spec),
+            reads_type=args.reads_type,
+            window_size=args.depth_window_size,
+            target_coverage=args.depth_target_coverage if args.depth_target_coverage > 0 else None,
+            keep_bam=args.keep_depth_bam,
+            sampling=args.depth_sampling,
+            fast_chaining=args.depth_fast_chaining,
+            resource_spec=depth_spec if use_cluster else None,
+        )
+        if use_cluster:
+            if in_flight is not None:
+                in_flight.append(depth_future)
+        else:
+            # The local executor runs the step at submit and holds any error,
+            # Ctrl-C included, until result(): raise it now, not at phase 12.
+            depth_future.result()
+    elif reads:
+        logger.info("Phase 2: Skipping depth analysis (--skip-depth)")
+    else:
+        logger.info("Phase 2: Skipping depth analysis (no --reads)")
+
+    # --- Phase 3: Synteny analysis (protein or nucleotide) ---
     if use_cluster:
         from dnadis.utils.resource_estimation import estimate_synteny_resources
         synteny_spec = estimate_synteny_resources(ref, qry, args.synteny_mode, cluster_config)
@@ -718,7 +849,7 @@ def run_assembly(
         synteny_spec = ResourceSpec()
 
     if args.synteny_mode == "protein":
-        logger.phase("Phase 2: Protein-anchor synteny analysis")
+        logger.phase("Phase 3: Protein-anchor synteny analysis")
 
         if output_is_current(miniprot_paf_gz, qry, proteins_faa):
             logger.info(f"Reusing cached miniprot PAF: {miniprot_paf_gz}")
@@ -751,7 +882,7 @@ def run_assembly(
             assign_ref_score=args.assign_ref_score,
         )
     else:  # nucleotide mode
-        logger.phase("Phase 2: Nucleotide synteny analysis (whole-genome alignment)")
+        logger.phase("Phase 3: Nucleotide synteny analysis (whole-genome alignment)")
         logger.info("Running minimap2 with permissive chaining for chromosome-scale structural analysis")
         logger.info("Note: Nucleotide mode is optimized for within-species or closely related genomes. "
                     "For highly divergent species, protein mode may provide more reliable assignments.")
@@ -977,20 +1108,6 @@ def run_assembly(
         if ref_id and qry_lengths.get(contig, 0) >= chr_like_minlen:
             chromosome_contigs.add(contig)
 
-    # Compute assembly chromosome GC baseline (for non-chrom classification confidence)
-    # This is more appropriate than reference GC for divergent genomes
-    asm_gc_nuclear = {k: v for k, v in qry_gc.items() if k in chromosome_contigs}
-    if asm_gc_nuclear:
-        asm_gc_mean, asm_gc_std = calculate_gc_stats(asm_gc_nuclear)
-        logger.info(f"Assembly chromosome GC: mean={asm_gc_mean:.3f}, std={asm_gc_std:.3f} (n={len(asm_gc_nuclear)})")
-    else:
-        # Fall back to reference GC if no chromosome contigs identified
-        asm_gc_mean, asm_gc_std = ref_gc_mean, ref_gc_std
-        logger.warning("No chromosome contigs for assembly GC baseline, using reference GC")
-
-    # Create work directory for classification outputs
-    work_dir = outprefix.parent / f"{outprefix.name}_classification"
-    work_dir.mkdir(parents=True, exist_ok=True)
 
     # Create filtered FASTA with only non-chromosome contigs for BLAST-based detection
     # This significantly speeds up organelle/rDNA/cobiont BLAST searches
@@ -1016,13 +1133,17 @@ def run_assembly(
         circular_list=Path(args.circular_list) if args.circular_list else None,
     )
 
+    # A read-depth job that already failed (bad reads file, aligner error)
+    # stops the run here rather than after the detection phases.
+    _raise_if_failed(depth_future)
+
     # --- Phases 4-5: Organelle + rDNA detection (parallel in cluster mode) ---
     organelle_calls = OrganelleCalls()
     rdna_contigs: Set[str] = set()
     rdna_hits: Dict = {}
     rdna_hit_intervals: Dict[str, list] = {}  # Raw BLAST intervals for consensus building
 
-    rdna_on_all = _rdna_blast_all_contigs(args, blast_query_fasta, qry)
+    rdna_on_all = _rdna_blast_all_contigs(blast_query_fasta, qry)
     rdna_query_fasta = qry if rdna_on_all else blast_query_fasta
     rdna_query_lengths = qry_lengths if rdna_on_all else blast_query_lengths
 
@@ -1040,7 +1161,7 @@ def run_assembly(
 
     # Submit organelle detection
     if not args.skip_organelles:
-        logger.phase("Phase 3: Organelle detection")
+        logger.phase("Phase 4: Organelle detection")
         if ref_ctx.chrC_ref or ref_ctx.chrM_ref:
             organelle_future = executor.submit(
                 detect_organelles,
@@ -1055,13 +1176,13 @@ def run_assembly(
                 resource_spec=blast_spec if use_cluster else None,
             )
     else:
-        logger.info("Phase 3: Skipping organelle detection (--skip-organelles)")
+        logger.info("Phase 4: Skipping organelle detection (--skip-organelles)")
 
     # In cluster mode, submit rDNA in parallel with organelle (exclude_contigs=set()),
     # then reconcile after both finish.  In local mode, wait for organelle first
     # so rDNA can use accurate exclude_contigs.
     if use_cluster and not args.skip_rdna and ref_ctx.rdna_ref:
-        logger.phase("Phase 4: rDNA detection")
+        logger.phase("Phase 5: rDNA detection")
         rdna_future = executor.submit(
             detect_rdna_contigs,
             query_fasta=rdna_query_fasta,
@@ -1084,7 +1205,7 @@ def run_assembly(
 
     # In local mode, submit rDNA now with accurate exclude_contigs
     if not use_cluster and not args.skip_rdna and ref_ctx.rdna_ref:
-        logger.phase("Phase 4: rDNA detection")
+        logger.phase("Phase 5: rDNA detection")
         rdna_future = executor.submit(
             detect_rdna_contigs,
             query_fasta=rdna_query_fasta,
@@ -1098,7 +1219,7 @@ def run_assembly(
         )
 
     if args.skip_rdna:
-        logger.info("Phase 4: Skipping rDNA detection (--skip-rdna)")
+        logger.info("Phase 5: Skipping rDNA detection (--skip-rdna)")
 
     # Collect rDNA results
     if rdna_future is not None:
@@ -1113,8 +1234,8 @@ def run_assembly(
                 rdna_hits.pop(c, None)
                 rdna_hit_intervals.pop(c, None)
 
-    # --- Phase 5: Chromosome debris detection ---
-    logger.phase("Phase 5: Chromosome debris detection")
+    # --- Phase 6: Chromosome debris detection ---
+    logger.phase("Phase 6: Chromosome debris detection")
     already_classified = already_classified | rdna_contigs
 
     chromosome_debris: Set[str] = set()
@@ -1147,7 +1268,9 @@ def run_assembly(
             detect_redundancy,
             query_fasta=qry,
             chromosome_contigs=chromosome_contigs,
-            candidate_contigs=set(qry_lengths) - chromosome_contigs - already_classified,
+            # rDNA calls stay in: a contig copying a chromosome's NOR array
+            # is redundancy worth reporting.
+            candidate_contigs=set(qry_lengths) - chromosome_contigs - organelle_calls.organelle_contigs(),
             work_dir=work_dir / "redundancy",
             threads=_job_threads(debris_spec),
             resource_spec=debris_spec if use_cluster else None,
@@ -1156,11 +1279,13 @@ def run_assembly(
         already_classified = already_classified | chromosome_debris
         redundancy_hits = redundancy_future.result()
 
-    # --- Phase 6: Cobiont detection ---
+    _raise_if_failed(depth_future)
+
+    # --- Phase 7: Cobiont detection ---
     cobionts: Dict[str, Tuple[int, str]] = {}
 
     if not args.skip_cobionts and args.centrifuger_idx:
-        logger.phase("Phase 6: Cobiont detection")
+        logger.phase("Phase 7: Cobiont detection")
         residual_contigs = set(qry_lengths.keys()) - already_classified - chromosome_contigs
         if residual_contigs:
             residual_fasta = work_dir / "residual_for_cobiont_screen.fa"
@@ -1186,7 +1311,7 @@ def run_assembly(
             )
             cobionts = cobiont_future.result()
     else:
-        logger.info("Phase 6: Skipping cobiont detection")
+        logger.info("Phase 7: Skipping cobiont detection")
 
     # Filter cobionts by coverage threshold (low coverage hits may be false
     # positives: a tiny vector/adapter or conserved-gene match can earn a high
@@ -1204,8 +1329,8 @@ def run_assembly(
             f"(coverage < {args.cobiont_min_coverage:.0%})"
         )
 
-    # --- Phase 7: Debris/unclassified classification ---
-    logger.phase("Phase 7: Debris/unclassified classification")
+    # --- Phase 8: Debris/unclassified classification ---
+    logger.phase("Phase 8: Debris/unclassified classification")
 
     already_classified = already_classified | set(cobionts_filtered.keys()) | chromosome_contigs
     remaining_contigs = set(qry_lengths.keys()) - already_classified
@@ -1224,8 +1349,8 @@ def run_assembly(
     )
     other_debris = additional_debris
 
-    # --- Phase 8: Gene count statistics ---
-    logger.phase("Phase 8: Gene count statistics")
+    # --- Phase 9: Gene count statistics ---
+    logger.phase("Phase 9: Gene count statistics")
     if ref_gff3:
         ref_gene_counts = count_genes_per_ref_chrom(ref_gff3, ref_id_map=ref_orig_to_norm)
         compute_mean_gene_proportion(
@@ -1238,8 +1363,8 @@ def run_assembly(
         logger.info("No GFF3 available - skipping gene count statistics")
         ref_gene_counts = {}
 
-    # --- Phase 9: Orientation determination ---
-    logger.phase("Phase 9: Orientation determination")
+    # --- Phase 10: Orientation determination ---
+    logger.phase("Phase 10: Orientation determination")
     contig_orientations = determine_contig_orientations(
         macro_block_rows=ev.macro_block_rows,
         best_ref=best_ref,
@@ -1252,10 +1377,10 @@ def run_assembly(
         if sister_calls[contig].reversed is not None:
             contig_orientations[contig] = sister_calls[contig].reversed
 
-    # --- Phase 10: Telomere detection (optional) ---
+    # --- Phase 11: Telomere detection (optional) ---
     telomere_results = None
     if not args.skip_telomeres:
-        logger.phase("Phase 10: Telomere detection")
+        logger.phase("Phase 11: Telomere detection")
         from dnadis.detection.telomere import detect_telomeres
         # Every contig with a reference assignment, including those shorter
         # than chr_like_minlen that can become chromosome fragments.
@@ -1273,10 +1398,41 @@ def run_assembly(
             discover=not args.telomere_motif,
         )
     else:
-        logger.info("Phase 10: Skipping telomere detection (--skip-telomeres)")
+        logger.info("Phase 11: Skipping telomere detection (--skip-telomeres)")
 
-    # --- Phase 11: Classification ---
-    logger.phase("Phase 11: Classifying all contigs")
+    # --- Phase 12: Classification ---
+    logger.phase("Phase 12: Classifying all contigs")
+
+    from dnadis.models import DepthStats
+    depth_stats: Dict[str, DepthStats] = {}
+    depth_baseline: Optional[float] = None
+    if depth_future is not None:
+        depth_stats = depth_future.result()
+        if depth_stats:
+            logger.done(f"Depth analysis complete for {len(depth_stats)} contigs")
+
+    # GC for deviations (and the assembly baseline) leaves rDNA arrays out.
+    # The unit range is read only with hits: with --skip-rdna it was never
+    # validated (rdna_setup_error()).
+    from dnadis.detection.rdna import rdna_period_bounds
+    rdna_max_gap = (
+        rdna_period_bounds(ref_ctx.rdna_ref, getattr(args, "rdna_unit_range", None))[1]
+        if rdna_hit_intervals else 0
+    )
+    qry_gc_ex_rdna, asm_gc_mean, asm_gc_std = _gc_without_rdna_arrays(
+        qry=qry,
+        qry_gc=qry_gc,
+        qry_lengths=qry_lengths,
+        rdna_hit_intervals=rdna_hit_intervals,
+        # Reference-assigned contigs and every chromosome-length contig
+        # (chrom_unassigned included)
+        contigs={c for c, r in best_ref.items() if r}
+        | {c for c, n in qry_lengths.items() if n >= chr_like_minlen},
+        chromosome_contigs=chromosome_contigs,
+        max_gap=rdna_max_gap,
+        fallback_mean=ref_gc_mean,
+        fallback_std=ref_gc_std,
+    )
 
     # cobionts_filtered (coverage >= threshold) was computed before the debris
     # phase so low-coverage hits could be debris-screened; reuse it here.
@@ -1299,6 +1455,7 @@ def run_assembly(
         add_subgenome_suffix=args.add_subgenome_suffix,
         ref_norm_to_orig=ref_norm_to_orig,
         query_gc=qry_gc,
+        query_gc_ex_rdna=qry_gc_ex_rdna,
         ref_gc_mean=ref_gc_mean,
         ref_gc_std=ref_gc_std,
         asm_gc_mean=asm_gc_mean,
@@ -1340,64 +1497,7 @@ def run_assembly(
             clf.sister_votes = call.votes_str or None
             clf.sister_identity = call.identity
 
-    # --- Phase 12: Rearrangement detection ---
-    logger.phase("Phase 12: Rearrangement detection")
-    from dnadis.detection.rearrangements import detect_rearrangements
-    from dnadis.output.tsv_output import write_rearrangements_tsv
-
-    rearrangement_calls = detect_rearrangements(
-        macro_block_rows=ev.macro_block_rows,
-        best_ref=best_ref,
-        ref_lengths=ref_lengths,
-        query_lengths=qry_lengths,
-        classifications=classifications,
-        synteny_mode=args.synteny_mode,
-    )
-    rearrangements_tsv: Optional[Path] = None
-    rearrangements_path = Path(str(outprefix) + ".rearrangements.tsv")
-    if rearrangement_calls:
-        rearrangements_tsv = rearrangements_path
-        write_rearrangements_tsv(rearrangements_tsv, rearrangement_calls)
-        logger.done(f"Rearrangements:    {rearrangements_tsv}")
-    elif rearrangements_path.exists():
-        # No calls: a file left by an earlier run at this prefix would be
-        # read as this run's calls.
-        rearrangements_path.unlink()
-        logger.info(f"No rearrangement calls; removed {rearrangements_path} "
-                    "from an earlier run")
-
-    # --- Phase 13: Read depth analysis (optional) ---
-    depth_stats: Dict[str, 'DepthStats'] = {}
-    depth_baseline: Optional[float] = None
-    if reads and not args.skip_depth:
-        logger.phase("Phase 13: Read depth analysis")
-        from dnadis.analysis.read_depth import calculate_depth_metrics
-        from dnadis.models import DepthStats
-
-        if use_cluster:
-            from dnadis.utils.resource_estimation import estimate_depth_resources
-            depth_spec = estimate_depth_resources(reads, qry, cluster_config)
-        else:
-            depth_spec = ResourceSpec()
-
-        depth_work_dir = work_dir / "read_depth"
-        depth_future = executor.submit(
-            calculate_depth_metrics,
-            reads=reads,
-            assembly=qry,
-            contig_lengths=qry_lengths,
-            work_dir=depth_work_dir,
-            threads=_job_threads(depth_spec),
-            reads_type=args.reads_type,
-            window_size=args.depth_window_size,
-            target_coverage=args.depth_target_coverage if args.depth_target_coverage > 0 else None,
-            keep_bam=args.keep_depth_bam,
-            sampling=args.depth_sampling,
-            fast_chaining=args.depth_fast_chaining,
-            resource_spec=depth_spec if use_cluster else None,
-        )
-        depth_stats = depth_future.result()
-
+    if depth_stats:
         # Attach depth stats to classifications
         for clf in classifications:
             ds = depth_stats.get(clf.original_name)
@@ -1431,12 +1531,9 @@ def run_assembly(
                     if clf.depth_median is not None:
                         clf.depth_ratio = clf.depth_median / baseline
 
-        if depth_stats:
-            logger.done(f"Depth analysis complete for {len(depth_stats)} contigs")
-
         # Organelle candidates from more than one genome (another species'
         # organelles in the sample): the one with the most read bases wins.
-        if depth_stats and organelle_calls.complete_candidates:
+        if organelle_calls.complete_candidates:
             swaps = repick_by_read_depth(
                 organelle_calls,
                 {c.original_name: c.depth_median for c in classifications if c.depth_median},
@@ -1453,8 +1550,6 @@ def run_assembly(
                     ref_norm_to_orig=ref_norm_to_orig,
                     overwrite=True,
                 )
-    elif reads and args.skip_depth:
-        logger.info("Phase 13: Skipping depth analysis (--skip-depth)")
 
     if redundancy_hits:
         from dnadis.detection.redundancy import best_hit, region_depth_median
@@ -1482,7 +1577,40 @@ def run_assembly(
             if d is not None:
                 clf.target_depth_ratio = d / depth_baseline
 
+    # --- Phase 13: Rearrangement detection ---
+    logger.phase("Phase 13: Rearrangement detection")
+    from dnadis.detection.rearrangements import detect_rearrangements
+    from dnadis.output.tsv_output import write_rearrangements_tsv
+
+    rearrangement_calls = detect_rearrangements(
+        macro_block_rows=ev.macro_block_rows,
+        best_ref=best_ref,
+        ref_lengths=ref_lengths,
+        query_lengths=qry_lengths,
+        classifications=classifications,
+        synteny_mode=args.synteny_mode,
+    )
+    rearrangements_tsv: Optional[Path] = None
+    rearrangements_path = Path(str(outprefix) + ".rearrangements.tsv")
+    if rearrangement_calls:
+        rearrangements_tsv = rearrangements_path
+        write_rearrangements_tsv(rearrangements_tsv, rearrangement_calls)
+        logger.done(f"Rearrangements:    {rearrangements_tsv}")
+    elif rearrangements_path.exists():
+        # No calls: a file left by an earlier run at this prefix would be
+        # read as this run's calls.
+        rearrangements_path.unlink()
+        logger.info(f"No rearrangement calls; removed {rearrangements_path} "
+                    "from an earlier run")
+
     # --- Phase 14: rDNA consensus building (optional) ---
+    # A contig rerouted to rDNA is compared to the assembly baseline with its
+    # whole-contig GC, as rDNA contigs are in phase 12 (not to the reference,
+    # as chromosome fragments).  Its seed spans may cover under half of it and
+    # be masked in qry_gc_ex_rdna, which would leave only its flank.
+    def _rdna_gc_deviation(contig: str) -> Optional[float]:
+        return gc_deviation(qry_gc.get(contig), asm_gc_mean, asm_gc_std)
+
     rdna_consensus_obj = None
     rdna_loci = []
     rdna_arrays = []
@@ -1550,6 +1678,7 @@ def run_assembly(
                         old_class = clf.classification
                         clf.classification = "rDNA"
                         clf.classification_confidence = "medium"
+                        clf.gc_deviation = _rdna_gc_deviation(clf.original_name)
                         cov = rdna_coverage_map.get(clf.original_name, 0.0)
                         logger.info(
                             f"Reclassified {clf.original_name} from {old_class} -> rDNA "
@@ -1630,6 +1759,7 @@ def run_assembly(
                 if cov is not None and cov >= args.rdna_min_cov:
                     clf.classification = "rDNA"
                     clf.classification_confidence = "low"
+                    clf.gc_deviation = _rdna_gc_deviation(clf.original_name)
                     rdna_contigs.add(clf.original_name)
                     logger.info(
                         f"Reclassified {clf.original_name} from chrom_fragment -> rDNA "
@@ -1646,12 +1776,73 @@ def run_assembly(
                     overwrite=True,
                 )
 
-    # --- Phase 15: Scaffolding (optional) ---
+    # --- Phase 15: Compleasm (BUSCO) evaluation ---
+    compleasm_full_result = None
+    compleasm_chrs_result = None
+    compleasm_non_chrs_result = None
+
+    can_compleasm = args.compleasm_lineage and not args.skip_compleasm
+    if can_compleasm:
+        logger.phase("Phase 15: Compleasm (BUSCO completeness) evaluation")
+
+        # Run compleasm once on the full assembly; chrs/non_chrs views are
+        # derived post-hoc by joining the full_table with ContigClassification.
+        # This is cheaper than two parallel runs and keeps a single source of
+        # truth — the per-leaf phylogeny pipeline uses the same full_table and
+        # is no longer blind to BUSCOs that happened to land on
+        # chrom_unassigned/debris/unclassified contigs.
+        compleasm_threads = args.threads
+        if use_cluster:
+            from dnadis.utils.resource_estimation import estimate_compleasm_resources
+            compleasm_spec = estimate_compleasm_resources(qry, cluster_config)
+            compleasm_threads = _job_threads(compleasm_spec)
+        else:
+            compleasm_spec = ResourceSpec()
+
+        # BUSCO completeness is annotation: a failed compleasm job (a SLURM
+        # time or memory limit, an unreadable table) must not cost the
+        # classified outputs written in the next phases.
+        try:
+            compleasm_full_future = executor.submit(
+                run_compleasm,
+                fasta=qry,
+                output_dir=work_dir / "compleasm_full",
+                lineage=args.compleasm_lineage,
+                threads=compleasm_threads,
+                library_path=args.compleasm_library,
+                compleasm_exe=args.compleasm_path,
+                resource_spec=compleasm_spec if use_cluster else None,
+            )
+            compleasm_full_result = compleasm_full_future.result()
+
+            if compleasm_full_result is not None:
+                logger.done(f"Compleasm full:     {compleasm_full_result.summary_line()}")
+                from dnadis.detection.compleasm import derive_chrs_non_chrs_compleasm
+                compleasm_chrs_result, compleasm_non_chrs_result = derive_chrs_non_chrs_compleasm(
+                    full_result=compleasm_full_result,
+                    classifications=classifications,
+                    chrs_out_dir=work_dir / "compleasm_chrs",
+                    non_chrs_out_dir=work_dir / "compleasm_non_chrs",
+                )
+                if compleasm_chrs_result:
+                    logger.done(f"Compleasm chrs:     {compleasm_chrs_result.summary_line()}")
+                if compleasm_non_chrs_result:
+                    logger.done(f"Compleasm non-chrs: {compleasm_non_chrs_result.summary_line()}")
+        except Exception as e:
+            logger.warning(f"Compleasm failed; continuing without BUSCO results: {e}")
+            compleasm_chrs_result = compleasm_non_chrs_result = None
+    else:
+        if args.compleasm_lineage:
+            logger.info("Phase 15: Skipping compleasm (--skip-compleasm)")
+        else:
+            logger.info("Phase 15: Skipping compleasm (no --compleasm-lineage specified)")
+
+    # --- Phase 16: Scaffolding (optional) ---
     scaffolded_seqs: Dict[str, str] = {}
     scaffold_confidences: Optional[Dict[str, tuple]] = None
     agp_path = Path(str(outprefix) + ".chrs.scaffolds.agp")
     if args.scaffold:
-        logger.phase("Phase 15: Reference-guided scaffolding")
+        logger.phase("Phase 16: Reference-guided scaffolding")
         from dnadis.output.scaffolding import scaffold_chromosomes, write_agp, orientations_from_agp
 
         scaffolded_seqs, agp_lines, scaffold_confidences = scaffold_chromosomes(
@@ -1686,10 +1877,10 @@ def run_assembly(
                 if clf.original_name in agp_orients:
                     clf.reversed = agp_orients[clf.original_name]
     else:
-        logger.info("Phase 15: Skipping scaffolding (use --scaffold to enable)")
+        logger.info("Phase 16: Skipping scaffolding (use --scaffold to enable)")
 
-    # --- Phase 16: Write FASTA outputs ---
-    logger.phase("Phase 16: Writing FASTA outputs")
+    # --- Phase 17: Write FASTA outputs ---
+    logger.phase("Phase 17: Writing FASTA outputs")
     compress_fasta = not args.uncompressed_fasta
     fasta_paths = write_classified_fastas(
         query_fasta=qry,
@@ -1726,8 +1917,8 @@ def run_assembly(
             + ", ".join(p.name for p in stale)
         )
 
-    # --- Phase 17: Write summary TSV ---
-    logger.phase("Phase 17: Writing summary TSV")
+    # --- Phase 18: Write summary TSV ---
+    logger.phase("Phase 18: Writing summary TSV")
     summary_tsv = Path(str(outprefix) + ".contig_summary.tsv")
 
     write_contig_summary_tsv(
@@ -1779,60 +1970,6 @@ def run_assembly(
     logger.done("Classification summary:")
     for cat, count in sorted(clf_counts.items()):
         logger.info(f"       {cat}: {count}")
-
-    # --- Phase 18: Compleasm (BUSCO) evaluation ---
-    compleasm_full_result = None
-    compleasm_chrs_result = None
-    compleasm_non_chrs_result = None
-
-    can_compleasm = args.compleasm_lineage and not args.skip_compleasm
-    if can_compleasm:
-        logger.phase("Phase 18: Compleasm (BUSCO completeness) evaluation")
-
-        # Run compleasm once on the full assembly; chrs/non_chrs views are
-        # derived post-hoc by joining the full_table with ContigClassification.
-        # This is cheaper than two parallel runs and keeps a single source of
-        # truth — the per-leaf phylogeny pipeline uses the same full_table and
-        # is no longer blind to BUSCOs that happened to land on
-        # chrom_unassigned/debris/unclassified contigs.
-        compleasm_threads = args.threads
-        if use_cluster:
-            from dnadis.utils.resource_estimation import estimate_compleasm_resources
-            compleasm_spec = estimate_compleasm_resources(qry, cluster_config)
-            compleasm_threads = _job_threads(compleasm_spec)
-        else:
-            compleasm_spec = ResourceSpec()
-
-        compleasm_full_future = executor.submit(
-            run_compleasm,
-            fasta=qry,
-            output_dir=work_dir / "compleasm_full",
-            lineage=args.compleasm_lineage,
-            threads=compleasm_threads,
-            library_path=args.compleasm_library,
-            compleasm_exe=args.compleasm_path,
-            resource_spec=compleasm_spec if use_cluster else None,
-        )
-        compleasm_full_result = compleasm_full_future.result()
-
-        if compleasm_full_result is not None:
-            logger.done(f"Compleasm full:     {compleasm_full_result.summary_line()}")
-            from dnadis.detection.compleasm import derive_chrs_non_chrs_compleasm
-            compleasm_chrs_result, compleasm_non_chrs_result = derive_chrs_non_chrs_compleasm(
-                full_result=compleasm_full_result,
-                classifications=classifications,
-                chrs_out_dir=work_dir / "compleasm_chrs",
-                non_chrs_out_dir=work_dir / "compleasm_non_chrs",
-            )
-            if compleasm_chrs_result:
-                logger.done(f"Compleasm chrs:     {compleasm_chrs_result.summary_line()}")
-            if compleasm_non_chrs_result:
-                logger.done(f"Compleasm non-chrs: {compleasm_non_chrs_result.summary_line()}")
-    else:
-        if args.compleasm_lineage:
-            logger.info("Phase 18: Skipping compleasm (--skip-compleasm)")
-        else:
-            logger.info("Phase 18: Skipping compleasm (no --compleasm-lineage specified)")
 
     # Build assembly result for cross-assembly comparison
     from dnadis.output.comparison import build_assembly_result
@@ -1899,6 +2036,9 @@ def run_assembly(
             gaps_bed=gaps_bed,
             compleasm_chrs_summary=compleasm_chrs_sum,
             compleasm_non_chrs_summary=compleasm_non_sum,
+            reference_compleasm_tsv=(
+                ref_ctx.compleasm.tsv() if ref_ctx.compleasm else None
+            ),
             rearrangements_tsv=rearrangements_tsv,
             self_contained=not args.no_self_contained_html,
         ):
@@ -3068,7 +3208,7 @@ def main():
 
     # --- Validate compleasm setup up front ---
     # Catches a missing library / placement marker before the pipeline starts,
-    # rather than letting compleasm crash inside its downloader at phase 18.
+    # rather than letting compleasm crash inside its downloader at phase 15.
     if args.compleasm_lineage and not args.skip_compleasm:
         from dnadis.detection.compleasm import validate_compleasm_setup
         fatal, comp_warnings = validate_compleasm_setup(
@@ -3160,14 +3300,13 @@ def main():
     pairwise_pairs: list[tuple[str, Path]] = []
 
     with create_executor(cluster_config, output_dir=output_dir) as executor:
-        # Submit reference compleasm immediately so it runs in parallel with
-        # the per-assembly pipelines.  If it waited until run_phylogeny() at
-        # the end, it would be a straggler that only starts after every
-        # assembly's own compleasm has finished.
-        from dnadis.phylogeny.pipeline import submit_reference_compleasm
-        ref_compleasm_future = submit_reference_compleasm(
+        # Reference compleasm: the BUSCO baseline in every report and the
+        # reference leaf of the species tree.  With --cluster it is submitted
+        # now, beside the per-assembly pipelines, so it is not a straggler
+        # that starts only after every assembly's own compleasm.
+        from dnadis.detection.compleasm import submit_reference_compleasm
+        ref_ctx.compleasm = submit_reference_compleasm(
             args, ref_ctx, output_dir, executor, cluster_config,
-            n_taxa=n_total + len(outgroup_assemblies),
         )
 
         if cluster_config.enabled and n_total > 1:
@@ -3528,8 +3667,9 @@ def main():
 
         # --- Cross-assembly phylogeny (still inside executor scope) ---
         # Runs after all per-assembly compleasm results are available.
-        # Submits the reference compleasm and IQ-TREE jobs through the
-        # executor so SLURM submission works in --cluster mode.
+        # Submits the IQ-TREE job through the executor so SLURM submission
+        # works in --cluster mode; the reference leaf comes from the
+        # reference compleasm run started above.
         phylogeny_result = None
         # Outgroup-only assemblies are excluded from `results` but still count
         # toward the leaf total, so gate on regular + outgroup runs combined.
@@ -3551,13 +3691,20 @@ def main():
                     executor=executor,
                     cluster_config=cluster_config,
                     reference_name=args.reference_name or Path(args.ref).stem,
-                    ref_compleasm_future=ref_compleasm_future,
+                    ref_compleasm_future=(
+                        None if args.phylo_skip_reference else ref_ctx.compleasm
+                    ),
                     outgroup_results=outgroup_results,
                 )
             except Exception as e:
                 logger.error(f"Phylogeny pipeline failed: {e}")
         elif n_phylo_taxa >= 2 and not args.skip_phylogeny and not args.compleasm_lineage:
             logger.info("Phylogeny skipped (no --compleasm-lineage)")
+
+        # Collect the reference compleasm job before the executor closes (it
+        # cancels jobs nobody waited for) and write its TSV, also when no
+        # report or tree read it (--skip-plot, one assembly).
+        ref_compleasm_tsv = ref_ctx.compleasm.tsv() if ref_ctx.compleasm else None
 
     # --- executor is now closed ---
 
@@ -3608,6 +3755,7 @@ def main():
                 assembly_sort_order=args.assembly_sort_order,
                 phylogeny_treefile=(phylogeny_result.treefile if phylogeny_result else None),
                 phylogeny_outgroup=(phylogeny_result.outgroup if phylogeny_result else None),
+                reference_compleasm_tsv=ref_compleasm_tsv,
             ):
                 logger.error("Comparison report generation failed.")
 

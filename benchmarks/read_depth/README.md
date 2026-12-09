@@ -1,6 +1,6 @@
 # Read-depth phase: speed benchmark (maize L53)
 
-What phase 13 (read depth) costs, piece by piece, and which changes speed it up
+What the read-depth phase (phase 2; phase 13 when benchmarked) costs, piece by piece, and which changes speed it up
 without changing what dnadis reports beyond sampling noise.
 
 ## Outcome
@@ -8,7 +8,7 @@ without changing what dnadis reports beyond sampling noise.
 | | Before | After (defaults) |
 |---|---|---|
 | Mapper | `-x lr:hqae` | `-x lr:hqae --rmq=no -U50,200` (`--no-depth-fast-chaining` restores lr:hqae) |
-| Phase 13, all reads, 32 threads | 3 h 18 min | ~1 h 32 min (mapping 74 min, sort tail 13 min, index + mosdepth 4 min) |
+| Read depth, all reads, 32 threads | 3 h 18 min | ~1 h 32 min (mapping 74 min, sort tail 13 min, index + mosdepth 4 min) |
 | Mapping CPU, all reads | 344,207 s | 125,327 s (2.75× less) |
 | Depth vs before | — | largest per-contig `depth_ratio` Δ 0.20, median 0.4%; no `depth_ratio` or `target_depth_ratio` moves across 0.75 |
 | Subsampling (`--depth-target-coverage`) | rasusa: 45 min pass + temporary FASTQ | streamed Bernoulli sampler (default) or head; no temporary file, no added wall time; rasusa dropped from the dependencies |
@@ -26,7 +26,7 @@ read evidence for the misjoin check.
   mapped bases), 82 GB compressed.
 - One SLURM `cpuq` node per case, 32 threads, mm2plus 1.3 (minimap2 2.31 for
   one case), `samtools sort -@8 -m 2G`, mosdepth `--by 1000 -t 4`.
-- Today's path (all reads, `-x lr:hqae -a | samtools sort`, mosdepth): phase 13
+- Today's path (all reads, `-x lr:hqae -a | samtools sort`, mosdepth): the phase
   took 3 h 18 min; the mapper alone took 11,052 s wall and 344,207 CPU-s,
   peak RSS 16 GB.
 - Reference for agreement: that run's `depth.regions.bed.gz` and

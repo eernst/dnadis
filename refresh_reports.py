@@ -287,6 +287,15 @@ def build_placeholder_values(
         tf = prefix.parent / "phylogeny" / "species_tree.treefile"
         if tf.exists():
             defaults["__PHYLOGENY_TREEFILE__"] = esc(tf)
+    # The reference's BUSCO baseline sits in the run's reference/ directory:
+    # beside an assembly's folder, or beside the comparison report.
+    if "__REF_COMPLEASM__" in template_text:
+        defaults["__REF_COMPLEASM__"] = ""
+        for run_dir in (prefix.parent.parent, prefix.parent):
+            tsv = run_dir / "reference" / "reference.compleasm_summary.tsv"
+            if tsv.exists():
+                values["__REF_COMPLEASM__"] = esc(tsv)
+                break
     for placeholder, default in defaults.items():
         if placeholder in template_text:
             current = values.get(placeholder, "")
