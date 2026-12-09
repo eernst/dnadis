@@ -325,6 +325,27 @@ def estimate_debris_resources(
     return clamp_resources(spec, config)
 
 
+def estimate_reference_homology_resources(
+    ref_path: Path,
+    query_bp: int,
+    config: ClusterConfig,
+) -> ResourceSpec:
+    """Estimate resources for the reference homology alignment of contigs
+    left after the earlier phases (phase 8): *query_bp* bases of them,
+    aligned to the whole reference with minimap2's default mini-batch.
+    """
+    ref_bp = estimate_fasta_bp(ref_path)
+    mem_gb = max(4.0, minimap2_memory_gb(ref_bp, _MM2_DEFAULT_BATCH_BP, query_bp)
+                 / _MM2_MEMORY_HEADROOM)
+    spec = ResourceSpec(
+        cores=min(16, config.max_threads),
+        memory_gb=mem_gb,
+        time_minutes=_scale_time(60, query_bp),
+        job_name="ref_homology",
+    )
+    return clamp_resources(spec, config)
+
+
 def estimate_cobiont_resources(
     centrifuger_idx: str,
     config: ClusterConfig,

@@ -1725,10 +1725,31 @@ def _classify_fragments(fragments, synteny_mode, **kw):
         best_ref=best_ref, chr_like_minlen=5_000_000, ev=ev, ref_gene_counts={},
         chrC_contig=None, chrM_contig=None, organelle_debris=set(),
         rdna_contigs=set(), cobionts={}, chromosome_debris=set(),
-        other_debris=set(), add_subgenome_suffix=None,
+        other_debris=kw.pop("other_debris", set()), add_subgenome_suffix=None,
         ref_lengths={"chr1A": 40_000_000}, synteny_mode=synteny_mode, **kw,
     )
     return {c.original_name: c for c in classifications}
+
+
+@pytest.mark.parametrize("synteny_mode", ["nucleotide", "protein"])
+def test_reference_homology_does_not_change_synteny_assigned_fragments(synteny_mode):
+    """Phase 8 leaves contigs with a best_ref out of its alignment: the
+    fragment step classifies them before reference-homology debris, so
+    their class and confidence are the same with or without its hits."""
+    from dnadis.models import DebrisHit
+
+    fragments = {"copy": (1_000_000, 0.99), "uniq": (12_000_000, 0.87),
+                 "uniq_low": (18_000_000, 0.78)}
+    plain = _classify_fragments(fragments, synteny_mode)
+    hits = {n: DebrisHit(coverage=0.9, identity=0.9, protein_hits=6, source="reference")
+            for n in fragments}
+    with_hits = _classify_fragments(
+        fragments, synteny_mode, other_debris=set(fragments), other_debris_hits=hits)
+    for name in fragments:
+        assert (with_hits[name].classification, with_hits[name].classification_confidence,
+                with_hits[name].new_name) == (
+            plain[name].classification, plain[name].classification_confidence,
+            plain[name].new_name)
 
 
 def test_nucleotide_fragment_cutoffs_read_gap_compressed_identity():

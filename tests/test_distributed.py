@@ -497,6 +497,22 @@ class TestEstimateDebrisResources:
         assert spec.memory_gb >= 1.0
 
 
+class TestEstimateReferenceHomologyResources:
+    def test_sized_by_reference_and_query(self, tmp_path):
+        from dnadis.utils.resource_estimation import estimate_reference_homology_resources
+
+        ref = tmp_path / "ref.fa"
+        ref.write_bytes(b"x" * 2_000_000)
+        cfg = ClusterConfig()
+        small = estimate_reference_homology_resources(ref, 1_000_000, cfg)
+        assert small.job_name == "ref_homology"
+        assert small.memory_gb >= 4.0
+        assert small.cores <= 16
+        large = estimate_reference_homology_resources(ref, 2_000_000_000, cfg)
+        assert large.time_minutes > small.time_minutes
+        assert large.memory_gb >= small.memory_gb
+
+
 class TestEstimateCobiontResources:
     def test_with_index(self, tmp_path):
         idx_prefix = str(tmp_path / "cfr_idx")
