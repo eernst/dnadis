@@ -75,7 +75,10 @@ units that ``end`` at the junction to be at most a tenth of the units with
 evidence.  When both sides' runs are sparse (aligned over less than
 ``min_side_density`` of their extent on the contig: scattered repeat hits
 in a knob, satellite or transposon-rich region, not chromosome segments),
-a ``break`` becomes ``review`` (flag ``sparse_sides``).
+a ``break`` becomes ``review`` (flag ``sparse_sides``), as it does when a
+side is piled onto a short stretch of reference (flag ``piled_side``,
+``junctions.py``: a repeat array, or a region the reference holds
+collapsed).
 
 Reads override the action when they are clear (``reads.py``).  A clipped-end
 cluster of ``min_split`` or more reads that are at least ``min_split_share``
@@ -150,6 +153,7 @@ class IdentifyParams:
     min_genotype_carriers: int = 2
     max_insert_bp: int = 300_000
     min_side_density: float = 0.1
+    ref_span_gate: bool = True
     sisters: sis.SisterParams = field(default_factory=sis.SisterParams)
     reads: rd.ReadParams = field(default_factory=rd.ReadParams)
 
@@ -415,6 +419,12 @@ def decide(
         # satellite or transposon-rich regions) that the reference places on
         # several chromosomes
         jc.flags.append("sparse_sides")
+        if action == "break":
+            jc.action, jc.confidence = "review", "low"
+    if j.left.piled or j.right.piled:
+        # copies of a short reference repeat, or a region the reference
+        # holds collapsed: the side's chromosome is not placed
+        jc.flags.append("piled_side")
         if action == "break":
             jc.action, jc.confidence = "review", "low"
     return jc
@@ -1026,7 +1036,7 @@ def identify(
         a = inputs.targets[name]
         _, chromosomes = read_reference_lengths(a.directory.parent)
         js = find_junctions(read_macro_blocks(a.macro_blocks, chromosomes),
-                            params.min_block_bp, params.min_side_bp)
+                            params.min_block_bp, params.min_side_bp, params.ref_span_gate)
         if contigs is not None:
             keep = set(contigs.get(name, set()))
             by_id = {j.junction_id: j for j in js}

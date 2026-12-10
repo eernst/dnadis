@@ -119,6 +119,24 @@ def test_repeat_array_piled_onto_one_reference_locus_is_not_a_side():
     ] + blocks[3:]
     assert find_junctions({"c1": stacked}) == []
     assert len(find_junctions({"c1": stacked[:2] + stacked[3:]})) == 2
+    # between two chromosomes (or at a contig end) the piled run stays a
+    # side, flagged: a region the reference holds collapsed spans more
+    # contig than reference too
+    other = blocks[:3] + [blk("c1", "chr5A", "+", 2_640_000, 4_000_000, 640_000, 2_000_000)]
+    js = find_junctions({"c1": other})
+    assert [(j.left.ref_id, j.right.ref_id) for j in js] == [("chr2A", "chr9A"), ("chr9A", "chr5A")]
+    assert [(j.left.piled, j.right.piled) for j in js] == [(False, True), (True, False)]
+    (end,) = find_junctions({"c1": blocks[:3]})
+    assert end.right.piled and not end.left.piled
+    assert not any(j.left.piled or j.right.piled for j in find_junctions({"c1": real}))
+    j = _junction()
+    jc = idf.decide("asm", j, _units(["contradicts"] * 4), idf.IdentifyParams(), [])
+    assert (jc.call, jc.action) == ("misjoin", "break")
+    j.right.piled = True
+    jc = idf.decide("asm", j, _units(["contradicts"] * 4), idf.IdentifyParams(), [])
+    assert (jc.call, jc.action, jc.confidence) == ("misjoin", "review", "low")
+    assert "piled_side" in jc.flags
+    assert not any(j.left.piled for j in find_junctions({"c1": other}, ref_span_gate=False))
 
 
 def test_insertion_gives_two_junctions():

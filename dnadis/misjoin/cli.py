@@ -128,6 +128,11 @@ def _identify_parser(sub) -> None:
     g.add_argument("--min-side-density", type=float, default=d.min_side_density,
                    help="a junction whose two sides are both aligned over less than this "
                         "fraction of their extent is reviewed, not broken")
+    g.add_argument("--no-ref-span-gate", dest="ref_span_gate", action="store_false",
+                   help="keep runs whose reference footprint is less than half their "
+                        "contig span or aligned bp (piled repeat copies) as junction sides "
+                        "everywhere; by default they are dropped between two runs of one "
+                        "chromosome and flagged piled_side (review) elsewhere")
     g.add_argument("--max-insert-bp", type=int, default=d.max_insert_bp,
                    help="a shorter run between two runs of one chromosome is an insertion, "
                         "not a misjoin")
@@ -230,7 +235,7 @@ def run_identify(args) -> int:
         telomere_min_bp=args.telomere_min_bp,
         telomere_window=args.telomere_window,
         min_genotype_carriers=args.min_genotype_carriers, max_insert_bp=args.max_insert_bp,
-        min_side_density=args.min_side_density,
+        min_side_density=args.min_side_density, ref_span_gate=args.ref_span_gate,
     )
     params.sisters.min_chrom_frac = args.min_chrom_frac
     params.sisters.flank = args.flank

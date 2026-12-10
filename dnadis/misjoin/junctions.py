@@ -11,8 +11,11 @@ span or their aligned bp (``detection/rearrangements.py:clears_ref_span``,
 the gate of the rearrangement calls, here over the merged chain ranges of
 the macro blocks and the run's aligned bp; the TSV has no alignment-block
 intervals) are copies of a short reference repeat piled onto one locus (a
-satellite or transposon array) and are dropped the same way, before the
-short runs.  Runs with less than ``min_side_bp`` of aligned sequence are
+satellite or transposon array).  Between two runs of one chromosome such a
+run is dropped the same way, before the short runs, and the chromosome's
+runs re-merge; elsewhere (at a contig end, or between two chromosomes) its
+junctions are kept with ``Side.piled`` set, since a side in a region the
+reference holds collapsed spans more contig than reference too.  Runs with less than ``min_side_bp`` of aligned sequence are
 then dropped, smallest first, and their neighbours re-merged, so short
 off-target blocks (repeats, small segments placed elsewhere by a divergent
 reference) do not split a run.  Each boundary between two remaining runs on different
@@ -94,6 +97,7 @@ class Side:
     qend: int
     ref_start: int        # run extent on the reference
     ref_end: int
+    piled: bool = False   # the run is piled onto a short stretch of reference
 
 
 @dataclass
@@ -200,15 +204,16 @@ def build_runs(blocks: Iterable[Block], min_block_bp: int, min_side_bp: int,
 
     Blocks under *min_block_bp* aligned bp are ignored.  Runs piled onto a
     short stretch of reference (``piled_on_reference``, with
-    *ref_span_gate*), then runs under *min_side_bp*, are removed one at a
-    time, smallest first (ties: leftmost), re-merging their neighbours after
-    each removal.
+    *ref_span_gate*) between two runs of one chromosome, then runs under
+    *min_side_bp*, are removed one at a time, smallest first (ties:
+    leftmost), re-merging their neighbours after each removal.
     """
     kept = sorted((b for b in blocks if b.union_bp >= min_block_bp), key=lambda b: b.sort_key)
     runs = _merge_adjacent([Run(b.ref_id, [b]) for b in kept])
     while runs:
         piled = [(r.aligned_bp, r.qstart, i) for i, r in enumerate(runs)
-                 if ref_span_gate and piled_on_reference(r)]
+                 if ref_span_gate and 0 < i < len(runs) - 1
+                 and runs[i - 1].ref_id == runs[i + 1].ref_id and piled_on_reference(r)]
         small = [(r.aligned_bp, r.qstart, i) for i, r in enumerate(runs) if r.aligned_bp < min_side_bp]
         if not (piled or small):
             break
@@ -217,7 +222,7 @@ def build_runs(blocks: Iterable[Block], min_block_bp: int, min_side_bp: int,
     return runs
 
 
-def _side(run: Run, nearest: Block, at_end: bool) -> Side:
+def _side(run: Run, nearest: Block, at_end: bool, gate: bool) -> Side:
     if at_end:
         pos = nearest.ref_end if nearest.strand == "+" else nearest.ref_start
     else:
@@ -227,6 +232,7 @@ def _side(run: Run, nearest: Block, at_end: bool) -> Side:
         ref_id=run.ref_id, subgenome=nearest.subgenome, ref_pos=pos,
         strand=nearest.strand, aligned_bp=run.aligned_bp,
         qstart=run.qstart, qend=run.qend, ref_start=rs, ref_end=re_,
+        piled=gate and piled_on_reference(run),
     )
 
 
@@ -249,8 +255,8 @@ def find_junctions(
                 contig=contig,
                 contig_len=blocks[0].contig_len,
                 index=n,
-                left=_side(left, last, at_end=True),
-                right=_side(right, first, at_end=False),
+                left=_side(left, last, at_end=True, gate=ref_span_gate),
+                right=_side(right, first, at_end=False, gate=ref_span_gate),
                 start=min(a, b),
                 end=max(a, b),
             ))
