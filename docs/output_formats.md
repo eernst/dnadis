@@ -507,7 +507,7 @@ Multi-assembly runs only: one row per reference chromosome and assembly (`{prefi
 
 ## chromosome_depth_hist.tsv
 
-Multi-assembly runs with read depth only (`{prefix}_chromosome_depth_hist.tsv`): the read depth of every mosdepth window (`--depth-window-size`) on each assembly's `chrom_assigned` contigs, binned by depth and counted in bp, for the comparison report's Read Depth plot. Assemblies without read depth are left out, and the file is not written when none has any. Each assembly has 61 rows: 60 equal bins from 0 to 3× its median window depth, then one overflow bin above, which holds collapsed repeats (rDNA arrays, and organelle insertions that take the organelle reads when the assembly has no organelle contig).
+Multi-assembly runs with read depth only (`{prefix}_chromosome_depth_hist.tsv`): the read depth of every mosdepth window (`--depth-window-size`) on each assembly's `chrom_assigned` contigs, binned by depth and counted in bp, for the comparison report's Read Depth plot. Assemblies without read depth are left out, and the file is not written when none has any. Bins are centered on whole depths and a whole number of depth units wide (1, or wider when that would take more than 300 bins to reach 3× the median window depth): a long read usually spans a whole 1 kb window, so window depths cluster near whole numbers, and bins of other widths would alternately catch one cluster or none. They run up to 3× the median window depth, then one overflow bin above which holds collapsed repeats (rDNA arrays, and organelle insertions that take the organelle reads when the assembly has no organelle contig).
 
 | Column | Type | Description |
 |--------|------|-------------|

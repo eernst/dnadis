@@ -3572,10 +3572,6 @@ girafe_styled(ggobj = p_gc, height_svg = ridge_h)  # girafe for SVG device
 
 `r if (has_any_depth) "# 5. Read Depth" else ""`
 
-```{r depth_intro, eval=(has_any_depth && has_per_asm), results='asis'}
-cat('<p class="section-intro">Read depth of every 1 kb window on each assembly\'s chromosome contigs, as the share of their length at each depth. The dark line is the median window depth: single-copy depth where most chromosomes are assembled once. Ticks under each distribution are the median depths of its chromosome contigs, one per contig. The axis stops at 3&times; the median; the share of chromosome length above it (collapsed repeats such as rDNA arrays, or plastid and mitochondrial insertions that take the organelle reads when the assembly has no organelle contig) is given at the right end. Absolute depths: assemblies of one line share a read set, so their depths are directly comparable.</p>')
-```
-
 ```{r depth_section, eval=(has_any_depth && has_per_asm), fig.width=10, fig.height=ridge_h}
 dh <- read_dnadis_tsv(params$depth_hist_tsv,
   col_types = cols(.default = col_character(), depth_lo = col_double(),
@@ -3598,11 +3594,14 @@ if (nrow(dh) > 0) {
     group_by(assembly) %>%
     mutate(height = if (max(frac) > 0) 0.9 * frac / max(frac) else 0) %>%
     ungroup()
-  # Step outline: each bin contributes its two edges at the bin's height
+  # Curve through the bin midpoints (bins are fine enough to read as smooth;
+  # no kernel, so a drop near zero or a peak at 2x stays sharp), closed at 0
   steps <- bins %>%
-    tidyr::pivot_longer(c(depth_lo, depth_hi), values_to = "x") %>%
-    arrange(assembly, x, name == "depth_lo") %>%  # at a shared edge: bin end, then next start
-    select(assembly, x, height)
+    mutate(x = (depth_lo + depth_hi) / 2) %>%
+    select(assembly, x, height) %>%
+    bind_rows(bins %>% group_by(assembly) %>%
+                reframe(x = c(0, max(depth_hi)), height = 0)) %>%
+    arrange(assembly, x)
   stats <- dh %>% group_by(assembly) %>%
     summarise(median_depth = first(median_depth),
               clip = max(depth_hi[is.finite(depth_hi)]),
@@ -3647,6 +3646,10 @@ if (nrow(dh) > 0) {
 } else {
   cat("No depth data available for chromosome-assigned contigs.")
 }
+```
+
+```{r depth_legend, eval=(has_any_depth && has_per_asm), results='asis'}
+cat('<p class="section-intro">Read depth of every 1 kb window on each assembly\'s chromosome contigs, as the share of their length at each depth. The dark line is the median window depth: single-copy depth where most chromosomes are assembled once. Ticks under each distribution are the median depths of its chromosome contigs, one per contig. The axis stops at 3&times; the median; the share of chromosome length above it (collapsed repeats such as rDNA arrays, or plastid and mitochondrial insertions that take the organelle reads when the assembly has no organelle contig) is given at the right end. Absolute depths: assemblies of one line share a read set, so their depths are directly comparable.</p>')
 ```
 
 

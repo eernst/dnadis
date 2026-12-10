@@ -987,12 +987,11 @@ def _read_hist(path):
 
 
 def test_depth_hist_bins_chromosome_windows_by_bp(tmp_path):
-    from dnadis.output.comparison import (DEPTH_HIST_BINS, DEPTH_HIST_CLIP,
-                                          write_chromosome_depth_hist_tsv)
-    # chr1: 8 windows at 30x, one short end window at 10x, one collapsed window
-    # at 5000x; the plastome contig and debris are left out.
+    from dnadis.output.comparison import write_chromosome_depth_hist_tsv
+    # chr1: 8 windows at 30x, one short end window at 10.3x, one collapsed
+    # window at 5000x; the plastome contig and debris are left out.
     windows = [("chr1", i * 1000, (i + 1) * 1000, 30.0) for i in range(8)]
-    windows += [("chr1", 8000, 8100, 10.0), ("chr1", 8100, 9100, 5000.0),
+    windows += [("chr1", 8000, 8100, 10.3), ("chr1", 8100, 9100, 5000.0),
                 ("ptg_chrC", 0, 1000, 9000.0), ("debris", 0, 1000, 1.0)]
     r = _depth_result(tmp_path, "asm", windows,
                       {"chr1": "chrom_assigned", "ptg_chrC": "organelle_complete",
@@ -1000,16 +999,28 @@ def test_depth_hist_bins_chromosome_windows_by_bp(tmp_path):
     out = tmp_path / "hist.tsv"
     assert write_chromosome_depth_hist_tsv(out, [r])
     rows = _read_hist(out)
-    assert len(rows) == DEPTH_HIST_BINS + 1
+    # width 1 (3 x 30 = 90 bins fit under the cap): bins centered on 0..90, + overflow
+    assert len(rows) == 92
     assert {float(x["median_depth"]) for x in rows} == {30.0}
     assert sum(int(x["bp"]) for x in rows) == 9100           # chr1 only
+    assert float(rows[0]["depth_lo"]) == 0.0
+    assert (float(rows[30]["depth_lo"]), float(rows[30]["depth_hi"])) == (29.5, 30.5)
+    assert int(rows[30]["bp"]) == 8000
+    assert int(rows[10]["bp"]) == 100                        # weighted by bp
     over = rows[-1]
-    assert over["depth_hi"] == "Inf"
-    assert float(over["depth_lo"]) == pytest.approx(DEPTH_HIST_CLIP * 30.0)
+    assert over["depth_hi"] == "Inf" and float(over["depth_lo"]) == 90.5
     assert int(over["bp"]) == 1000                           # the 5000x window
-    width = DEPTH_HIST_CLIP * 30.0 / DEPTH_HIST_BINS
-    assert int(rows[int(30.0 / width)]["bp"]) == 8000
-    assert int(rows[int(10.0 / width)]["bp"]) == 100          # weighted by bp
+
+
+def test_depth_hist_widens_bins_at_high_depth(tmp_path):
+    from dnadis.output.comparison import DEPTH_HIST_MAX_BINS, write_chromosome_depth_hist_tsv
+    r = _depth_result(tmp_path, "asm", [("chr1", 0, 1000, 250.0)], {"chr1": "chrom_assigned"})
+    out = tmp_path / "hist.tsv"
+    assert write_chromosome_depth_hist_tsv(out, [r])
+    rows = _read_hist(out)
+    widths = {float(x["depth_hi"]) - float(x["depth_lo"]) for x in rows[1:-1]}
+    assert widths == {3.0}                                   # 750 / 300 -> 3
+    assert len(rows) - 1 <= DEPTH_HIST_MAX_BINS + 1
 
 
 def test_depth_hist_skips_assemblies_without_depth(tmp_path):

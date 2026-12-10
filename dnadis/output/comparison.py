@@ -7,6 +7,7 @@ comparison TSVs after all assemblies have been processed.
 from __future__ import annotations
 
 import gzip
+import math
 from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -719,10 +720,14 @@ def write_chromosome_completeness_tsv(
 
 
 # Window-depth histogram of the chromosome contigs (comparison report, Read
-# Depth).  Bins run from 0 to DEPTH_HIST_CLIP x the assembly's median window
-# depth, with one overflow bin above, so collapsed repeats at hundreds or
-# thousands of times single-copy depth do not flatten the plot.
-DEPTH_HIST_BINS = 60
+# Depth).  Bins cover 0 to DEPTH_HIST_CLIP x the assembly's median window depth,
+# with one overflow bin above, so collapsed repeats at hundreds or thousands of
+# times single-copy depth do not flatten the plot.  Bins are a whole number of
+# depth units wide and centered on whole depths: a long read usually spans a
+# whole 1 kb window, so window depths cluster near whole numbers, and bins of any
+# other width alternately catch one cluster or none (a sawtooth).  The width is
+# the smallest that keeps the bins at DEPTH_HIST_MAX_BINS or fewer.
+DEPTH_HIST_MAX_BINS = 300
 DEPTH_HIST_CLIP = 3.0
 
 
@@ -761,8 +766,9 @@ def write_chromosome_depth_hist_tsv(path: Path, results: List[AssemblyResult]) -
     Columns: assembly, depth_lo, depth_hi (``Inf`` for the overflow bin), bp (window
     bp in the bin), median_depth (bp-weighted median window depth of the
     assembly's chromosome contigs; its single-copy depth where most of them are
-    assembled once).  Bins are DEPTH_HIST_BINS equal steps from 0 to
-    DEPTH_HIST_CLIP x median_depth.  Assemblies without window depths are left
+    assembled once).  Bins are centered on whole depths (0, w, 2w, ...;
+    the first starts at 0), w the smallest whole width that keeps them at
+    DEPTH_HIST_MAX_BINS or fewer up to DEPTH_HIST_CLIP x median_depth.  Assemblies without window depths are left
     out.  Returns False, and writes nothing, when no assembly has any.
     """
     rows: List[str] = []
@@ -778,15 +784,14 @@ def write_chromosome_depth_hist_tsv(path: Path, results: List[AssemblyResult]) -
         median = _weighted_median(windows)
         if not windows or median <= 0:
             continue
-        clip = DEPTH_HIST_CLIP * median
-        width = clip / DEPTH_HIST_BINS
-        bins = [0] * (DEPTH_HIST_BINS + 1)
+        width = max(1, math.ceil(DEPTH_HIST_CLIP * median / DEPTH_HIST_MAX_BINS))
+        n = max(1, round(DEPTH_HIST_CLIP * median / width))   # bins centered on 0, w, ..., n*w
+        bins = [0] * (n + 2)                                  # + overflow
         for depth, bp in windows:
-            i = DEPTH_HIST_BINS if depth >= clip else int(depth / width)
-            bins[min(i, DEPTH_HIST_BINS)] += bp
+            bins[min(int((depth + width / 2) // width), n + 1)] += bp
         for i, bp in enumerate(bins):
-            lo = i * width
-            hi = "Inf" if i == DEPTH_HIST_BINS else f"{(i + 1) * width:.4f}"
+            lo = max(0.0, (i - 0.5) * width)
+            hi = "Inf" if i == n + 1 else f"{(i + 0.5) * width:.4f}"
             rows.append(f"{r.assembly_name}\t{lo:.4f}\t{hi}\t{bp}\t{median:.4f}")
     if not rows:
         return False
