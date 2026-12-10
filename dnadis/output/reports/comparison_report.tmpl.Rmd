@@ -2628,6 +2628,11 @@ build_synteny_plot <- function(sg) {
   # Neighboring collinear blocks are drawn as one ribbon when their gaps are
   # narrower than the narrowest ribbon drawn (ribbon_min_width).
   ribbon_max_gap_bp <- ribbon_min_width * x_scale
+  # Runs drawn need min_span aligned, or less where that is wider than the
+  # narrowest ribbon drawn (small chromosomes).  In protein mode union_bp is
+  # coding-exon bp, so runs need that much query extent instead.
+  ribbon_min_bp <- min(min_span, ribbon_max_gap_bp)
+  ribbon_aligned <- params$synteny_mode != "protein"
 
   # Pre-split pairwise macro_blocks by (left_assembly, right_assembly) for O(1) lookup
   pairwise_by_pair <- if (!is.null(pairwise_macro_df)) {
@@ -2637,13 +2642,15 @@ build_synteny_plot <- function(sg) {
     # are drawn, as for reference rows.
     lapply(split(pw_filtered, paste(pw_filtered$left_assembly, pw_filtered$right_assembly,
                                     sep = "\x01")),
-           ribbon_runs, max_gap_bp = ribbon_max_gap_bp, min_bp = min_span)
+           ribbon_runs, max_gap_bp = ribbon_max_gap_bp, min_bp = ribbon_min_bp,
+           aligned = ribbon_aligned)
   } else { NULL }
 
   # Pre-split per-assembly macro_blocks by assembly for O(1) lookup
   per_asm_by_asm <- if (!is.null(per_asm_macro_df)) {
     lapply(split(per_asm_macro_df, per_asm_macro_df$assembly),
-           ribbon_runs, max_gap_bp = ribbon_max_gap_bp, min_bp = min_span)
+           ribbon_runs, max_gap_bp = ribbon_max_gap_bp, min_bp = ribbon_min_bp,
+           aligned = ribbon_aligned)
   } else { NULL }
 
   # --- Build ribbon polygons ---

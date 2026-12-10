@@ -736,6 +736,10 @@ sparse <- blk("r3", q, q + 5e3, q, q + 5e3)
 r <- ribbon_runs(rbind(dense, lone, sparse), max_gap_bp = 200e3, min_bp = 50e3)
 cat(r$ref_id, "\\n"); cat(sprintf("%.0f", c(r$qstart, r$qend, r$union_bp)), "\\n")
 cat(r$n_blocks, "\\n")
+# Protein mode: query extent instead of aligned bp, no density floor.
+r <- ribbon_runs(rbind(dense, lone, sparse), max_gap_bp = 200e3, min_bp = 50e3,
+                 aligned = FALSE)
+cat(r$ref_id, "\\n")
 """
     proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
                           timeout=300)
@@ -744,6 +748,7 @@ cat(r$n_blocks, "\\n")
     assert lines[0] == ["r1"]
     assert lines[1] == ["0", "110000", "90000"]
     assert lines[2] == ["3"]
+    assert lines[3] == ["r1", "r3"]
 
 
 @pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
