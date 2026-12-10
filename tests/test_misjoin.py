@@ -1587,17 +1587,39 @@ def test_reads_across_an_insertion_are_not_split(tmp_path):
 
 
 def test_duplication_in_the_read_does_not_rejoin(tmp_path):
-    # the read returns 15 kb behind where it left (a tandem duplication in the
-    # read): it does not show what follows 100,000, so the end stays split
+    # the read returns 15 kb behind where it left and stops where it left (a
+    # duplication in the read followed by other sequence): it does not show
+    # what follows 100,000, so the end stays split, also when the piece runs
+    # a few hundred bp past it
     recs = [("dup", "ctg", 92_000, "8000M20000S", 0, 60, "ctg,85001,+,8000S15000M5000S,60,0;"),
             ("dup", "ctg", 85_000, "8000H15000M5000H", 2048, 60, "ctg,92001,+,8000M20000S,60,0;"),
+            ("slop", "ctg", 92_000, "8000M20000S", 0, 60, "ctg,85001,+,8000S15300M4700S,60,0;"),
             # a small overlap where the pieces meet still rejoins
-            ("tsd", "ctg", 92_000, "8000M18000S", 0, 60, "ctg,99991,+,18000S8000M,60,0;")]
+            ("tsd", "ctg", 92_000, "8000M18000S", 0, 60, "ctg,99991,+,18000S8000M,60,0;"),
+            # a 5 kb tandem copy the assembly collapsed: the read returns 5 kb
+            # behind and runs on 15 kb past 100,000
+            ("tandem", "ctg", 92_000, "8000M20000S", 0, 60, "ctg,95001,+,8000S20000M,60,0;")]
     bam = _write_sa_bam(tmp_path / "u.bam", recs)
     p = rd.ReadParams()
-    kinds = {r.query_name: rd.clip_kind(r, True, p) for r in bam.fetch("ctg", 99_000, 100_100)
+    reads = {r.query_name: r for r in bam.fetch("ctg", 99_000, 100_100)
              if r.reference_end == 100_000}
-    assert kinds == {"dup": "split", "tsd": "insert"}
+    kinds = {n: rd.clip_kind(r, True, p) for n, r in reads.items()}
+    assert kinds == {"dup": "split", "slop": "split", "tsd": "insert", "tandem": "insert"}
+    assert rd.joined_span(reads["tandem"], p) == (92_000, 115_000, 2)
+    assert rd.joined_span(reads["dup"], p) == (92_000, 100_000, 1)
+    # through 100,000 with 2 kb on each side: the tandem and tsd reads
+    assert rd.spanning_reads(bam, "ctg", 100_000, 100_000, p) == 2
+
+
+def test_joined_pieces_do_not_share_read_bases(tmp_path):
+    # the second piece aligns 2 kb of the read the first one already aligns:
+    # not one read through the contig; 500 bp is alignment slack
+    recs = [("ovl", "ctg", 92_000, "8000M12000S", 0, 60, "ctg,100501,+,6000S10000M4000S,60,0;"),
+            ("ok", "ctg", 92_000, "8000M12000S", 0, 60, "ctg,100501,+,7500S10000M2500S,60,0;")]
+    bam = _write_sa_bam(tmp_path / "o.bam", recs)
+    p = rd.ReadParams()
+    spans = {r.query_name: rd.joined_span(r, p) for r in bam.fetch("ctg", 99_000, 100_100)}
+    assert spans == {"ovl": (92_000, 100_000, 1), "ok": (92_000, 110_500, 2)}
 
 
 def test_pieces_count_hard_and_soft_clips_together():

@@ -12,13 +12,15 @@ examined around each break:
   where their copy differs while most reads run through.  What the clipped
   part of the read does (from the ``SA`` tag, ``clip_kind()``) decides
   whether an end counts.  One that rejoins the contig collinearly (same
-  strand, in read order, running on past where it left) within
-  ``rejoin_max_gap`` bp of that point is an insertion in the read relative
-  to the assembly (a transposon copy the assembly lacks), or a deletion of
-  up to that many bp (a copy the assembly has and the read lacks), and the
-  read runs through: the sequence on both sides is adjacent in the sample.  ``rejoin_max_gap`` stays below the
-  shortest junction side, so a read skipping a whole side (a misjoined
-  insert) is still split.  One whose clipped part aligns only to repeat
+  strand, in read order) within ``rejoin_max_gap`` bp of where it left,
+  running on at least ``rejoin_min_past`` bp past that point, is an
+  insertion in the read relative to the assembly (a transposon copy the
+  assembly lacks), a deletion of up to ``rejoin_max_gap`` bp (a copy the
+  assembly has and the read lacks) or a tandem duplication of up to that
+  size (a copy the assembly collapsed), and the read runs through: the
+  sequence on both sides is adjacent in the sample.  ``rejoin_max_gap``
+  stays below the shortest junction side, so a read skipping a whole side
+  (a misjoined insert) is still split.  One whose clipped part aligns only to repeat
   copies (all pieces below ``min_mapq``, less than ``min_clip`` unaligned)
   ends inside such an insertion as well as it would at a join through that
   repeat, so it does not show where the sequence continues.  Neither counts
@@ -73,7 +75,8 @@ class ReadParams:
     tandem_min_bp: int = 5_000
     tandem_max_bp: int = 500_000
     rejoin_max_gap: int = 20_000
-    rejoin_max_overlap: int = 1_000
+    rejoin_min_past: int = 1_000
+    rejoin_max_overlap: int = 1_000     # on the read, between joined pieces
 
 
 @dataclass
@@ -100,9 +103,7 @@ def _clip_ends(aln) -> List[Tuple[int, int]]:
     c = aln.cigartuples or []
     if not c:
         return []
-    left = c[0][1] if c[0][0] in (4, 5) else 0
-    right = c[-1][1] if c[-1][0] in (4, 5) else 0
-    return [(aln.reference_start, left), (aln.reference_end, right)]
+    return [(aln.reference_start, _clipped(c)), (aln.reference_end, _clipped(c[::-1]))]
 
 
 @dataclass(frozen=True)
@@ -167,24 +168,26 @@ def read_pieces(aln) -> Tuple[Piece, List[Piece], int]:
 
 def _rejoins(own: Piece, other: Piece, right: bool, p: ReadParams) -> bool:
     """*other* continues *own* on the contig past its *right* (else left)
-    end, same strand: it starts within ``rejoin_max_gap`` bp after that end
-    (or overlaps it by up to ``rejoin_max_overlap``) and reaches beyond it.
-    A piece further back is a duplication in the read, which does not
-    show what follows the end."""
+    end, same strand: it starts within ``rejoin_max_gap`` bp of that end,
+    after it or before it (a tandem duplication in the read), and runs on at
+    least ``rejoin_min_past`` bp past it.  A piece that stops at the end
+    (a duplication in the read followed by other sequence) does not show
+    what follows the end."""
     if other.contig != own.contig or other.reverse != own.reverse or other.mapq < p.min_mapq:
         return False
     if right:
-        gap, beyond = other.start - own.end, other.end > own.end
+        gap, past = other.start - own.end, other.end - own.end
     else:
-        gap, beyond = own.start - other.end, other.start < own.start
-    return beyond and -p.rejoin_max_overlap <= gap <= p.rejoin_max_gap
+        gap, past = own.start - other.end, own.start - other.start
+    return past >= p.rejoin_min_past and abs(gap) <= p.rejoin_max_gap
 
 
 def clip_kind(aln, right: bool, p: ReadParams) -> str:
     """What the clipped part beyond the alignment's *right* (else left) end
     on the reference does: ``insert`` (it rejoins the contig collinearly
-    within ``rejoin_max_gap``: an insertion or deletion in the read relative
-    to the assembly), ``repeat`` (it
+    within ``rejoin_max_gap`` and runs on past the end, ``_rejoins()``: an
+    insertion, deletion or tandem duplication in the read relative to the
+    assembly), ``repeat`` (it
     aligns only below ``min_mapq``, with less than ``min_clip`` unaligned) or
     ``split`` (it aligns uniquely elsewhere, or not at all)."""
     own, others, length = read_pieces(aln)
@@ -204,8 +207,9 @@ def clip_kind(aln, right: bool, p: ReadParams) -> str:
 def joined_span(aln, p: ReadParams) -> Tuple[int, int, int]:
     """(start, end, pieces): the alignment extended over the read's other
     pieces (MAPQ >= ``min_mapq``) that continue it collinearly on the same
-    contig and strand within ``rejoin_max_gap`` bp, in read order: a read
-    with an insertion or deletion relative to the assembly, aligned in
+    contig and strand (``_rejoins()``), in read order, overlapping on the
+    read by at most ``rejoin_max_overlap``: a read with an insertion,
+    deletion or tandem duplication relative to the assembly, aligned in
     pieces."""
     own, others, _ = read_pieces(aln)
     same = sorted([own] + [o for o in others if o.contig == own.contig

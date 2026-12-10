@@ -664,8 +664,9 @@ def _evidence_text(jc: JunctionCall) -> str:
             f"{e.split_reads} split ({e.split_through} through), {e.spanning} spanning"
             + (f", {e.edge_through} through the edge"
                if e.edge_through is not None and jc.kept_edge is None else "")
-            + (f" (clipped at {e.clipped_pos:,} but not split: {e.split_insert} rejoin "
-               f"the contig, {e.split_repeat} end in repeat copies)"
+            + (" (clipped" + (f" at {e.clipped_pos:,}" if e.clipped_pos is not None else "")
+               + f" but not split: {e.split_insert} rejoin the contig, "
+               f"{e.split_repeat} end in repeat copies)"
                if e.split_insert or e.split_repeat else "")
             for e in seen))
     if jc.kept_edge:
