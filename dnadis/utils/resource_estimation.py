@@ -333,14 +333,21 @@ def estimate_reference_homology_resources(
     """Estimate resources for the reference homology alignment of contigs
     left after the earlier phases (phase 8): *query_bp* bases of them,
     aligned to the whole reference with minimap2's default mini-batch.
+
+    Time grows with the query and with the reference: these contigs failed the
+    synteny gate and are often repeat-dense, so each seeds hits across a larger
+    reference, and indexing it takes ~10 minutes per Gb.
     """
     ref_bp = estimate_fasta_bp(ref_path)
     mem_gb = max(4.0, minimap2_memory_gb(ref_bp, _MM2_DEFAULT_BATCH_BP, query_bp)
                  / _MM2_MEMORY_HEADROOM)
+    ref_factor = max(1.0, ref_bp / 1_000_000_000)
+    time_minutes = (_scale_time(60, int(query_bp * ref_factor))
+                    + int(math.ceil(10 * ref_bp / 1_000_000_000)))
     spec = ResourceSpec(
         cores=min(16, config.max_threads),
         memory_gb=mem_gb,
-        time_minutes=_scale_time(60, query_bp),
+        time_minutes=time_minutes,
         job_name="ref_homology",
     )
     return clamp_resources(spec, config)

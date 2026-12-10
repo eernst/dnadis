@@ -656,6 +656,33 @@ def run_assembly(
         raise
 
 
+def _reference_homology_contigs(
+    contigs, already_classified: Set[str], best_ref: Dict[str, str],
+) -> Set[str]:
+    """Contigs for the phase 8 reference homology alignment.
+
+    Contigs that passed the synteny gate (a best_ref) are chrom_fragment or
+    chrom_debris whatever their reference coverage there (the decision tree
+    takes them before this evidence), so they are left out.
+    """
+    return {c for c in contigs if c not in already_classified and not best_ref.get(c)}
+
+
+def _collect_reference_homology(future) -> Tuple[Set[str], Set[str], Dict]:
+    """Result of the phase 8 job, or no evidence when it failed.
+
+    A job stopped for wall time or memory leaves the contigs without
+    reference-homology evidence (unclassified) rather than failing the assembly.
+    """
+    try:
+        return future.result()
+    except Exception as e:
+        from dnadis.utils.logging_config import get_logger
+        get_logger("cli").warning(
+            f"Reference homology alignment failed; continuing without its evidence: {e}")
+        return set(), set(), {}
+
+
 def _raise_if_failed(future) -> None:
     """Re-raise the error of a finished background job without waiting."""
     if future is not None and future.done():
@@ -1333,12 +1360,7 @@ def _run_assembly_phases(
     logger.phase("Phase 8: Debris/unclassified classification")
 
     already_classified = already_classified | set(cobionts_filtered.keys()) | chromosome_contigs
-    # Contigs that passed the synteny gate (a best_ref) are chrom_fragment or
-    # chrom_debris whatever their reference coverage here (the decision tree
-    # takes them before this evidence), so they are left out of the alignment.
-    remaining_contigs = {
-        c for c in set(qry_lengths.keys()) - already_classified if not best_ref.get(c)
-    }
+    remaining_contigs = _reference_homology_contigs(qry_lengths, already_classified, best_ref)
     other_debris: Set[str] = set()
     other_debris_hits: Dict = {}
     if remaining_contigs:
@@ -1369,7 +1391,8 @@ def _run_assembly_phases(
             min_protein_hits=args.debris_min_protein_hits,
             resource_spec=homology_spec if use_cluster else None,
         )
-        other_debris, _unclassified, other_debris_hits = homology_future.result()
+        other_debris, _unclassified, other_debris_hits = _collect_reference_homology(
+            homology_future)
         if use_cluster:
             logger.info(
                 f"Reference homology: {len(other_debris)} debris, "

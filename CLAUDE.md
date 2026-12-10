@@ -195,7 +195,7 @@ dnadis/
    - **Gate-based assignment**: contigs must pass multiple criteria (min genes, segments, span) to be assigned
    - Orientation determination via synteny strand votes
    - Confidence level assignment (high/medium/low) based on multiple evidence factors
-   - Debris/unclassified handling for remaining contigs (phase 8: minimap2 `asm20 -c` of the contigs left after phases 4–7 to the whole reference, submitted as a job like the other alignments; contigs with a `best_ref` are left out, since the decision tree makes them `chrom_fragment` or `chrom_debris` before it reads this evidence; `debris/debris_vs_ref.paf` is reused while `debris_vs_ref.paf.inputs` matches the query, the reference and the contig set)
+   - Debris/unclassified handling for remaining contigs (phase 8: minimap2 `asm20 -c` of the contigs left after phases 4–7 to the whole reference, submitted as a job like the other alignments; contigs with a `best_ref` are left out, since the decision tree makes them `chrom_fragment` or `chrom_debris` before it reads this evidence; `debris/debris_vs_ref.paf` is reused, without minimap2, while `debris_vs_ref.paf.inputs` matches the query and reference files (path, size, mtime), the contig set and the minimap2 settings; a failed job is logged and leaves those contigs without this evidence, so they become `unclassified`)
 
 6. **Output Generation** (`output/`)
    - Classified FASTA files (chromosomes, organelles, rDNA, etc.)

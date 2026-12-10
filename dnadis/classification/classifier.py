@@ -199,16 +199,27 @@ def compute_mean_gene_proportion(
 # ----------------------------
 # Reference-based debris classification
 # ----------------------------
+# minimap2 settings of the reference homology alignment (in its reuse record)
+_REFERENCE_HOMOLOGY_PRESET = "asm20"
+_REFERENCE_HOMOLOGY_EXTRA_ARGS = ["-c"]  # CIGAR for identity
+
+
 def _reference_homology_record(
     query_fasta: Path, ref_fasta: Path, contigs: Set[str],
 ) -> str:
-    """What the reference homology alignment was made from."""
-    files = {}
+    """What the reference homology alignment was made from: query and
+    reference files, the contig set and the minimap2 settings."""
+    record = {
+        "preset": _REFERENCE_HOMOLOGY_PRESET,
+        "extra_args": _REFERENCE_HOMOLOGY_EXTRA_ARGS,
+    }
     for key, path in (("query", query_fasta), ("reference", ref_fasta)):
-        files[key] = str(Path(path).resolve())
-        files[f"{key}_size"] = Path(path).stat().st_size
-    files["contigs_sha256"] = hashlib.sha256("\n".join(sorted(contigs)).encode()).hexdigest()
-    return json.dumps(files, sort_keys=True) + "\n"
+        st = Path(path).stat()
+        record[key] = str(Path(path).resolve())
+        record[f"{key}_size"] = st.st_size
+        record[f"{key}_mtime_ns"] = st.st_mtime_ns
+    record["contigs_sha256"] = hashlib.sha256("\n".join(sorted(contigs)).encode()).hexdigest()
+    return json.dumps(record, sort_keys=True) + "\n"
 
 
 def classify_debris_and_unclassified(
@@ -295,62 +306,60 @@ def classify_debris_and_unclassified(
             paf_out.unlink(missing_ok=True)
             record_path.unlink(missing_ok=True)
             write_filtered_fasta(query_fasta, subset_fasta, contigs_needing_alignment)
-        if current or file_exists_and_valid(subset_fasta):
-            # Align against reference using minimap2/mm2plus if available
-            if get_minimap2_exe():
-                ok = run_minimap2(
-                    ref=ref_fasta,
-                    qry=subset_fasta,
-                    paf_out=paf_out,
-                    threads=threads,
-                    preset="asm20",
-                    extra_args=["-c"],  # output CIGAR for identity calculation
-                )
-                if ok and not current:
-                    record_path.write_text(record)
+        ok = current
+        if not current and file_exists_and_valid(subset_fasta) and get_minimap2_exe():
+            ok = run_minimap2(
+                ref=ref_fasta,
+                qry=subset_fasta,
+                paf_out=paf_out,
+                threads=threads,
+                preset=_REFERENCE_HOMOLOGY_PRESET,
+                extra_args=_REFERENCE_HOMOLOGY_EXTRA_ARGS,
+            )
+            if ok:
+                record_path.write_text(record)
+        # Parse PAF to get coverage and identity
+        if ok and paf_out.exists():
+            query_intervals: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
+            query_matches: Dict[str, int] = defaultdict(int)
+            query_alnlen: Dict[str, int] = defaultdict(int)
 
-                # Parse PAF to get coverage and identity
-                if ok and paf_out.exists():
-                    query_intervals: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
-                    query_matches: Dict[str, int] = defaultdict(int)
-                    query_alnlen: Dict[str, int] = defaultdict(int)
+            with paf_out.open("r") as fh:
+                for line in fh:
+                    fields = line.rstrip("\n").split("\t")
+                    if len(fields) < 12:
+                        continue
+                    qname = fields[0]
+                    try:
+                        qs = int(fields[2])
+                        qe = int(fields[3])
+                        matches = int(fields[9])
+                        aln_len = int(fields[10])
+                    except ValueError:
+                        continue
+                    if qs > qe:
+                        qs, qe = qe, qs
+                    query_intervals[qname].append((qs, qe))
+                    query_matches[qname] += matches
+                    query_alnlen[qname] += aln_len
 
-                    with paf_out.open("r") as fh:
-                        for line in fh:
-                            fields = line.rstrip("\n").split("\t")
-                            if len(fields) < 12:
-                                continue
-                            qname = fields[0]
-                            try:
-                                qs = int(fields[2])
-                                qe = int(fields[3])
-                                matches = int(fields[9])
-                                aln_len = int(fields[10])
-                            except ValueError:
-                                continue
-                            if qs > qe:
-                                qs, qe = qe, qs
-                            query_intervals[qname].append((qs, qe))
-                            query_matches[qname] += matches
-                            query_alnlen[qname] += aln_len
+            for qname, intervals in query_intervals.items():
+                _, total_bp = merge_intervals(intervals)
+                qlen = query_lengths.get(qname, 0)
+                coverage = (total_bp / qlen) if qlen > 0 else 0.0
+                identity = (query_matches[qname] / query_alnlen[qname]) if query_alnlen[qname] > 0 else 0.0
 
-                    for qname, intervals in query_intervals.items():
-                        _, total_bp = merge_intervals(intervals)
-                        qlen = query_lengths.get(qname, 0)
-                        coverage = (total_bp / qlen) if qlen > 0 else 0.0
-                        identity = (query_matches[qname] / query_alnlen[qname]) if query_alnlen[qname] > 0 else 0.0
+                contig_coverage[qname] = coverage
+                contig_identity[qname] = identity
 
-                        contig_coverage[qname] = coverage
-                        contig_identity[qname] = identity
-
-                        if coverage >= min_coverage:
-                            debris_contigs.add(qname)
-                            debris_hits[qname] = DebrisHit(
-                                coverage=coverage,
-                                identity=identity,
-                                protein_hits=0,
-                                source="reference",
-                            )
+                if coverage >= min_coverage:
+                    debris_contigs.add(qname)
+                    debris_hits[qname] = DebrisHit(
+                        coverage=coverage,
+                        identity=identity,
+                        protein_hits=0,
+                        source="reference",
+                    )
 
     # Add contigs with protein hits to debris
     for contig, protein_hits in contigs_with_protein_hits.items():
