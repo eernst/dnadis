@@ -5,10 +5,21 @@ contig and grouped into *runs* of consecutive blocks on one reference
 chromosome.  Only blocks on nuclear chromosomes count (``kind`` =
 ``nuclear`` in the run's ``reference.ref_lengths.tsv``; without that
 column, organelle blocks are dropped): unplaced scaffolds and organelles are
-not chromosomes, so blocks on them neither split a run nor make a junction.  Runs with less than ``min_side_bp`` of aligned sequence are
-dropped, smallest first, and their neighbours re-merged, so short off-target
-blocks (repeats, small segments placed elsewhere by a divergent reference)
-do not split a run.  Each boundary between two remaining runs on different
+not chromosomes, so blocks on them neither split a run nor make a
+junction.  Runs whose reference footprint is less than half their query
+span or their aligned bp (``detection/rearrangements.py:clears_ref_span``,
+the gate of the rearrangement calls, here over the merged chain ranges of
+the macro blocks and the run's aligned bp; the TSV has no alignment-block
+intervals) are copies of a short reference repeat piled onto one locus (a
+satellite or transposon array), or a region the reference holds collapsed:
+the reference does not place that chromosome there.  Their junctions are
+kept with ``Side.piled`` set (the call is flagged ``piled_side`` and not
+broken without reads, except at a scaffold gap): dropping the run would also drop a misjoin at the
+array's edge, such as a scaffold gap joining it to the rest of the
+chromosome.  Runs with less than ``min_side_bp`` of aligned sequence are
+dropped, smallest first, and their neighbours re-merged, so short
+off-target blocks (repeats, small segments placed elsewhere by a divergent
+reference) do not split a run.  Each boundary between two remaining runs on different
 reference chromosomes is a *junction*: a candidate break.
 
 The junction interval runs from the end of the last block of the left run to
@@ -26,7 +37,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Collection, Dict, Iterable, List, Optional, Tuple
 
-from dnadis.utils.io_utils import open_maybe_gzip
+from dnadis.detection.rearrangements import clears_ref_span
+from dnadis.utils.io_utils import merge_intervals, open_maybe_gzip
 from dnadis.utils.reference_utils import normalize_organelle_id
 
 
@@ -86,6 +98,7 @@ class Side:
     qend: int
     ref_start: int        # run extent on the reference
     ref_end: int
+    piled: bool = False   # the run is piled onto a short stretch of reference
 
 
 @dataclass
@@ -178,12 +191,20 @@ def _merge_adjacent(runs: List[Run]) -> List[Run]:
     return merged
 
 
+def piled_on_reference(run: Run) -> bool:
+    """Whether *run* covers less reference than half its query span or half
+    its aligned bp (``clears_ref_span``, over merged chain ranges)."""
+    _, ref = merge_intervals([(b.ref_start, b.ref_end) for b in run.blocks])
+    _, query = merge_intervals([(b.qstart, b.qend) for b in run.blocks])
+    return not (clears_ref_span(ref, query) and clears_ref_span(ref, run.aligned_bp))
+
+
 def build_runs(blocks: Iterable[Block], min_block_bp: int, min_side_bp: int) -> List[Run]:
     """Group blocks into runs per reference chromosome along the contig.
 
     Blocks under *min_block_bp* aligned bp are ignored.  Runs under
-    *min_side_bp* are removed one at a time, smallest first (ties: leftmost),
-    re-merging their neighbours after each removal.
+    *min_side_bp* are removed one at a time, smallest first (ties:
+    leftmost), re-merging their neighbours after each removal.
     """
     kept = sorted((b for b in blocks if b.union_bp >= min_block_bp), key=lambda b: b.sort_key)
     runs = _merge_adjacent([Run(b.ref_id, [b]) for b in kept])
@@ -196,7 +217,7 @@ def build_runs(blocks: Iterable[Block], min_block_bp: int, min_side_bp: int) -> 
     return runs
 
 
-def _side(run: Run, nearest: Block, at_end: bool) -> Side:
+def _side(run: Run, nearest: Block, at_end: bool, gate: bool) -> Side:
     if at_end:
         pos = nearest.ref_end if nearest.strand == "+" else nearest.ref_start
     else:
@@ -206,6 +227,7 @@ def _side(run: Run, nearest: Block, at_end: bool) -> Side:
         ref_id=run.ref_id, subgenome=nearest.subgenome, ref_pos=pos,
         strand=nearest.strand, aligned_bp=run.aligned_bp,
         qstart=run.qstart, qend=run.qend, ref_start=rs, ref_end=re_,
+        piled=gate and piled_on_reference(run),
     )
 
 
@@ -213,6 +235,7 @@ def find_junctions(
     blocks_by_contig: Dict[str, List[Block]],
     min_block_bp: int = 10_000,
     min_side_bp: int = 50_000,
+    ref_span_gate: bool = True,
 ) -> List[Junction]:
     """All reference-chromosome switches, contigs in name order."""
     out: List[Junction] = []
@@ -227,8 +250,8 @@ def find_junctions(
                 contig=contig,
                 contig_len=blocks[0].contig_len,
                 index=n,
-                left=_side(left, last, at_end=True),
-                right=_side(right, first, at_end=False),
+                left=_side(left, last, at_end=True, gate=ref_span_gate),
+                right=_side(right, first, at_end=False, gate=ref_span_gate),
                 start=min(a, b),
                 end=max(a, b),
             ))

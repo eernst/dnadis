@@ -236,6 +236,15 @@ def _ref_query_bp(blocks: List[dict]) -> Optional[Tuple[int, int, int, int]]:
     )
 
 
+def clears_ref_span(ref_bp: int, query_bp: int) -> bool:
+    """Whether *ref_bp* of reference is at least ``_MIN_REF_SPAN_RATIO`` of
+    *query_bp*: copies of a short reference repeat pile onto a few kb of
+    reference, a single-copy segment covers about as much reference as
+    query.  Also used for the runs of ``dnadis misjoin``
+    (``misjoin/junctions.py``)."""
+    return ref_bp >= _MIN_REF_SPAN_RATIO * query_bp
+
+
 def _clears_ref_span(blocks: List[dict]) -> bool:
     """Whether *blocks* cover at least ``_MIN_REF_SPAN_RATIO`` as much
     reference as query, over both their chain ranges and their alignment
@@ -253,8 +262,7 @@ def _clears_ref_span(blocks: List[dict]) -> bool:
     if bp is None:
         return True
     ref_range, query_range, ref_aligned, query_aligned = bp
-    return (ref_range >= _MIN_REF_SPAN_RATIO * query_range
-            and ref_aligned >= _MIN_REF_SPAN_RATIO * query_aligned)
+    return clears_ref_span(ref_range, query_range) and clears_ref_span(ref_aligned, query_aligned)
 
 
 def _union_query_span(blocks: List[dict]) -> int:

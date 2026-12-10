@@ -128,6 +128,11 @@ def _identify_parser(sub) -> None:
     g.add_argument("--min-side-density", type=float, default=d.min_side_density,
                    help="a junction whose two sides are both aligned over less than this "
                         "fraction of their extent is reviewed, not broken")
+    g.add_argument("--no-ref-span-gate", dest="ref_span_gate", action="store_false",
+                   help="do not flag junction sides whose reference footprint is less than "
+                        "half their contig span or aligned bp (repeat copies piled onto one "
+                        "locus); by default they are flagged piled_side and not broken "
+                        "without reads, except at a scaffold gap")
     g.add_argument("--max-insert-bp", type=int, default=d.max_insert_bp,
                    help="a shorter run between two runs of one chromosome is an insertion, "
                         "not a misjoin")
@@ -150,6 +155,10 @@ def _identify_parser(sub) -> None:
                         "(the rest run through its position)")
     g.add_argument("--min-spanning", type=int, default=r.min_spanning,
                    help="spanning reads that refute a break")
+    g.add_argument("--rejoin-max-gap", type=int, default=r.rejoin_max_gap,
+                   help="a clipped read that rejoins the contig collinearly within this many "
+                        "bp (an insertion or deletion in the read) runs through; kept below "
+                        "--min-side-bp")
     p.add_argument("-v", "--verbose", action="store_true")
 
 
@@ -226,7 +235,7 @@ def run_identify(args) -> int:
         telomere_min_bp=args.telomere_min_bp,
         telomere_window=args.telomere_window,
         min_genotype_carriers=args.min_genotype_carriers, max_insert_bp=args.max_insert_bp,
-        min_side_density=args.min_side_density,
+        min_side_density=args.min_side_density, ref_span_gate=args.ref_span_gate,
     )
     params.sisters.min_chrom_frac = args.min_chrom_frac
     params.sisters.flank = args.flank
@@ -239,6 +248,7 @@ def run_identify(args) -> int:
     params.reads.min_split = args.min_split
     params.reads.min_spanning = args.min_spanning
     params.reads.min_split_share = args.min_split_share
+    params.reads.rejoin_max_gap = args.rejoin_max_gap
 
     work = args.work_dir or (args.results_dir / "misjoin_work")
     calls = idf.identify(inputs, work, params, threads=args.threads, jobs=args.jobs,

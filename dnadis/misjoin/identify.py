@@ -75,7 +75,10 @@ units that ``end`` at the junction to be at most a tenth of the units with
 evidence.  When both sides' runs are sparse (aligned over less than
 ``min_side_density`` of their extent on the contig: scattered repeat hits
 in a knob, satellite or transposon-rich region, not chromosome segments),
-a ``break`` becomes ``review`` (flag ``sparse_sides``).
+a ``break`` becomes ``review`` (flag ``sparse_sides``), as it does when a
+side is piled onto a short stretch of reference (flag ``piled_side``,
+``junctions.py``: a repeat array, or a region the reference holds
+collapsed), except at a scaffold gap; reads can still confirm the break.
 
 Reads override the action when they are clear (``reads.py``).  A clipped-end
 cluster of ``min_split`` or more reads that are at least ``min_split_share``
@@ -93,7 +96,7 @@ from __future__ import annotations
 import csv
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -150,6 +153,7 @@ class IdentifyParams:
     min_genotype_carriers: int = 2
     max_insert_bp: int = 300_000
     min_side_density: float = 0.1
+    ref_span_gate: bool = True
     sisters: sis.SisterParams = field(default_factory=sis.SisterParams)
     reads: rd.ReadParams = field(default_factory=rd.ReadParams)
 
@@ -417,6 +421,13 @@ def decide(
         jc.flags.append("sparse_sides")
         if action == "break":
             jc.action, jc.confidence = "review", "low"
+    if j.left.piled or j.right.piled:
+        # copies of a short reference repeat, or a region the reference
+        # holds collapsed: the side's chromosome is not placed.  At a
+        # scaffold gap the join is a scaffolding join whatever the side holds
+        jc.flags.append("piled_side")
+        if action == "break" and "scaffold_gap" not in jc.flags:
+            jc.action, jc.confidence = "review", "low"
     return jc
 
 
@@ -523,6 +534,14 @@ def mark_telomere(jc: JunctionCall, seq: Optional[str], p: IdentifyParams) -> No
             b.pos = edge
     if jc.call in ("misjoin", "repeat_misjoin") and jc.action == "break":
         jc.confidence = "high"
+
+
+def junction_read_params(p: IdentifyParams) -> rd.ReadParams:
+    """Read parameters with ``rejoin_max_gap`` below ``min_side_bp``: a read
+    that skips part of the contig and rejoins it runs through, so it must
+    not skip a whole junction side (a misjoined insert)."""
+    gap = max(0, min(p.reads.rejoin_max_gap, p.min_side_bp - 1))
+    return replace(p.reads, rejoin_max_gap=gap)
 
 
 def _split_bounds(breaks: Sequence[Break]) -> List[Optional[Tuple[Optional[int], Optional[int]]]]:
@@ -656,6 +675,10 @@ def _evidence_text(jc: JunctionCall) -> str:
             f"{e.split_reads} split ({e.split_through} through), {e.spanning} spanning"
             + (f", {e.edge_through} through the edge"
                if e.edge_through is not None and jc.kept_edge is None else "")
+            + (" (clipped" + (f" at {e.clipped_pos:,}" if e.clipped_pos is not None else "")
+               + f" but not split: {e.split_insert} rejoin the contig, "
+               f"{e.split_repeat} end in repeat copies)"
+               if e.split_insert or e.split_repeat else "")
             for e in seen))
     if jc.kept_edge:
         pos, n = jc.kept_edge
@@ -1014,7 +1037,7 @@ def identify(
         a = inputs.targets[name]
         _, chromosomes = read_reference_lengths(a.directory.parent)
         js = find_junctions(read_macro_blocks(a.macro_blocks, chromosomes),
-                            params.min_block_bp, params.min_side_bp)
+                            params.min_block_bp, params.min_side_bp, params.ref_span_gate)
         if contigs is not None:
             keep = set(contigs.get(name, set()))
             by_id = {j.junction_id: j for j in js}
@@ -1100,6 +1123,7 @@ def identify(
                                             by_name, seqs, work_dir, params))
 
     gaps = {name: read_gaps(inputs.targets[name].path("gaps.bed")) for name in junctions}
+    read_params = junction_read_params(params)
     out: Dict[str, List[JunctionCall]] = {}
     for name, js in junctions.items():
         bam = None
@@ -1144,12 +1168,12 @@ def identify(
                         edge = edge_window(b, repeats.get((name, j.junction_id), []),
                                            params.reads.flank)
                         evs.append(rd.read_evidence(bam, j.contig, b.lo, b.hi, span[0], span[1],
-                                                    params.reads, b.tandem, whole, bounds,
+                                                    read_params, b.tandem, whole, bounds,
                                                     edge))
                 except Exception as e:  # e.g. a contig missing from the alignment
                     logger.warning(f"{name} {j.junction_id}: reads not used: {e}")
                     continue
-                apply_reads(jc, evs, params.reads)
+                apply_reads(jc, evs, read_params)
         if bam is not None:
             bam.close()
         out[name] = calls

@@ -90,6 +90,54 @@ def test_short_side_below_min_side_bp_is_not_a_junction():
     assert len(find_junctions({"c1": blocks}, min_side_bp=30_000)) == 1
 
 
+def test_repeat_array_piled_onto_one_reference_locus_is_flagged():
+    # a 540 kb array inside a chr2A contig: two blocks, 63 kb aligned, on
+    # 28.6 kb of chr9A (copies of one short reference repeat), density 0.12
+    blocks = [
+        blk("c1", "chr2A", "+", 0, 2_000_000, 1_000_000, 3_000_000),
+        blk("c1", "chr9A", "+", 2_050_000, 2_400_000, 4_000_000, 4_028_600, union=42_000),
+        blk("c1", "chr9A", "-", 2_400_000, 2_590_000, 4_005_000, 4_020_000, union=21_000),
+        blk("c1", "chr2A", "+", 2_640_000, 4_000_000, 3_640_000, 5_000_000),
+    ]
+    js = find_junctions({"c1": blocks})
+    assert [(j.left.ref_id, j.right.ref_id) for j in js] == [("chr2A", "chr9A"), ("chr9A", "chr2A")]
+    assert [(j.left.piled, j.right.piled) for j in js] == [(False, True), (True, False)]
+    assert not any(j.left.piled or j.right.piled
+                   for j in find_junctions({"c1": blocks}, ref_span_gate=False))
+    # a segment of chr9A inserted there covers as much reference as contig
+    real = blocks[:1] + [
+        blk("c1", "chr9A", "+", 2_050_000, 2_400_000, 4_000_000, 4_350_000, union=42_000),
+        blk("c1", "chr9A", "+", 2_400_000, 2_590_000, 4_350_000, 4_540_000, union=21_000),
+    ] + blocks[3:]
+    js = find_junctions({"c1": real})
+    assert [(j.left.ref_id, j.right.ref_id) for j in js] == [("chr2A", "chr9A"), ("chr9A", "chr2A")]
+    assert not any(j.left.piled or j.right.piled for j in js)
+    # two chains over the same contig stretch on one 60 kb locus: the
+    # reference covers 0.6 of the contig span but less than half the
+    # aligned bp (copies stacked on one locus)
+    stacked = blocks[:1] + [
+        blk("c1", "chr9A", "+", 2_050_000, 2_150_000, 4_000_000, 4_060_000, union=90_000),
+        blk("c1", "chr9A", "-", 2_050_000, 2_150_000, 4_000_000, 4_060_000, union=90_000),
+    ] + blocks[3:]
+    assert all(j.left.piled or j.right.piled for j in find_junctions({"c1": stacked}))
+    assert not any(j.left.piled or j.right.piled
+                   for j in find_junctions({"c1": stacked[:2] + stacked[3:]}))
+    (end,) = find_junctions({"c1": blocks[:3]})
+    assert end.right.piled and not end.left.piled
+    j = _junction()
+    jc = idf.decide("asm", j, _units(["contradicts"] * 4), idf.IdentifyParams(), [])
+    assert (jc.call, jc.action) == ("misjoin", "break")
+    j.right.piled = True
+    jc = idf.decide("asm", j, _units(["contradicts"] * 4), idf.IdentifyParams(), [])
+    assert (jc.call, jc.action, jc.confidence) == ("misjoin", "review", "low")
+    assert "piled_side" in jc.flags
+    # a scaffold gap at the junction keeps the break
+    jc = idf.decide("asm", j, _units(["contradicts"] * 4), idf.IdentifyParams(),
+                    gaps=[(2_950_100, 2_950_200)])
+    assert (jc.call, jc.action) == ("misjoin", "break") and jc.confidence != "low"
+    assert {"piled_side", "scaffold_gap"} <= set(jc.flags)
+
+
 def test_insertion_gives_two_junctions():
     blocks = [
         blk("c1", "chr16A", "-", 0, 800_000, 5_900_000, 6_700_000),
@@ -1479,3 +1527,287 @@ def test_partner_segments_of_partners_that_are_not_reciprocal(tmp_path):
         probes=probes, seqs=seqs, work_dir=tmp_path, params=idf.IdentifyParams(),
     )
     assert got == {("asm", "y:j1"): (60_000, 68_000)}
+
+
+# ---------------------------------------------------------------------------
+# Reads with insertions or deletions relative to the contig (SA tags)
+# ---------------------------------------------------------------------------
+def _write_sa_bam(path, records, contigs=(("ctg", 200_000), ("te", 50_000))):
+    """Indexed BAM of (name, contig, start, cigar, flag, mapq, sa) records.
+
+    *cigar* is a SAM CIGAR string (hard clips allowed); *sa* the SA tag
+    value or None.  Sequences are placeholders of the right length.
+    """
+    pysam = pytest.importorskip("pysam")
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"},
+              "SQ": [{"SN": n, "LN": ln} for n, ln in contigs]}
+    tid = {n: i for i, (n, _) in enumerate(contigs)}
+    with pysam.AlignmentFile(str(path), "wb", header=header) as out:
+        for name, contig, start, cigar, flag, mapq, sa in sorted(
+                records, key=lambda x: (tid[x[1]], x[2])):
+            a = pysam.AlignedSegment()
+            a.query_name = name
+            a.flag = flag
+            a.reference_id = tid[contig]
+            a.reference_start = start
+            a.cigarstring = cigar
+            a.query_sequence = "A" * a.query_length
+            a.mapping_quality = mapq
+            if sa:
+                a.set_tag("SA", sa)
+            out.write(a)
+    pysam.index(str(path))
+    return rd.open_alignments(path)
+
+
+def _insert_reads():
+    """Reads at a 10 kb transposon insertion at ctg:100,000 that the contig lacks.
+
+    ``in*``: 8 kb | 10 kb transposon (MAPQ 1 elsewhere) | 8 kb, the two
+    contig pieces rejoining at 100,000; ``rv*`` the same on the reverse
+    strand with the primary alignment on the transposon copy; ``endl*`` /
+    ``endr*``: reads ending inside the transposon; ``thr*``: reads of an
+    allele without the insertion, through 100,000.
+    """
+    recs = []
+    for k in range(5):
+        recs += [
+            (f"in{k}", "ctg", 92_000, "8000M18000S", 0, 60,
+             "ctg,100001,+,18000S8000M,60,0;te,1001,+,8000S10000M8000S,1,0;"),
+            (f"in{k}", "ctg", 100_000, "18000H8000M", 2048, 60,
+             "ctg,92001,+,8000M18000S,60,0;te,1001,+,8000S10000M8000S,1,0;"),
+        ]
+    for k in range(2):
+        # reverse strand: CIGARs along the reference, the read starts at the right
+        recs += [
+            (f"rv{k}", "te", 1_000, "8000S10000M8000S", 16, 1,
+             "ctg,92001,-,8000M18000S,60,0;ctg,100001,-,18000S8000M,60,0;"),
+            (f"rv{k}", "ctg", 92_000, "8000M18000H", 2064, 60,
+             "te,1001,-,8000S10000M8000S,1,0;ctg,100001,-,18000S8000M,60,0;"),
+            (f"rv{k}", "ctg", 100_000, "18000H8000M", 2064, 60,
+             "te,1001,-,8000S10000M8000S,1,0;ctg,92001,-,8000M18000S,60,0;"),
+        ]
+    for k in range(5):
+        recs.append((f"endl{k}", "ctg", 92_000 + k * 100, f"{8000 - k * 100}M5000S", 0, 60,
+                     f"te,1001,+,{8000 - k * 100}S5000M,1,0;"))
+        recs.append((f"endr{k}", "ctg", 100_000, f"4000S{8000 + k * 100}M", 0, 60,
+                     f"te,6001,+,4000M{8000 + k * 100}S,0,0;"))
+    recs += [(f"thr{k}", "ctg", 95_000 + k * 100, "10000M", 0, 60, None) for k in range(2)]
+    return recs
+
+
+def test_clip_kinds_from_sa_tags(tmp_path):
+    bam = _write_sa_bam(tmp_path / "k.bam", _insert_reads() + [
+        # unique continuation on another contig, and no SA (clip unaligned)
+        ("far", "ctg", 92_000, "8000M8000S", 0, 60, "te,20001,+,8000S8000M,60,0;"),
+        ("bare", "ctg", 92_000, "8000M8000S", 0, 60, None),
+        # transposon then 6 kb that align nowhere: may be the real continuation
+        ("part", "ctg", 92_000, "8000M11000S", 0, 60, "te,1001,+,8000S5000M6000S,1,0;"),
+    ])
+    p = rd.ReadParams()
+    kinds = {}
+    for r in bam.fetch("ctg", 99_000, 101_000):
+        for right, (pos, clip) in zip((False, True), rd._clip_ends(r)):
+            if pos == 100_000 and clip >= p.min_clip:
+                kinds.setdefault(r.query_name, set()).add(rd.clip_kind(r, right, p))
+    assert kinds == {**{f"in{k}": {"insert"} for k in range(5)},
+                     **{f"rv{k}": {"insert"} for k in range(2)},
+                     **{f"end{s}{k}": {"repeat"} for s in "lr" for k in range(5)},
+                     "far": {"split"}, "bare": {"split"}, "part": {"split"}}
+
+
+def test_reads_across_an_insertion_are_not_split(tmp_path):
+    bam = _write_sa_bam(tmp_path / "i.bam", _insert_reads())
+    p = rd.ReadParams()
+    ev = rd.read_evidence(bam, "ctg", 99_000, 101_000, 99_000, 101_000, p)
+    # before: 17 clipped reads at 100,000 and 2 through, a supported break
+    assert (ev.split_reads, ev.split_pos) == (0, None)
+    assert (ev.split_insert, ev.split_repeat) == (7, 10)
+    # the 7 reads across the insertion run through, joined from their pieces
+    # (the reverse-strand ones have their primary alignment on the transposon)
+    assert ev.spanning == 9
+    assert rd.spanning_reads(bam, "ctg", 95_000, 105_000, p) == 7
+    jc = idf.decide("asm", _junction(), _units(["carries"]), idf.IdentifyParams(), [])
+    idf.apply_reads(jc, [ev], p)
+    assert "reads_mixed" not in jc.flags and "reads_span" in jc.flags
+    assert ("clipped at 100,000 but not split: 7 rejoin the contig, 10 end in repeat copies"
+            in idf._evidence_text(jc))
+
+
+def test_duplication_in_the_read_does_not_rejoin(tmp_path):
+    # the read returns 15 kb behind where it left and stops where it left (a
+    # duplication in the read followed by other sequence): it does not show
+    # what follows 100,000, so the end stays split, also when the piece runs
+    # a few hundred bp past it
+    recs = [("dup", "ctg", 92_000, "8000M20000S", 0, 60, "ctg,85001,+,8000S15000M5000S,60,0;"),
+            ("dup", "ctg", 85_000, "8000H15000M5000H", 2048, 60, "ctg,92001,+,8000M20000S,60,0;"),
+            ("slop", "ctg", 92_000, "8000M20000S", 0, 60, "ctg,85001,+,8000S15300M4700S,60,0;"),
+            # a small overlap where the pieces meet still rejoins
+            ("tsd", "ctg", 92_000, "8000M18000S", 0, 60, "ctg,99991,+,18000S8000M,60,0;"),
+            # a 5 kb tandem copy the assembly collapsed: the read returns 5 kb
+            # behind and runs on 15 kb past 100,000
+            ("tandem", "ctg", 92_000, "8000M20000S", 0, 60, "ctg,95001,+,8000S20000M,60,0;"),
+            # the same, with the read ending 500 bp past 100,000
+            ("short", "ctg", 92_000, "8000M5500S", 0, 60, "ctg,95001,+,8000S5500M,60,0;"),
+            # returns 25 kb behind, more than rejoin_max_gap
+            ("far", "ctg", 92_000, "8000M30000S", 0, 60, "ctg,75001,+,8000S30000M,60,0;")]
+    bam = _write_sa_bam(tmp_path / "u.bam", recs)
+    p = rd.ReadParams()
+    reads = {r.query_name: r for r in bam.fetch("ctg", 99_000, 100_100)
+             if r.reference_end == 100_000}
+    kinds = {n: rd.clip_kind(r, True, p) for n, r in reads.items()}
+    assert kinds == {"dup": "split", "slop": "split", "tsd": "insert", "tandem": "insert",
+                     "short": "insert", "far": "split"}
+    assert rd.joined_span(reads["tandem"], p) == (92_000, 115_000, 2)
+    assert rd.joined_span(reads["dup"], p) == (92_000, 100_000, 1)
+    # through 100,000 with 2 kb on each side: the tandem and tsd reads
+    assert rd.spanning_reads(bam, "ctg", 100_000, 100_000, p) == 2
+
+
+def test_joined_pieces_do_not_share_read_bases(tmp_path):
+    # the second piece aligns 2 kb of the read the first one already aligns:
+    # not one read through the contig; 500 bp is alignment slack
+    recs = [("ovl", "ctg", 92_000, "8000M12000S", 0, 60, "ctg,100501,+,6000S10000M4000S,60,0;"),
+            ("ok", "ctg", 92_000, "8000M12000S", 0, 60, "ctg,100501,+,7500S10000M2500S,60,0;")]
+    bam = _write_sa_bam(tmp_path / "o.bam", recs)
+    p = rd.ReadParams()
+    spans = {r.query_name: rd.joined_span(r, p) for r in bam.fetch("ctg", 99_000, 100_100)}
+    assert spans == {"ovl": (92_000, 100_000, 1), "ok": (92_000, 110_500, 2)}
+
+
+def test_pieces_count_hard_and_soft_clips_together():
+    pysam = pytest.importorskip("pysam")
+    header = pysam.AlignmentHeader.from_dict({"SQ": [{"SN": "ctg", "LN": 100_000}]})
+    a = pysam.AlignedSegment(header)
+    a.reference_id, a.reference_start, a.cigarstring = 0, 1_000, "200H300S5000M100S50H"
+    a.flag = 16
+    own, _, length = rd.read_pieces(a)
+    assert length == 5_650
+    assert (own.qstart, own.qend) == (150, 5_150)      # reverse: trailing clips come first
+    assert rd._clip_ends(a) == [(1_000, 500), (6_000, 150)]
+
+
+def test_reads_lacking_a_stretch_of_the_contig_rejoin_it(tmp_path):
+    # reads skip ctg:150,000-160,000 (a copy the contig has and the reads lack);
+    # others skip 30 kb, more than rejoin_max_gap: a stretch that may be a whole side
+    recs = []
+    for k in range(4):
+        recs += [(f"del{k}", "ctg", 140_000, "10000M8000S", 0, 60, "ctg,160001,+,10000S8000M,60,0;"),
+                 (f"del{k}", "ctg", 160_000, "10000H8000M", 2048, 60, "ctg,140001,+,10000M8000S,60,0;")]
+    for k in range(4):
+        recs += [(f"skip{k}", "ctg", 40_000, "10000M8000S", 0, 60, "ctg,80001,+,10000S8000M,60,0;"),
+                 (f"skip{k}", "ctg", 80_000, "10000H8000M", 2048, 60, "ctg,40001,+,10000M8000S,60,0;")]
+    bam = _write_sa_bam(tmp_path / "d.bam", recs)
+    p = rd.ReadParams()
+    ev = rd.read_evidence(bam, "ctg", 149_000, 161_000, 149_000, 161_000, p)
+    assert (ev.split_reads, ev.split_insert, ev.spanning) == (0, 4, 4)
+    ev = rd.read_evidence(bam, "ctg", 49_000, 51_000, 49_000, 51_000, p)
+    assert (ev.split_reads, ev.split_pos, ev.split_insert, ev.spanning) == (4, 50_000, 0, 0)
+    # junction sides are runs of at least min_side_bp: no rejoin may skip one
+    params = idf.IdentifyParams(min_side_bp=15_000)
+    assert idf.junction_read_params(params).rejoin_max_gap == 14_999
+    assert idf.junction_read_params(idf.IdentifyParams()).rejoin_max_gap == p.rejoin_max_gap
+    params.reads.rejoin_max_gap = -5
+    assert idf.junction_read_params(params).rejoin_max_gap == 0
+
+
+# ---------------------------------------------------------------------------
+# Sister contigs collinear across the junction with large insertions
+# ---------------------------------------------------------------------------
+def test_sister_carrying_the_join_across_large_insertions():
+    j = _junction()
+    # s1 holds both sides in order with 100 kb and 150 kb more sequence than
+    # the contig between them: the diagonal drifts 250 kb, more than carry_tol
+    hits = [
+        hit(2_300_000, 2_600_000, "s1", 1_000_000, 1_300_000, 9_000_000),
+        hit(2_650_000, 2_900_000, "s1", 1_450_000, 1_700_000, 9_000_000),
+        hit(3_000_000, 3_300_000, "s1", 1_950_000, 2_250_000, 9_000_000),
+    ]
+    assert sis.evaluate_unit(j, hits, "sisA", {"s1"}, P).status == "carries"
+    # without the hit between the sides, the 250 kb jump is too far to walk
+    assert sis.evaluate_unit(j, hits[::2], "sisA", {"s1"}, P).status == "nearby"
+    # the sister's insertions put the sides more than near_dist apart
+    far = [hit(2_300_000, 2_600_000, "s1", 1_000_000, 1_300_000, 9_000_000),
+           hit(2_620_000, 2_680_000, "s1", 1_490_000, 1_550_000, 9_000_000),
+           hit(2_700_000, 2_760_000, "s1", 1_750_000, 1_810_000, 9_000_000),
+           hit(2_780_000, 2_840_000, "s1", 2_010_000, 2_070_000, 9_000_000),
+           hit(2_860_000, 2_920_000, "s1", 2_270_000, 2_330_000, 9_000_000),
+           hit(2_940_000, 3_300_000, "s1", 2_540_000, 2_900_000, 9_000_000)]
+    assert sis.evaluate_unit(j, far, "sisA", {"s1"}, P).status == "carries"
+    assert sis.evaluate_unit(j, far[:1] + far[-1:], "sisA", {"s1"}, P).status == "contradicts"
+
+
+def test_sister_walk_reaching_into_the_other_flank():
+    j = _junction()
+    # the walk from the left side reaches 20 kb into the right flank; the
+    # right flank's largest hit lies 330 kb further along s1 (an insertion
+    # in the sister inside the right side)
+    hits = [
+        hit(2_300_000, 2_600_000, "s1", 1_000_000, 1_300_000, 9_000_000),
+        hit(2_600_000, 2_900_000, "s1", 1_400_000, 1_700_000, 9_000_000),
+        hit(2_900_000, 3_020_000, "s1", 1_780_000, 1_900_000, 9_000_000),
+        hit(3_030_000, 3_300_000, "s1", 2_240_000, 2_510_000, 9_000_000),
+    ]
+    assert sis.evaluate_unit(j, hits, "sisA", {"s1"}, P).status == "carries"
+    # less than min_flank_bp in the right flank: not enough to carry
+    short = hits[:2] + [hit(2_900_000, 3_005_000, "s1", 1_780_000, 1_885_000, 9_000_000)] + hits[3:]
+    assert sis.evaluate_unit(j, short, "sisA", {"s1"}, P).status == "nearby"
+    # the right flank's largest hit lies 1.6 Mb past the walk's end on s1
+    # (beyond near_dist): s1 holds the right side elsewhere, and the 20 kb in
+    # line with the walk (repeat copies) do not carry the join
+    far = hits[:3] + [hit(3_030_000, 3_300_000, "s1", 3_500_000, 3_770_000, 9_000_000)]
+    assert sis.evaluate_unit(j, far, "sisA", {"s1"}, P).status == "contradicts"
+    lanchor, ranchor = far[1], far[3]
+    assert not sis._walks_across(far, lanchor, ranchor, far[1], far[3],
+                                 (2_700_000, 3_000_000), (3_000_000, 3_300_000), P)
+
+
+def test_collinear_hit_in_the_other_flank_does_not_carry_when_another_contig_holds_it():
+    j = _junction()
+    # s1 continues 12 kb into the right flank, but s2 holds the right side
+    hits = [
+        hit(2_300_000, 2_600_000, "s1", 1_000_000, 1_300_000, 20_000_000),
+        hit(2_610_000, 2_900_000, "s1", 1_380_000, 1_670_000, 20_000_000),
+        hit(3_000_000, 3_012_000, "s1", 1_760_000, 1_772_000, 20_000_000),
+        hit(3_000_000, 3_300_000, "s2", 7_000_000, 7_300_000, 30_000_000, primary=True),
+    ]
+    ev = sis.evaluate_unit(j, hits, "sisA", {"s1", "s2"}, P)
+    assert (ev.left_contig, ev.right_contig, ev.status) == ("s1", "s2", "contradicts")
+
+
+def test_walk_follows_the_sister_in_order():
+    a = hit(2_300_000, 2_600_000, "s1", 1_000_000, 1_300_000, 9_000_000)
+    back = hit(2_650_000, 2_800_000, "s1", 1_150_000, 1_300_000, 9_000_000)   # behind on s1
+    nxt = hit(2_820_000, 3_000_000, "s1", 1_420_000, 1_600_000, 9_000_000)
+    rev = hit(2_700_000, 2_760_000, "s1", 1_350_000, 1_410_000, 9_000_000, strand="-")
+    assert sis._walk([a, back, nxt, rev], a, True, P.carry_tol, P.span_slack) == [a, nxt]
+    # walking back from nxt, the hit behind on s1 precedes it, and a does not
+    assert sis._walk([a, back, nxt, rev], nxt, False, P.carry_tol, P.span_slack) == [nxt, back]
+    # reverse strand: the sister runs backwards along the contig
+    r1 = hit(2_300_000, 2_600_000, "s1", 5_000_000, 5_300_000, 9_000_000, strand="-")
+    r2 = hit(2_700_000, 2_900_000, "s1", 4_700_000, 4_900_000, 9_000_000, strand="-")
+    assert sis._walk([r1, r2], r1, True, P.carry_tol, P.span_slack) == [r1, r2]
+    assert sis._walk([r1, r2], r2, False, P.carry_tol, P.span_slack) == [r2, r1]
+
+
+def test_ungrouped_unit_of_a_grouped_assembly(tmp_path):
+    lengths = {"chr10A": 20_000_000, "chr15A": 20_000_000}
+    # one copy of chr10A (no group); chr15A in two groups
+    s = _sister(tmp_path, "grp", [("a", "chr10A", "A", "", 19_000_000),
+                                  ("b1", "chr15A", "A", "s1", 19_000_000),
+                                  ("b2", "chr15A", "A", "s2", 19_000_000),
+                                  ("f", "chr15A", "A", "", 400_000)], lengths)
+    sides = [("chr10A", "A"), ("chr15A", "A")]
+    assert s.covers("grp", sides, 0.5)
+    # the groups still need chr10A themselves
+    assert not s.covers("grp_s1", sides, 0.5)
+    # the ungrouped contigs must hold one side
+    t = _sister(tmp_path, "frag", [("a", "chr10A", "A", "", 300_000),
+                                   ("b1", "chr15A", "A", "s1", 19_000_000),
+                                   ("c1", "chr10A", "A", "s1", 19_000_000)], lengths)
+    assert not t.covers("frag", sides, 0.5)
+    # an assembly without groups still needs both
+    u = _sister(tmp_path, "one", [("a", "chr10A", "A", "", 19_000_000)], lengths)
+    assert not u.covers("one", sides, 0.5)
+    units = idf._sister_units("asm", _junction(), {"grp": s}, {}, sis.SisterParams())
+    assert [u.unit for u in units] == ["grp"]
