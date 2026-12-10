@@ -479,3 +479,101 @@ cat(organelle_ref_ids(rl[, "ref_id"]), "\\n")
     lines = proc.stdout.splitlines()
     assert lines[0].split() == ["chrC_P", "chrM_P", "chrM"]
     assert lines[1].split() == ["chrM"]
+
+
+_MEDIAN_DEPTH_PLOTS = ["p_class_depth", "p_chrom_depth"]  # assembly report
+
+
+def test_assembly_depth_plots_use_median_depth():
+    """Per-contig depth plots map each contig's median window depth: a mean is
+    pulled up by collapsed repeats (a plastid insertion taking every plastome
+    read, a collapsed NOR), which makes assemblies that leave those sequences out
+    look deeper."""
+    text = (REPORTS_DIR / "assembly_report.tmpl.Rmd").read_text()
+    for plot in _MEDIAN_DEPTH_PLOTS:
+        m = re.search(rf"^\s*{plot}\s*<-\s*ggplot\((?P<args>[^\n]*)", text, re.MULTILINE)
+        assert m, f"{plot} not found"
+        assert re.search(r"\bx\s*=\s*depth_median\b", m.group("args")), (
+            f"{plot} does not map x = depth_median: {m.group('args')}")
+
+
+def test_comparison_depth_plot_uses_window_depths():
+    """The comparison report's Read Depth plot draws the window-depth histogram
+    of the chromosome contigs, not a density of a few per-chromosome values."""
+    text = (REPORTS_DIR / "comparison_report.tmpl.Rmd").read_text()
+    chunk = next(body for header, body in _chunks(text) if header.startswith("depth_section"))
+    assert "params$depth_hist_tsv" in chunk
+    assert "geom_density_ridges" not in chunk
+    for name in ("assembly_report.tmpl.Rmd", "comparison_report.tmpl.Rmd"):
+        assert not re.search(r"aes\(\s*x\s*=\s*depth_mean\b",
+                             (REPORTS_DIR / name).read_text()), f"{name} plots depth_mean"
+
+
+def _r_has(*packages: str) -> bool:
+    if not _r_packages_available():
+        return False
+    check = "; ".join(f"if (!requireNamespace('{p}', quietly = TRUE)) quit(status = 1)"
+                      for p in packages)
+    return subprocess.run(["Rscript", "-e", check], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
+@pytest.mark.skipif(not _r_has("ggplot2", "ggridges", "ggiraph", "colorspace"),
+                    reason="Rscript with ggplot2/ggridges/ggiraph/colorspace not available")
+def test_comparison_depth_section_runs(tmp_path):
+    """Run the comparison report's Read Depth chunks on a histogram written by
+    write_chromosome_depth_hist_tsv: the plot builds, labels the window size
+    and the overflow cutoff, and the explanation follows the plot."""
+    import gzip
+    from types import SimpleNamespace
+    sys.path.insert(0, str(REPO_DIR))
+    from dnadis.output.comparison import write_chromosome_depth_hist_tsv
+
+    results, summaries = [], []
+    for name, depth in (("asmA", 30.0), ("asmB", 45.0)):
+        bed = tmp_path / f"{name}.regions.bed.gz"
+        with gzip.open(bed, "wt") as fh:
+            for i in range(200):
+                fh.write(f"chr1\t{i * 500}\t{(i + 1) * 500}\t{depth + (i % 7) - 3}\n")
+            fh.write(f"chr2\t0\t500\t{depth * 50}\n")
+        results.append(SimpleNamespace(
+            assembly_name=name, depth_regions_bed=bed,
+            classifications=[SimpleNamespace(original_name=c, classification="chrom_assigned")
+                             for c in ("chr1", "chr2")]))
+        summary = tmp_path / f"{name}.contig_summary.tsv"
+        summary.write_text("contig\tclassification\tassigned_ref_id\tdepth_median\n"
+                           f"chr1\tchrom_assigned\t1\t{depth}\n"
+                           f"chr2\tchrom_assigned\t2\t{depth * 50}\n")
+        summaries.append(summary)
+    hist = tmp_path / "hist.tsv"
+    assert write_chromosome_depth_hist_tsv(hist, results)
+
+    text = (REPORTS_DIR / "comparison_report.tmpl.Rmd").read_text()
+    bodies = {header.split(",")[0].strip(): body for header, body in _chunks(text)}
+    section = bodies["depth_section"].replace(
+        "girafe_styled(ggobj = p_depth, height_svg = ridge_h)",
+        "invisible(ggplot2::ggplot_build(p_depth))")
+    (tmp_path / "section.R").write_text(section)
+    (tmp_path / "legend.R").write_text(bodies["depth_legend"])
+    script = f"""
+suppressMessages({{
+  source("{REPORTS_DIR / 'common.R'}")
+  pacman::p_load(ggridges, ggiraph, colorspace)
+}})
+params <- list(depth_hist_tsv = "{hist}")
+asm_names <- c("asmA", "asmB")
+all_summary_df <- dplyr::bind_rows(
+  read_dnadis_tsv("{summaries[0]}") %>% mutate(assembly = "asmA"),
+  read_dnadis_tsv("{summaries[1]}") %>% mutate(assembly = "asmB"))
+ridge_h <- 3
+source("{tmp_path / 'section.R'}")
+stopifnot(depth_plotted, p_depth$labels$x == "Read depth of 500 bp windows on chromosome contigs")
+stopifnot(all(grepl("^> [0-9]+\\\\.5x: ", stats$over_label)))
+stopifnot(min(steps$x) == 0)
+source("{tmp_path / 'legend.R'}")
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=600)
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    assert "Read depth of every 500 bp window" in proc.stdout
+    assert "the same reads" in proc.stdout

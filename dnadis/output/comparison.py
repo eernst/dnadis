@@ -6,12 +6,15 @@ comparison TSVs after all assemblies have been processed.
 """
 from __future__ import annotations
 
+import gzip
+import math
 from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from dnadis.analysis.copy_number import copy_groups as _copy_groups
 from dnadis.analysis.copy_number import n_collapsed_copies as _n_collapsed_copies
+from dnadis.utils.logging_config import get_logger
 from dnadis.utils.reference_utils import is_nuclear_chromosome
 from dnadis.models import (
     AssemblyResult,
@@ -22,6 +25,8 @@ from dnadis.models import (
     DepthStats,
     RdnaArray,
 )
+
+logger = get_logger("comparison")
 
 
 # Per-reference-chromosome assembly states (best → missing).  Mirrors the R
@@ -715,3 +720,103 @@ def write_chromosome_completeness_tsv(
                         "0" if assessed else "",
                     ]
                 fh.write("\t".join(row) + "\n")
+
+
+# Window-depth histogram of the chromosome contigs (comparison report, Read
+# Depth).  Bins cover 0 to DEPTH_HIST_CLIP x the assembly's median window depth,
+# with one overflow bin above, so collapsed repeats at hundreds or thousands of
+# times single-copy depth do not flatten the plot.  Bins are a whole number of
+# depth units wide and centered on whole depths: a long read usually spans a
+# whole 1 kb window, so window depths cluster near whole numbers, and bins of any
+# other width alternately catch one cluster or none (a sawtooth).  The width is
+# the smallest that keeps the bins at DEPTH_HIST_MAX_BINS or fewer.
+DEPTH_HIST_MAX_BINS = 300
+DEPTH_HIST_CLIP = 3.0
+
+
+def _weighted_median(bp_by_value: Dict[float, int]) -> float:
+    """Median of values weighted by their bp: {value: bp}."""
+    total = sum(bp_by_value.values())
+    if total <= 0:
+        return 0.0
+    half, acc = total / 2, 0
+    ordered = sorted(bp_by_value)
+    for value in ordered:
+        acc += bp_by_value[value]
+        if acc >= half:
+            return value
+    return ordered[-1]
+
+
+def chromosome_window_depths(regions_bed: Path, contigs: set) -> Tuple[Dict[float, int], int]:
+    """Window bp per depth value over the mosdepth windows on the given
+    contigs, and the window size (the most common window length).
+
+    Depths are summed per value rather than kept per window: mosdepth writes
+    two decimals, so there are few distinct values even for a large genome.
+    """
+    bp_by_depth: Dict[float, int] = defaultdict(int)
+    n_by_len: Dict[int, int] = defaultdict(int)
+    with gzip.open(regions_bed, "rt") as fh:
+        for line in fh:
+            f = line.split("\t")
+            if len(f) < 4 or f[0] not in contigs:
+                continue
+            bp = int(f[2]) - int(f[1])
+            if bp > 0:
+                bp_by_depth[float(f[3])] += bp
+                n_by_len[bp] += 1
+    window = max(n_by_len, key=n_by_len.get) if n_by_len else 0
+    return dict(bp_by_depth), window
+
+
+def write_chromosome_depth_hist_tsv(path: Path, results: List[AssemblyResult]) -> bool:
+    """Write the read depth of every window on each assembly's chromosome contigs
+    (``chrom_assigned``) as a histogram, one block of rows per assembly.
+
+    Columns: assembly, depth_lo, depth_hi (``Inf`` for the overflow bin), bp (window
+    bp in the bin), median_depth (bp-weighted median window depth of the
+    assembly's chromosome contigs; its single-copy depth where most of them are
+    assembled once), window_bp (the mosdepth window size).  Bins are centered on
+    whole depths (0, w, 2w, ...; the first starts at 0, as depths do), w the
+    smallest whole width that keeps them at DEPTH_HIST_MAX_BINS or fewer up to
+    DEPTH_HIST_CLIP x median_depth.  Assemblies with read depth that cannot be
+    plotted are logged and left out.  Returns False when no assembly has
+    window depths; the file is then removed if an earlier run left one.
+    """
+    rows: List[str] = []
+    for r in results:
+        bed = getattr(r, "depth_regions_bed", None)
+        if bed is None:
+            continue
+        if not Path(bed).exists():
+            logger.warning(f"{r.assembly_name}: depth windows not found ({bed}); "
+                           "left out of the Read Depth plot")
+            continue
+        chroms = {c.original_name for c in r.classifications
+                  if c.classification == "chrom_assigned"}
+        bp_by_depth, window = (chromosome_window_depths(Path(bed), chroms)
+                               if chroms else ({}, 0))
+        median = _weighted_median(bp_by_depth)
+        if median <= 0:
+            logger.warning(f"{r.assembly_name}: "
+                           + ("no chromosome contigs" if not chroms else
+                              "median read depth of its chromosome contigs is 0")
+                           + "; left out of the Read Depth plot")
+            continue
+        width = max(1, math.ceil(DEPTH_HIST_CLIP * median / DEPTH_HIST_MAX_BINS))
+        n = max(1, round(DEPTH_HIST_CLIP * median / width))   # bins centered on 0, w, ..., n*w
+        bins = [0] * (n + 2)                                  # + overflow
+        for depth, bp in bp_by_depth.items():
+            bins[min(int((depth + width / 2) // width), n + 1)] += bp
+        for i, bp in enumerate(bins):
+            lo = max(0.0, (i - 0.5) * width)
+            hi = "Inf" if i == n + 1 else f"{(i + 0.5) * width:.4f}"
+            rows.append(f"{r.assembly_name}\t{lo:.4f}\t{hi}\t{bp}\t{median:.4f}\t{window}")
+    if not rows:
+        path.unlink(missing_ok=True)
+        return False
+    with path.open("w") as fh:
+        fh.write("assembly\tdepth_lo\tdepth_hi\tbp\tmedian_depth\twindow_bp\n")
+        fh.write("\n".join(rows) + "\n")
+    return True

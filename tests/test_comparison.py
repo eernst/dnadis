@@ -962,3 +962,109 @@ class TestCollapsedCopies:
         got = dict(zip(header, row))
         assert got["collapsed_bp"] == "" and got["single_copy_depth"] == ""
         assert got["n_chr_collapsed"] == ""
+
+
+# ---------------------------------------------------------------------------
+# Chromosome window-depth histogram (comparison report, Read Depth)
+# ---------------------------------------------------------------------------
+
+def _depth_result(tmp_path, name, windows, classes):
+    """Minimal stand-in for AssemblyResult: classifications plus a mosdepth
+    regions.bed.gz written from (contig, start, end, depth) windows."""
+    import gzip
+    from types import SimpleNamespace
+    bed = tmp_path / f"{name}.regions.bed.gz"
+    with gzip.open(bed, "wt") as fh:
+        for contig, start, end, depth in windows:
+            fh.write(f"{contig}\t{start}\t{end}\t{depth}\n")
+    clfs = [SimpleNamespace(original_name=c, classification=k) for c, k in classes.items()]
+    return SimpleNamespace(assembly_name=name, classifications=clfs, depth_regions_bed=bed)
+
+
+def _read_hist(path):
+    import csv
+    return list(csv.DictReader(path.open(), delimiter="\t"))
+
+
+def test_depth_hist_bins_chromosome_windows_by_bp(tmp_path):
+    from dnadis.output.comparison import write_chromosome_depth_hist_tsv
+    # chr1: 8 windows at 30x, one short end window at 10.3x, one collapsed
+    # window at 5000x; the plastome contig and debris are left out.
+    windows = [("chr1", i * 1000, (i + 1) * 1000, 30.0) for i in range(8)]
+    windows += [("chr1", 8000, 8100, 10.3), ("chr1", 8100, 9100, 5000.0),
+                ("ptg_chrC", 0, 1000, 9000.0), ("debris", 0, 1000, 1.0)]
+    r = _depth_result(tmp_path, "asm", windows,
+                      {"chr1": "chrom_assigned", "ptg_chrC": "organelle_complete",
+                       "debris": "chrom_debris"})
+    out = tmp_path / "hist.tsv"
+    assert write_chromosome_depth_hist_tsv(out, [r])
+    rows = _read_hist(out)
+    # width 1 (3 x 30 = 90 bins fit under the cap): bins centered on 0..90, + overflow
+    assert len(rows) == 92
+    assert {float(x["median_depth"]) for x in rows} == {30.0}
+    assert sum(int(x["bp"]) for x in rows) == 9100           # chr1 only
+    assert float(rows[0]["depth_lo"]) == 0.0
+    assert (float(rows[30]["depth_lo"]), float(rows[30]["depth_hi"])) == (29.5, 30.5)
+    assert int(rows[30]["bp"]) == 8000
+    assert int(rows[10]["bp"]) == 100                        # weighted by bp
+    over = rows[-1]
+    assert over["depth_hi"] == "Inf" and float(over["depth_lo"]) == 90.5
+    assert int(over["bp"]) == 1000                           # the 5000x window
+
+
+def test_depth_hist_widens_bins_at_high_depth(tmp_path):
+    from dnadis.output.comparison import DEPTH_HIST_MAX_BINS, write_chromosome_depth_hist_tsv
+    r = _depth_result(tmp_path, "asm", [("chr1", 0, 1000, 250.0)], {"chr1": "chrom_assigned"})
+    out = tmp_path / "hist.tsv"
+    assert write_chromosome_depth_hist_tsv(out, [r])
+    rows = _read_hist(out)
+    widths = {float(x["depth_hi"]) - float(x["depth_lo"]) for x in rows[1:-1]}
+    assert widths == {3.0}                                   # 750 / 300 -> 3
+    assert len(rows) - 1 <= DEPTH_HIST_MAX_BINS + 1
+
+
+def test_depth_hist_skips_assemblies_without_depth(tmp_path):
+    from types import SimpleNamespace
+    from dnadis.output.comparison import write_chromosome_depth_hist_tsv
+    no_reads = SimpleNamespace(assembly_name="noreads", depth_regions_bed=None,
+                               classifications=[SimpleNamespace(original_name="chr1",
+                                                                classification="chrom_assigned")])
+    out = tmp_path / "hist.tsv"
+    assert not write_chromosome_depth_hist_tsv(out, [no_reads])
+    assert not out.exists()
+    with_reads = _depth_result(tmp_path, "asm", [("chr1", 0, 1000, 20.0)],
+                               {"chr1": "chrom_assigned"})
+    assert write_chromosome_depth_hist_tsv(out, [no_reads, with_reads])
+    assert {x["assembly"] for x in _read_hist(out)} == {"asm"}
+
+
+def test_weighted_median_uses_window_lengths():
+    from dnadis.output.comparison import _weighted_median
+    assert _weighted_median({10.0: 100, 36.0: 1000}) == 36.0
+    assert _weighted_median({5.0: 3, 1.0: 1, 9.0: 1}) == 5.0
+    assert _weighted_median({}) == 0.0
+
+
+def test_depth_hist_records_window_size(tmp_path):
+    from dnadis.output.comparison import write_chromosome_depth_hist_tsv
+    windows = [("chr1", i * 500, (i + 1) * 500, 20.0) for i in range(5)] + [("chr1", 2500, 2600, 20.0)]
+    r = _depth_result(tmp_path, "asm", windows, {"chr1": "chrom_assigned"})
+    out = tmp_path / "hist.tsv"
+    assert write_chromosome_depth_hist_tsv(out, [r])
+    assert {x["window_bp"] for x in _read_hist(out)} == {"500"}   # the short end window aside
+
+
+def test_depth_hist_removes_stale_file_and_warns(tmp_path, caplog):
+    import logging
+    from types import SimpleNamespace
+    from dnadis.output.comparison import write_chromosome_depth_hist_tsv
+    out = tmp_path / "hist.tsv"
+    out.write_text("left by an earlier run\n")
+    no_chroms = _depth_result(tmp_path, "nochr", [("ctg1", 0, 1000, 20.0)], {"ctg1": "chrom_debris"})
+    zero = _depth_result(tmp_path, "zero", [("chr1", 0, 1000, 0.0)], {"chr1": "chrom_assigned"})
+    no_reads = SimpleNamespace(assembly_name="noreads", depth_regions_bed=None, classifications=[])
+    with caplog.at_level(logging.WARNING):
+        assert not write_chromosome_depth_hist_tsv(out, [no_chroms, zero, no_reads])
+    assert not out.exists()
+    text = caplog.text
+    assert "nochr" in text and "zero" in text and "noreads" not in text

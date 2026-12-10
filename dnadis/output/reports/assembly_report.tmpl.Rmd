@@ -125,7 +125,10 @@ rearr_df <- if (has_rearrangements) {
 } else NULL
 has_rearrangements <- !is.null(rearr_df)
 
-has_depth <- "depth_mean" %in% names(summary_df) && !all(is.na(summary_df$depth_mean))
+# The depth plots read depth_median; tables and tooltips also show depth_mean.
+# Both columns are always written (empty without reads).
+require_columns(summary_df, c("depth_mean", "depth_median"), "contig_summary.tsv")
+has_depth <- !all(is.na(summary_df$depth_median))
 # Amplification view: available when relative depth (depth_ratio) was computed.
 if ("depth_ratio" %in% names(summary_df)) {
   summary_df$depth_ratio <- suppressWarnings(as.numeric(summary_df$depth_ratio))
@@ -1767,8 +1770,12 @@ depth_classification_colors <- c(
   "unplaced"           = oi[8]
 )
 
+# Plots use each contig's median window depth: a mean is pulled up by collapsed
+# repeats (an rDNA array, a plastid insertion that takes every plastome read
+# when the assembly has no plastome contig) and so favors assemblies that
+# leave those sequences out.
 df_depth <- summary_df %>%
-  filter(!is.na(depth_mean)) %>%
+  filter(!is.na(depth_median)) %>%
   mutate(
     display_class = case_when(
       contig == "chrC" ~ "chrC",
@@ -1788,14 +1795,14 @@ df_depth_tt <- df_depth %>%
   mutate(tooltip = paste0(
     "Contig: ", contig, "\nClassification: ", display_class,
     "\nLength: ", sprintf("%.2f", length_mb), " Mbp",
-    "\nMean depth: ", sprintf("%.1f", depth_mean), "x",
     "\nMedian depth: ", sprintf("%.1f", depth_median), "x",
+    "\nMean depth: ", sprintf("%.1f", depth_mean), "x",
     if ("depth_ratio" %in% names(.)) paste0("\nRelative depth: ",
        ifelse(is.na(depth_ratio), "NA", sprintf("%.2fx", depth_ratio))) else "",
     "\nBreadth 1x: ", sprintf("%.1f%%", depth_breadth_1x * 100),
     "\nBreadth 10x: ", sprintf("%.1f%%", depth_breadth_10x * 100)))
 
-p_class_depth <- ggplot(df_depth_tt, aes(x = depth_mean, y = display_class, fill = display_class)) +
+p_class_depth <- ggplot(df_depth_tt, aes(x = depth_median, y = display_class, fill = display_class)) +
   geom_violin(alpha = 0.5, scale = "width", width = 0.7) +
   geom_boxplot(alpha = 0.7, outlier.shape = NA, width = 0.3) +
   ggiraph::geom_point_interactive(
@@ -1810,7 +1817,7 @@ p_class_depth <- ggplot(df_depth_tt, aes(x = depth_mean, y = display_class, fill
         axis.text.y = element_text(size = base_font_pt - 1),
         panel.grid.major.x = element_line(color = "grey90", linewidth = 0.3)) +
   labs(title = paste0("Read depth by classification (", params$plot_suffix, ")"),
-       x = "Mean read depth", y = NULL)
+       x = "Median read depth", y = NULL)
 
 # Chromosome depth bars
 df_chrom_depth <- df_depth %>%
@@ -1834,9 +1841,10 @@ if (nrow(df_chrom_depth) > 0) {
       coalesce(if (has_subgenomes) lone_sg_group(assigned_ref_id) else NA_character_, "NA")),
       tooltip = paste0("Contig: ", contig, "\nChromosome: ", chrom_label,
         "\nLength: ", sprintf("%.2f", length_mb), " Mbp",
+        "\nMedian depth: ", sprintf("%.1f", depth_median), "x",
         "\nMean depth: ", sprintf("%.1f", depth_mean), "x"))
 
-  p_chrom_depth <- ggplot(df_chrom_depth, aes(x = depth_mean, y = plot_order)) +
+  p_chrom_depth <- ggplot(df_chrom_depth, aes(x = depth_median, y = plot_order)) +
     ggiraph::geom_col_interactive(
       aes(fill = fill_category, tooltip = tooltip),
       width = 0.8, alpha = 0.85, orientation = "y") +
@@ -1851,7 +1859,7 @@ if (nrow(df_chrom_depth) > 0) {
           axis.text.y = element_text(size = base_font_pt - 1),
           panel.grid.major.x = element_line(color = "grey90", linewidth = 0.3),
           legend.position = "top") +
-    labs(title = "Chromosome contig depth", x = "Mean depth", y = "Chromosome")
+    labs(title = "Chromosome contig depth", x = "Median depth", y = "Chromosome")
   p_chrom_depth <- apply_legend_theme(p_chrom_depth, text_pt = 6, key_pt = 6, tight = TRUE) +
     theme(legend.margin = margin(1, 1, 1, 1))
 } else {
@@ -1898,14 +1906,15 @@ cat('\n## Depth Summary by Category\n')
 ```
 
 ```{r depth_table, eval=has_depth}
+# Ordered by, and CV from, contig median depths, as in the plots above.
 depth_by_cat <- summary_df %>%
-  filter(!is.na(depth_mean)) %>%
+  filter(!is.na(depth_median)) %>%
   group_by(classification) %>%
   summarise(
     n = n(), mean_depth = mean(depth_mean, na.rm = TRUE),
     median_depth = median(depth_median, na.rm = TRUE),
-    depth_cv = if (mean(depth_mean, na.rm = TRUE) > 0)
-                 sd(depth_mean, na.rm = TRUE) / mean(depth_mean, na.rm = TRUE)
+    depth_cv = if (mean(depth_median, na.rm = TRUE) > 0)
+                 sd(depth_median, na.rm = TRUE) / mean(depth_median, na.rm = TRUE)
                else NA_real_,
     breadth_1x = if ("depth_breadth_1x" %in% names(.)) mean(depth_breadth_1x, na.rm = TRUE) * 100 else NA_real_,
     breadth_10x = if ("depth_breadth_10x" %in% names(.)) mean(depth_breadth_10x, na.rm = TRUE) * 100 else NA_real_,
@@ -1918,7 +1927,7 @@ depth_by_cat <- summary_df %>%
              ';border-radius:2px;margin-right:4px;"></span>')
     }, classification),
     label = paste0(color_swatch, classification_labels[classification])
-  ) %>% arrange(desc(mean_depth))
+  ) %>% arrange(desc(median_depth))
 
 sel <- c("label", "n", "mean_depth", "median_depth", "depth_cv")
 labels <- list(label = "Category", n = "Contigs", mean_depth = "Mean Depth",
