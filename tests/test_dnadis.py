@@ -290,6 +290,37 @@ def test_parse_paf_chain_evidence_for_subgenome_assignment(tmp_path):
     assert ev.qr_gc_ident is None
 
 
+def test_macro_block_rows_carry_alignment_block_intervals(tmp_path):
+    """Each macro-block row ends with the merged reference and query
+    intervals of its chain's blocks, after the 19 TSV columns: the
+    chain's reference range (ref_start/ref_end) covers the gap between
+    two hits as well."""
+    paf_path = tmp_path / "blocks.paf"
+    paf_path.write_text(
+        "contigA\t1000\t0\t200\t+\tchr1A\t5000\t1000\t1200\t180\t200\t60\ttp:A:P\n"
+        "contigA\t1000\t300\t500\t+\tchr1A\t5000\t1250\t1450\t180\t200\t60\ttp:A:P\n"
+    )
+    ev = dnadis.parse_paf_chain_evidence_and_segments(
+        paf_gz_path=paf_path,
+        contig_lengths={"contigA": 1000},
+        assign_minlen=100,
+        assign_minmapq=20,
+        assign_tp="P",
+        chain_q_gap=200,
+        chain_r_gap=500,
+        chain_diag_slop=100,
+        assign_min_ident=0.8,
+        assign_chain_topk=1,
+        assign_chain_score="matches",
+        assign_chain_min_bp=100,
+        assign_ref_score="topk",
+    )
+    [row] = ev.macro_block_rows
+    assert row[17:19] == (1000, 1450)
+    assert row[19] == ((1000, 1200), (1250, 1450))
+    assert row[20] == ((0, 200), (300, 500))
+
+
 def test_parse_paf_chain_evidence_gap_compressed_identity(tmp_path):
     """qr_gc_ident is 1 - de, weighted by aligned query bp, per (contig, ref)."""
     paf_path = tmp_path / "de.paf"

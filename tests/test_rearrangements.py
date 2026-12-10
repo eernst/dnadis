@@ -37,8 +37,12 @@ def _macro_row(
     identity: float = 0.99,
     ref_start: int = 0,
     ref_end: int = 0,
+    ref_ivs: list | None = None,
+    query_ivs: list | None = None,
 ) -> tuple:
-    """Build a 19-field macro_block tuple matching chain_parsing's output."""
+    """Build a 19-field macro_block tuple matching chain_parsing's output;
+    21 fields with the merged alignment-block intervals (``ref_ivs`` and
+    ``query_ivs``) that chain parsing appends."""
     qspan_bp = qend - qstart
     if matches is None:
         matches = union_bp
@@ -64,7 +68,7 @@ def _macro_row(
         gene_count,
         ref_start,
         ref_end,
-    )
+    ) + ((tuple(ref_ivs), tuple(query_ivs)) if ref_ivs is not None else ())
 
 
 # ---------------------------------------------------------------------------
@@ -1690,3 +1694,96 @@ def test_megabase_run_over_a_short_reference_repeat_is_not_called():
                                ref_start=3_614_916, ref_end=3_626_546))
     rows += _repeat_partner_rows(2_000_000)
     assert _ctgA_chrB(_run(rows)) == []
+
+
+# ---------------------------------------------------------------------------
+# Reference-span gate on alignment blocks rather than chain ranges
+# ---------------------------------------------------------------------------
+
+def _copies_chain_row(ref_hits: list, *, contig: str = "ctgA",
+                      ref_id: str = "chrB", qstart: int = 50_000_000,
+                      copy_bp: int = 20_000, gap: int = 30_000) -> tuple:
+    """One chain of copies, ``copy_bp`` each, ``gap`` apart on the query,
+    the i-th aligned at reference position ``ref_hits[i]``."""
+    query_ivs = [(qstart + i * (copy_bp + gap), qstart + i * (copy_bp + gap) + copy_bp)
+                 for i in range(len(ref_hits))]
+    ref_ivs = sorted({(r, r + copy_bp) for r in ref_hits})
+    return _macro_row(contig, _LONG, ref_id, qstart=query_ivs[0][0],
+                      qend=query_ivs[-1][1], chain_id=10,
+                      union_bp=copy_bp * len(ref_hits),
+                      n_segments=len(ref_hits), gene_count=0,
+                      ref_start=min(ref_hits), ref_end=max(ref_hits) + copy_bp,
+                      ref_ivs=ref_ivs, query_ivs=query_ivs)
+
+
+def test_chain_of_copies_with_one_distant_hit_is_not_called():
+    """Five copies aligned to the same 20 kb of chrB and one aligned 3 Mb
+    away, chained into one block: the chain's reference range is 3 Mb,
+    the reference it aligns to is 40 kb against 120 kb of query."""
+    row = _copies_chain_row([1_000_000] * 5 + [4_000_000])
+    rows = _on_target_outside((row[7], row[8])) + [row]
+    rows += _repeat_partner_rows(2_000_000)
+    assert _ctgA_chrB(_run(rows)) == []
+
+
+def test_sparsely_aligned_single_copy_segment_is_called():
+    """A divergent segment aligned over a third of its query span: its
+    blocks align as much reference as query, whatever the gaps."""
+    row = _copies_chain_row([1_000_000 + i * 50_000 for i in range(6)])
+    rows = _on_target_outside((row[7], row[8])) + [row]
+    rows += _repeat_partner_rows(2_000_000)
+    calls = _ctgA_chrB(_run(rows))
+    assert [c.rearrangement_type for c in calls] == ["reciprocal_translocation"]
+
+
+def test_segment_duplicated_after_the_move_is_called():
+    """Two copies of a 60 kb segment, each over the same reference: the
+    gate sits at 0.5, which a duplication reaches."""
+    hits = [1_000_000 + i * 20_000 for i in range(3)] * 2
+    row = _copies_chain_row(hits)
+    rows = _on_target_outside((row[7], row[8])) + [row]
+    rows += _repeat_partner_rows(2_000_000)
+    assert len(_ctgA_chrB(_run(rows))) == 1
+
+
+def test_homeolog_double_alignment_does_not_double_the_reference_span():
+    """Protein mode: a stretch whose genes align to both chr7A and chr7B,
+    each over 40 kb of reference against 120 kb of query, is one run
+    (homeologs share a key) and is not called: the reference counted is
+    the run partner's, not both homeologs'."""
+    rows = [
+        _macro_row("ctg1", 30_000_000, "chr5A", qstart=0, qend=30_000_000,
+                   union_bp=8_000_000, n_segments=1400, gene_count=1400),
+    ]
+    for ref_id in ("chr7A", "chr7B"):
+        row = _copies_chain_row([1_000_000] * 5 + [4_000_000], contig="ctg1",
+                                ref_id=ref_id, qstart=10_000_000)
+        row = row[:1] + (30_000_000,) + row[2:15] + (6, 6) + row[17:]
+        rows.append(row)
+    calls = detect_rearrangements(
+        macro_block_rows=rows,
+        best_ref={"ctg1": "chr5A"},
+        ref_lengths={"chr5A": 30_000_000, "chr7A": 30_000_000,
+                     "chr7B": 30_000_000},
+        query_lengths={"ctg1": 30_000_000},
+        synteny_mode="protein",
+    )
+    assert [c for c in calls if c.contig == "ctg1"] == []
+
+
+def test_sparse_partner_run_is_not_reciprocal_evidence():
+    """ctgB's run to chrA spans 60 kb but aligns 6 kb, under the aligned
+    content gate: it is not called, so it does not make ctgA's
+    translocation reciprocal."""
+    rows = _repeat_copy_rows(ref_span=300_000)
+    rows += [
+        _macro_row("ctgB", 150_000_000, "chrB", qstart=0, qend=150_000_000,
+                   union_bp=150_000_000, n_segments=1, gene_count=0,
+                   ref_start=0, ref_end=150_000_000),
+        _macro_row("ctgB", 150_000_000, "chrA", qstart=70_000_000,
+                   qend=70_060_000, chain_id=2, union_bp=6_000,
+                   n_segments=3, gene_count=0,
+                   ref_start=5_000_000, ref_end=5_060_000),
+    ]
+    calls = _ctgA_chrB(_run(rows))
+    assert [c.rearrangement_type for c in calls] == ["translocation"]
