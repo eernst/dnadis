@@ -149,7 +149,7 @@ chromosome names compare without regard to case (dnadis writes TAIR10's
 ## Baseline
 
 dnadis with the reference-span gate (#106, 2026-12-09; the same calls
-with it measured on alignment blocks as well, #PRNUM), `run_dnadis.sh
+with it measured on alignment blocks as well, #108), `run_dnadis.sh
 --cluster`, all six queries in one run (8.5 min wall clock from scratch on
 159e491; the reruns reused its alignments):
 
