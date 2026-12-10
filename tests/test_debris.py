@@ -1,6 +1,7 @@
 """Coverage and identity of the chromosome debris gate."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -156,3 +157,56 @@ def test_reference_homology_alignment_reused_until_inputs_change(tmp_path, monke
     debris, unclassified, _ = run({"a"})
     assert debris == {"a"} and not unclassified
     assert calls[-1] == ["a"]
+
+
+def test_reference_homology_current_paf_read_without_minimap2(tmp_path, monkeypatch):
+    import dnadis.classification.classifier as clf
+
+    fasta = tmp_path / "asm.fa"
+    fasta.write_text(">a\n" + "C" * 50 + "\n")
+    ref = tmp_path / "ref.fa"
+    ref.write_text(">chr1\n" + "A" * 100 + "\n")
+    calls = []
+
+    def fake_minimap2(ref, qry, paf_out, **kw):
+        calls.append(kw)
+        paf_out.write_text("a\t50\t0\t50\t+\tchr1\t100\t0\t50\t50\t50\t60\n")
+        return True
+
+    monkeypatch.setattr(clf, "get_minimap2_exe", lambda: "minimap2")
+    monkeypatch.setattr(clf, "run_minimap2", fake_minimap2)
+    work = tmp_path / "debris"
+
+    def run():
+        return clf.classify_debris_and_unclassified(
+            remaining_contigs={"a"}, query_fasta=fasta, query_lengths={"a": 50},
+            ref_fasta=ref, chrs_fasta=None, qr_gene_count={}, work_dir=work,
+            threads=1, min_coverage=0.5, min_protein_hits=2)
+
+    assert run()[0] == {"a"}
+    assert calls[0]["preset"] == "asm20" and calls[0]["extra_args"] == ["-c"]
+    record = (work / "debris_vs_ref.paf.inputs").read_text()
+    assert '"preset": "asm20"' in record and "query_mtime_ns" in record
+    # A current alignment is read without minimap2 on PATH.
+    monkeypatch.setattr(clf, "get_minimap2_exe", lambda: None)
+    assert run()[0] == {"a"}
+    assert len(calls) == 1
+    # An in-place edit of the same size (polishing) makes the alignment stale.
+    monkeypatch.setattr(clf, "get_minimap2_exe", lambda: "minimap2")
+    st = fasta.stat()
+    fasta.write_text(">a\n" + "G" * 50 + "\n")
+    os.utime(fasta, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    assert run()[0] == {"a"}
+    assert len(calls) == 2
+
+
+def test_debris_inputs_record_tracks_in_place_edits(tmp_path):
+    from dnadis.detection.debris import _inputs_record
+
+    fasta = tmp_path / "asm.fa"
+    fasta.write_text(">a\nACGT\n")
+    before = _inputs_record(fasta, {"chr"}, {"a"})
+    st = fasta.stat()
+    fasta.write_text(">a\nTGCA\n")
+    os.utime(fasta, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    assert _inputs_record(fasta, {"chr"}, {"a"}) != before

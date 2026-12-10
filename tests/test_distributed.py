@@ -512,6 +512,20 @@ class TestEstimateReferenceHomologyResources:
         assert large.time_minutes > small.time_minutes
         assert large.memory_gb >= small.memory_gb
 
+    def test_time_grows_with_reference(self, tmp_path):
+        from dnadis.utils.resource_estimation import estimate_reference_homology_resources
+
+        small_ref = tmp_path / "small.fa"
+        small_ref.write_bytes(b"x" * 2_000_000)
+        large_ref = tmp_path / "large.fa"
+        with large_ref.open("wb") as fh:
+            fh.truncate(3_000_000_000)  # sparse
+        cfg = ClusterConfig(max_time_minutes=10_000, max_mem_gb=1_000)
+        query_bp = 100_000_000
+        small = estimate_reference_homology_resources(small_ref, query_bp, cfg)
+        large = estimate_reference_homology_resources(large_ref, query_bp, cfg)
+        assert large.time_minutes > small.time_minutes
+
 
 class TestEstimateCobiontResources:
     def test_with_index(self, tmp_path):

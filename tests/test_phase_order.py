@@ -141,3 +141,27 @@ def test_raise_if_failed_waits_for_nothing():
 
     with pytest.raises(ValueError, match="bad reads file"):
         cli._raise_if_failed(Failed())
+
+
+def test_reference_homology_aligns_only_contigs_without_a_synteny_assignment():
+    contigs = {"chrom": 1, "frag": 1, "unassigned": 1, "small": 1, "organelle": 1}
+    best_ref = {"chrom": "chr1", "frag": "chr2", "unassigned": "", "small": ""}
+    already = {"chrom", "organelle"}
+    # chrom_unassigned contigs (long, best_ref "") stay in; fragments with a
+    # best_ref and contigs classified in earlier phases are left out.
+    assert cli._reference_homology_contigs(contigs, already, best_ref) == {
+        "unassigned", "small"}
+
+
+def test_failed_reference_homology_job_leaves_contigs_without_evidence(caplog):
+    class Killed:
+        def result(self):
+            raise RuntimeError("job exceeded its time limit")
+
+    class Finished:
+        def result(self):
+            return {"a"}, {"b"}, {"a": "hit"}
+
+    assert cli._collect_reference_homology(Killed()) == (set(), set(), {})
+    assert "time limit" in caplog.text
+    assert cli._collect_reference_homology(Finished()) == ({"a"}, {"b"}, {"a": "hit"})

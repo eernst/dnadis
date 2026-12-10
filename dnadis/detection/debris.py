@@ -129,6 +129,7 @@ def _inputs_record(
     return json.dumps({
         "query": str(query_fasta.resolve()),
         "query_size": st.st_size,
+        "query_mtime_ns": st.st_mtime_ns,
         "contigs_sha256": h.hexdigest(),
     }, sort_keys=True) + "\n"
 
