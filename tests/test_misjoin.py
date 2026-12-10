@@ -1676,6 +1676,14 @@ def test_sister_walk_reaching_into_the_other_flank():
     # less than min_flank_bp in the right flank: not enough to carry
     short = hits[:2] + [hit(2_900_000, 3_005_000, "s1", 1_780_000, 1_885_000, 9_000_000)] + hits[3:]
     assert sis.evaluate_unit(j, short, "sisA", {"s1"}, P).status == "nearby"
+    # the right flank's largest hit lies 1.6 Mb past the walk's end on s1
+    # (beyond near_dist): s1 holds the right side elsewhere, and the 20 kb in
+    # line with the walk (repeat copies) do not carry the join
+    far = hits[:3] + [hit(3_030_000, 3_300_000, "s1", 3_500_000, 3_770_000, 9_000_000)]
+    assert sis.evaluate_unit(j, far, "sisA", {"s1"}, P).status == "contradicts"
+    lanchor, ranchor = far[1], far[3]
+    assert not sis._walks_across(far, lanchor, ranchor, far[1], far[3],
+                                 (2_700_000, 3_000_000), (3_000_000, 3_300_000), P)
 
 
 def test_collinear_hit_in_the_other_flank_does_not_carry_when_another_contig_holds_it():

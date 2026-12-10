@@ -21,7 +21,11 @@ flank is followed along the junction contig as a chain of collinear hits
     diagonal: a sister with insertions of up to ``carry_tol`` relative to
     the contig (transposon-rich stretches between the two sides) carries the
     join when that walk from one side's anchor reaches the other side's
-    anchor or ``min_flank_bp`` of the other flank.
+    anchor, or covers ``min_flank_bp`` of the other flank and ends within
+    ``near_dist`` (on the sister) of the other side's chain: a sister whose
+    main alignment of the other flank lies further away holds that flank
+    elsewhere, and a few repeat copies in line with the walk do not carry
+    the join.
 ``nearby``
     Both flanks lie on one sister contig within ``near_dist`` of each other,
     but not collinear (an inversion or rearrangement near the join): the two
@@ -810,16 +814,26 @@ def _chain_identity(chain: List[Hit]) -> float:
 
 
 def _walks_across(
-    hits: List[Hit], lanchor: Hit, ranchor: Hit,
+    hits: List[Hit], lanchor: Hit, ranchor: Hit, lend: Hit, rstart: Hit,
     left: Tuple[int, int], right: Tuple[int, int], p: SisterParams,
 ) -> bool:
     """A walk (``_walk``) from one side's anchor reaches the other side's
-    anchor or ``min_flank_bp`` of the other side's flank."""
+    anchor, or covers ``min_flank_bp`` of the other side's flank and ends
+    within ``near_dist`` on the sister of the other side's chain (*lend*:
+    the left chain's last hit, *rstart*: the right chain's first)."""
     lwalk = _walk(hits, lanchor, True, p.carry_tol, p.span_slack)
-    if ranchor in lwalk or _flank_bp(lwalk, *right) >= p.min_flank_bp:
+    if ranchor in lwalk:
+        return True
+    end = max(lwalk, key=lambda h: (h.rend, h.rstart))
+    if _flank_bp(lwalk, *right) >= p.min_flank_bp and \
+            abs(end.sister_at_right() - rstart.sister_at_left()) <= p.near_dist:
         return True
     rwalk = _walk(hits, ranchor, False, p.carry_tol, p.span_slack)
-    return lanchor in rwalk or _flank_bp(rwalk, *left) >= p.min_flank_bp
+    if lanchor in rwalk:
+        return True
+    start = min(rwalk, key=lambda h: (h.rstart, h.rend))
+    return _flank_bp(rwalk, *left) >= p.min_flank_bp and \
+        abs(lend.sister_at_right() - start.sister_at_left()) <= p.near_dist
 
 
 def evaluate_unit(
@@ -859,7 +873,7 @@ def evaluate_unit(
         connected = ranchor in lchain or lanchor in rchain
         collinear = lanchor.strand == ranchor.strand and (
             connected or abs(lend.diag() - rstart.diag()) <= p.carry_tol
-            or _walks_across(use, lanchor, ranchor, (l0, l1), (r0, r1), p))
+            or _walks_across(use, lanchor, ranchor, lend, rstart, (l0, l1), (r0, r1), p))
         near = abs(lend.sister_at_right() - rstart.sister_at_left()) <= p.near_dist
         if same_geno and (collinear or near):
             ev.status = "carries_same_genotype"
