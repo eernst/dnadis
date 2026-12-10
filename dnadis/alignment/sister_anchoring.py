@@ -141,6 +141,18 @@ def _float_or_none(value: Optional[str]) -> Optional[float]:
         return None
 
 
+def host_depth_ratios(rows: List[dict]) -> Dict[str, Optional[float]]:
+    """Per contig (input name), the ``depth_ratio`` of the chromosome contig
+    named in its ``redundancy_target`` (a new name, as in the ``contig``
+    column); contigs without a target or with an unknown one are left out."""
+    depth = {row["contig"]: _float_or_none(row.get("depth_ratio")) for row in rows}
+    return {
+        row["original_name"]: depth[row["redundancy_target"]]
+        for row in rows
+        if row.get("redundancy_target") and row["redundancy_target"] in depth
+    }
+
+
 def redundant_with_own_chromosome(
     row: dict, host_depth_ratio: Optional[float] = None,
 ) -> bool:
@@ -605,15 +617,12 @@ def run_sister_anchoring(
         ref_cands = load_ref_candidates(
             Path(str(r.outprefix) + ".evidence_summary.tsv"), min_ref_bp,
         )
-        depth_by_name = {
-            row["contig"]: _float_or_none(row.get("depth_ratio"))
-            for row in rows_by_asm.get(a, [])
-        }
+        host_depth = host_depth_ratios(rows_by_asm.get(a, []))
         for contig, row in cand_rows[a].items():
             calls[a][contig] = build_call(
                 a, row, votes.get(f"{a}{_SEP}{contig}", {}),
                 ref_cands.get(contig, set()), min_agree, min_votes,
-                host_depth_ratio=depth_by_name.get(row.get("redundancy_target") or ""),
+                host_depth_ratio=host_depth.get(contig),
             )
 
     all_calls = [c for a in sorted(calls) for c in calls[a].values()]

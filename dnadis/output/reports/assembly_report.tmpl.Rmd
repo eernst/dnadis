@@ -1936,18 +1936,29 @@ depth_by_cat %>% select(all_of(sel)) %>% gt() %>% cols_label(.list = labels) %>%
 
 ```{r amplification_heading, eval=has_amp, results='asis'}
 cat('\n## Copy number / amplification\n')
-cat('<p class="section-intro"><b>Relative depth</b> is each contig\'s median read depth over single-copy depth (the lowest group of chromosome-scale assigned chromosome depths, so chromosomes assembled once set it even where other copies collapsed). ~1&times; is single-copy; values well above 1&times; indicate extra physical copies not represented in the assembly: amplification, or copies assembled as one. This is the signal that separates an <b>amplified circular element</b> (an active eccDNA candidate) from an inert single-copy circle, and it flags collapsed tandem duplications and collapsed chromosome copies (near 2&times;). Contigs at &ge;1.5&times;, plus every circular element, are shown below.</p>')
+cat('<p class="section-intro"><b>Relative depth</b> is each contig\'s median read depth over single-copy depth (the lowest group of chromosome-scale assigned chromosome depths, so chromosomes assembled once set it even where other copies collapsed). ~1&times; is single-copy; values well above 1&times; indicate extra physical copies not represented in the assembly: amplification, or copies assembled as one. This is the signal that separates an <b>amplified circular element</b> (an active eccDNA candidate) from an inert single-copy circle, and it flags collapsed tandem duplications and collapsed chromosome copies (near 2&times;). Contigs at &ge;1.5&times; and circular elements are shown below (the 30 highest of each).</p>')
 ```
 
 ```{r amplification_plot, eval=has_amp, fig.width=10, fig.height=5}
 amp_df <- summary_df %>%
   filter(!is.na(depth_ratio)) %>%
-  mutate(is_circ = ("classification" %in% names(.) & classification == "circular_element") |
-                   ("is_circular" %in% names(.) & is_circular == "yes")) %>%
+  # is_circular is blank (NA) where circularity is unknown
+  mutate(is_circ = coalesce(("classification" %in% names(.) & classification == "circular_element") |
+                            ("is_circular" %in% names(.) & is_circular == "yes"), FALSE)) %>%
   filter(depth_ratio >= 1.5 | is_circ) %>%
   mutate(length_mb = as.numeric(length) / 1e6) %>%
-  arrange(desc(depth_ratio)) %>%
-  slice_head(n = 30)
+  arrange(desc(depth_ratio))
+# The 30 highest circular elements and the 30 highest other contigs, kept
+# apart: collapsed chromosome contigs (~2x) would otherwise push single-copy
+# circles out.
+amp_n_circ <- sum(amp_df$is_circ)
+amp_n_other <- sum(!amp_df$is_circ)
+amp_df <- bind_rows(amp_df %>% filter(is_circ) %>% slice_head(n = 30),
+                    amp_df %>% filter(!is_circ) %>% slice_head(n = 30)) %>%
+  arrange(desc(depth_ratio))
+amp_omitted <- c(
+  if (amp_n_circ > 30) sprintf("%d of %d circular elements", 30, amp_n_circ),
+  if (amp_n_other > 30) sprintf("%d of %d other contigs", 30, amp_n_other))
 
 if (nrow(amp_df) == 0) {
   cat('<div class="note-box">No contigs are amplified (all near 1&times;) and no circular elements were detected.</div>')
@@ -1982,7 +1993,9 @@ if (nrow(amp_df) == 0) {
           panel.grid.major.x = element_line(color = "grey92", linewidth = 0.3),
           legend.position = "right") +
     labs(title = paste0("Contig relative depth (copy-number signal, ", params$plot_suffix, ")"),
-         subtitle = "Dashed line = single-copy (1x); shaded band = amplified (>=2x)",
+         subtitle = paste0("Dashed line = single-copy (1x); shaded band = amplified (>=2x)",
+                           if (length(amp_omitted))
+                             paste0("; highest shown: ", paste(amp_omitted, collapse = ", ")) else ""),
          x = "Relative depth (x single-copy depth)", y = NULL)
   save_pdf(paste0(params$out_prefix, ".amplification.pdf"), p_amp,
            width = 7.2, height = max(2.2, nrow(amp_df) * 0.22 + 1.2))

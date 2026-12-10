@@ -12,6 +12,7 @@ from dnadis.alignment.sister_anchoring import (
     apply_sister_calls,
     build_call,
     decide,
+    host_depth_ratios,
     load_anchor_segments,
     load_ref_candidates,
     parse_sister_votes,
@@ -207,6 +208,24 @@ def test_redundant_with_own_chromosome():
     assert not red(1.0, 0.95, 0.5, 0.5)
     assert not red(1.0, 0.985)
     assert not redundant_with_own_chromosome(_row("c", "debris", 1, 0))
+
+
+def test_host_depth_ratios_follow_redundancy_target():
+    """redundancy_target holds the chromosome contig's new name (the contig
+    column); the lookup is keyed by the candidate's input name."""
+    host = _row("ptg1", "chrom_assigned", 20_000_000, 8_000_000, "chr1A")
+    host.update(contig="chr1A", depth_ratio="2.00")
+    hap = _row("ptg2", "debris", 200_000, 0)
+    hap.update(contig="ptg2", redundancy_target="chr1A", depth_ratio="1.00")
+    lost = _row("ptg3", "debris", 200_000, 0)
+    lost.update(contig="ptg3", redundancy_target="ptg1", depth_ratio="1.00")
+    assert host_depth_ratios([host, hap, lost]) == {"ptg2": 2.0}
+    # The copy at ~1x of a collapsed (~2x) host is not promoted
+    votes = {s: SisterVote("chr1A", 0.9, 0.995, False) for s in "ab"}
+    row = _redundancy(hap, 1.0, 0.985, 1.0, 1.0)
+    assert build_call("asm", row, votes, set(), 0.75,
+                      host_depth_ratio=2.0).decision == "no_call_redundant"
+    assert build_call("asm", row, votes, set(), 0.75).decision == "assigned"
 
 
 def test_build_call_does_not_promote_redundant_contig():

@@ -571,6 +571,26 @@ class TestWriteChromosomeCompletenessTsv:
         assert chr2_rows[0]["n_contigs"] == "0"
         assert chr2_rows[0]["is_chromosome_scale"] == "no"
 
+    def test_n_collapsed_empty_when_not_assessed(self, tmp_path):
+        """n_collapsed is empty without window depths (collapsed_bp None),
+        as n_chr_collapsed is, and a count once assessed."""
+        ref_lengths = {"chr1": 30_000_000, "chr2": 25_000_000}
+
+        def rows(collapsed):
+            c = _make_classification("ctg1", "chrom_assigned", 30_000_000, "chr1")
+            c.collapsed_bp = collapsed
+            r = _make_assembly_result("asm1", [c], ref_lengths_norm=ref_lengths,
+                                      tmp_path=tmp_path)
+            out = tmp_path / "completeness.tsv"
+            write_chromosome_completeness_tsv(out, [r], ref_lengths)
+            lines = out.read_text().splitlines()  # strip() would drop an empty last field
+            header = lines[0].split("\t")
+            return {d["ref_id"]: d["n_collapsed"]
+                    for d in (dict(zip(header, l.split("\t"))) for l in lines[1:])}
+
+        assert rows(None) == {"chr1": "", "chr2": ""}
+        assert rows(20_000_000) == {"chr1": "1", "chr2": "0"}
+
     def test_split_and_multi_copy_states(self, tmp_path):
         """Tiling anchors make a split chromosome; overlapping ones add copies."""
         ref_lengths = {"chr1": 30_000_000, "chr2": 25_000_000}

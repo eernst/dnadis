@@ -342,6 +342,14 @@ def test_own_assembly_copy_rules():
     ]
     out = _own_assembly_copies(clfs, best_ref={"bestref": "chr1A"})
     assert set(out) == {"own", "dup", "ext", "bestref"}
+    # A chromosome contig holding two collapsed copies (~2x): copies at ~1x
+    # matching it are excluded, looked up by its new name
+    collapsed = chrom("ptg9", "chr4A")
+    collapsed.new_name, collapsed.depth_ratio = "chr4A", 2.0
+    full = _copy_frag("full", "chr4A", "chr4A", depth_ratio=1.0, target_depth_ratio=1.0)
+    assert set(_own_assembly_copies([collapsed, full], best_ref={})) == {"full"}
+    collapsed.depth_ratio = 1.0
+    assert not _own_assembly_copies([collapsed, full], best_ref={})
     assert out["own"].startswith("chr1A:1001-101000 (coverage=0.80, identity=0.9600")
 
 
