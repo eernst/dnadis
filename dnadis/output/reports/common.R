@@ -755,14 +755,20 @@ merge_collinear_blocks <- function(df, max_gap_bp, min_break_bp = 0) {
 # across gaps of up to max_gap_bp, so short hits scattered over a repeat array
 # or satellite region can make a run megabases wide with little aligned; the
 # density floor leaves those out, while collinear runs of short blocks stay.
-# With aligned = FALSE (protein mode, where union_bp is coding-exon bp) runs
-# need min_bp of query extent instead.
+# With aligned = FALSE (protein mode, where union_bp is coding-exon bp and
+# says little about density) blocks need min_bp of query extent before they
+# are merged, so scattered short chains (gene-family members) do not merge
+# into wide runs.
 ribbon_runs <- function(df, max_gap_bp, min_bp, min_density = 0.2,
                         aligned = TRUE) {
   if (is.null(df) || nrow(df) == 0) return(df)
+  if (!aligned) {
+    span <- as.numeric(df$qend) - as.numeric(df$qstart)
+    return(merge_collinear_blocks(df[which(span >= min_bp), , drop = FALSE],
+                                  max_gap_bp, min_break_bp = min_bp))
+  }
   df <- merge_collinear_blocks(df, max_gap_bp, min_break_bp = min_bp)
   span <- as.numeric(df$qend) - as.numeric(df$qstart)
-  if (!aligned) return(df[which(span >= min_bp), , drop = FALSE])
   bp <- as.numeric(df$union_bp)
   df[which(bp >= min_bp & bp >= min_density * span), , drop = FALSE]
 }
