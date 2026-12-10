@@ -16,7 +16,7 @@ div.container-fluid.main-container {
 h1.title { font-size: 24px; margin-bottom: 4px; }
 h1 { font-size: 20px; border-bottom: 2px solid #2c3e50; padding-bottom: 4px; }
 h2 { font-size: 16px; }
-.gt_table { font-size: 11px !important; }
+.gt_table { font-size: 11px !important; }  /* table_font_px in common.R */
 .gt_col_heading { font-size: 10px !important; font-weight: bold !important; }
 .widget-container { margin: 16px 0; }
 .note-box {

@@ -1418,8 +1418,10 @@ if (has_any_chrom) {
     )) +
     theme_void(base_size = base_font_pt, base_family = base_family) +
     theme(
+      # Left margin for the assembly labels: about 0.55 em per character.
       plot.margin = margin(0, 2, 2,
-                           max(25, max(nchar(as.character(asm_names))) * 3)),
+                           max(25, max(nchar(as.character(asm_names))) *
+                                     base_font_pt * 0.55)),
       plot.caption = element_text(size = 6, hjust = 0, color = "#666")
     )
 

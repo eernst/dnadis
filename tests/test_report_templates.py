@@ -271,9 +271,17 @@ def test_html_plots_are_drawn_at_the_content_width():
     assert re.search(r"^html_plot_width_in <- report_content_px / 96$", common_r, re.M)
     css = (REPORTS_DIR / "common.css").read_text()
     assert re.search(rf"max-width: calc\(\({content_px}px \+ 70px\) / 0\.75\)", css)
+    assert re.search(r"^girafe_styled <- function\(ggobj, width_svg = html_plot_width_in,",
+                     common_r, re.M)
+    table_px = int(re.search(r"^table_font_px <- (\d+)$", common_r, re.M).group(1))
+    assert re.search(rf"\.gt_table {{ font-size: {table_px}px !important; }}", css)
     for template in TEMPLATES:
-        widths = re.findall(r"width_svg\s*=\s*([^,)\s]+)", template.read_text())
+        text = template.read_text()
+        widths = re.findall(r"width_svg\s*=\s*([^,)\s]+)", text)
         assert set(widths) <= {"html_plot_width_in"}, (template.name, widths)
+        # Direct girafe() calls take ggiraph's default width unless given one.
+        for call in re.findall(r"ggiraph::girafe\((.*?)\)\s*$", text, re.M | re.S):
+            assert "width_svg" in call, (template.name, call[:80])
 
 
 def test_templates_declare_output_schema():
