@@ -275,10 +275,6 @@ total_contigs <- sum(clf_agg$n_contigs)
 # Classification summary bar (migrated from classification_summary_bar.tmpl.R)
 # Waterfall: top bar = full assembly, bottom bar = zoomed non-chromosome
 # ---------------------------------------------------------------------------
-bar_label_font_pt <- 8
-cb_label_font_pt  <- 6.5
-cb_annot_font_pt  <- 7
-
 cb_agg <- summary_df %>%
   mutate(classification = factor(classification, levels = classification_levels),
          length_mb = length / 1e6) %>%
@@ -362,17 +358,6 @@ if (nrow(cb_other) > 0) {
   cb_bar2 <- tibble(); cb_other_pct <- 0; cb_connectors <- tibble()
 }
 
-# Shared ggrepel params for bottom bar labels
-cb_repel <- list(
-  size = cb_label_font_pt / .pt, family = base_family, lineheight = 0.95,
-  direction = "x", nudge_y = -0.5, segment.color = "grey70", segment.size = 0.25,
-  segment.curvature = -1e-20, segment.shape = 1, segment.ncp = 1,
-  segment.angle = 90, segment.inflect = TRUE, min.segment.length = 0,
-  box.padding = 0.25, point.padding = 0.75, point.size = 2,
-  force = 1.5, force_pull = 0, max.overlaps = Inf,
-  ylim = c(-Inf, bar2_ymin - 0.02), seed = 42
-)
-
 # Subtitle-to-bar ribbon
 cb_y_min <- -0.35; cb_y_max <- 1.10
 rib_n <- 20; rib_t <- seq(0, 1, length.out = rib_n)
@@ -382,56 +367,73 @@ rib_right <- (50 + 2) + rib_s * (100 - (50 + 2))
 rib_y     <- (cb_y_max - 0.01) + rib_t * (bar1_ymax - (cb_y_max - 0.01))
 cb_ribbon <- data.frame(x = c(rib_left, rev(rib_right)), y = c(rib_y, rev(rib_y)))
 
-# Build the plot (interactive version -- works for both PDF and girafe)
-p_classbar <- ggplot() +
-  geom_polygon(data = cb_ribbon, aes(x = x, y = y), fill = "grey95", color = NA) +
-  { if (nrow(cb_bar2) > 0)
-      geom_polygon(data = cb_connectors,
-                   aes(x = x, y = y, fill = classification, group = classification),
-                   alpha = 0.25, color = NA) } +
-  ggiraph::geom_rect_interactive(
-    data = cb_bar1,
-    aes(xmin = xmin, xmax = xmax, ymin = bar1_ymin, ymax = bar1_ymax,
-        fill = classification, tooltip = tooltip),
-    color = "white", linewidth = 0.3
-  ) +
-  { if (nrow(cb_chr_label) > 0)
-      geom_text(data = cb_chr_label,
-                aes(x = x_center, y = (bar1_ymin + bar1_ymax) / 2, label = label_text),
-                size = bar_label_font_pt / .pt, family = base_family,
-                lineheight = 0.95, color = "white") } +
-  { if (nrow(cb_bar2) > 0)
-      annotate("text", x = 0, y = bar2_ymax + 0.08,
-               label = paste0("Remaining ", sprintf("%.1f%%", cb_other_pct), " of assembly:"),
-               size = cb_annot_font_pt / .pt, family = base_family, fontface = "italic",
-               color = "grey30", hjust = 0) } +
-  { if (nrow(cb_bar2) > 0)
-      ggiraph::geom_rect_interactive(
-        data = cb_bar2,
-        aes(xmin = xmin2, xmax = xmax2, ymin = bar2_ymin, ymax = bar2_ymax,
-            fill = classification, tooltip = tooltip),
-        color = NA) } +
-  { if (nrow(cb_bar2) > 0)
-      do.call(ggrepel::geom_text_repel, c(
-        list(data = cb_bar2,
-             mapping = aes(x = x_center2, y = bar2_ymin, label = label_text)),
-        cb_repel)) } +
-  scale_fill_manual(values = classification_colors, labels = clf_labels_short, drop = FALSE) +
-  scale_x_continuous(expand = c(0.01, 0.01), limits = c(0, 100)) +
-  scale_y_continuous(limits = c(cb_y_min, cb_y_max), expand = c(0, 0)) +
-  coord_cartesian(clip = "off") +
-  theme_void(base_family = base_family) +
-  theme(plot.title = element_text(hjust = 0.5, size = 11, face = "bold"),
-        plot.subtitle = element_text(hjust = 0.5, size = 9, color = "grey20"),
-        legend.position = "none",
-        plot.margin = margin(t = 10, r = 15, b = 15, l = 15)) +
-  labs(title = "Contig classification", subtitle = cb_subtitle)
+# Build the plot (interactive version -- works for both PDF and girafe), with
+# bar labels of label_pt points.
+classbar_plot <- function(label_pt) {
+  # Shared ggrepel params for bottom bar labels
+  cb_repel <- list(
+    size = label_pt / .pt, family = base_family, lineheight = 0.95,
+    direction = "x", nudge_y = -0.5, segment.color = "grey70", segment.size = 0.25,
+    segment.curvature = -1e-20, segment.shape = 1, segment.ncp = 1,
+    segment.angle = 90, segment.inflect = TRUE, min.segment.length = 0,
+    box.padding = 0.25, point.padding = 0.75, point.size = 2,
+    force = 1.5, force_pull = 0, max.overlaps = Inf,
+    ylim = c(-Inf, bar2_ymin - 0.02), seed = 42
+  )
+  ggplot() +
+    geom_polygon(data = cb_ribbon, aes(x = x, y = y), fill = "grey95", color = NA) +
+    { if (nrow(cb_bar2) > 0)
+        geom_polygon(data = cb_connectors,
+                     aes(x = x, y = y, fill = classification, group = classification),
+                     alpha = 0.25, color = NA) } +
+    ggiraph::geom_rect_interactive(
+      data = cb_bar1,
+      aes(xmin = xmin, xmax = xmax, ymin = bar1_ymin, ymax = bar1_ymax,
+          fill = classification, tooltip = tooltip),
+      color = "white", linewidth = 0.3
+    ) +
+    { if (nrow(cb_chr_label) > 0)
+        geom_text(data = cb_chr_label,
+                  aes(x = x_center, y = (bar1_ymin + bar1_ymax) / 2, label = label_text),
+                  size = label_pt / .pt, family = base_family,
+                  lineheight = 0.95, color = "white") } +
+    { if (nrow(cb_bar2) > 0)
+        annotate("text", x = 0, y = bar2_ymax + 0.08,
+                 label = paste0("Remaining ", sprintf("%.1f%%", cb_other_pct), " of assembly:"),
+                 size = label_pt / .pt, family = base_family, fontface = "italic",
+                 color = "grey30", hjust = 0) } +
+    { if (nrow(cb_bar2) > 0)
+        ggiraph::geom_rect_interactive(
+          data = cb_bar2,
+          aes(xmin = xmin2, xmax = xmax2, ymin = bar2_ymin, ymax = bar2_ymax,
+              fill = classification, tooltip = tooltip),
+          color = NA) } +
+    { if (nrow(cb_bar2) > 0)
+        do.call(ggrepel::geom_text_repel, c(
+          list(data = cb_bar2,
+               mapping = aes(x = x_center2, y = bar2_ymin, label = label_text)),
+          cb_repel)) } +
+    scale_fill_manual(values = classification_colors, labels = clf_labels_short, drop = FALSE) +
+    scale_x_continuous(expand = c(0.01, 0.01), limits = c(0, 100)) +
+    scale_y_continuous(limits = c(cb_y_min, cb_y_max), expand = c(0, 0)) +
+    coord_cartesian(clip = "off") +
+    theme_void(base_family = base_family) +
+    theme(plot.title = element_text(hjust = 0.5, size = base_font_pt * 1.2, face = "bold"),
+          plot.subtitle = element_text(hjust = 0.5, size = base_font_pt, color = "grey20"),
+          legend.position = "none",
+          plot.margin = margin(t = 10, r = 15, b = 15, l = 15)) +
+    labs(title = "Contig classification", subtitle = cb_subtitle)
+}
 
-save_pdf(pdf_classbar, p_classbar, width = 7.2, height = 3.0)
+p_classbar <- classbar_plot(base_font_pt)
+# Bar labels in the 7.2-in PDF are scaled with its width, so they are laid
+# out as in the HTML plot; at full size the bottom-bar labels overlap there.
+save_pdf(pdf_classbar, classbar_plot(base_font_pt * 7.2 / html_plot_width_in),
+         width = 7.2, height = 3.0)
 ```
 
 ```{r classbar_widget}
-girafe_styled(p_classbar, width_svg = 10, height_svg = 4.2)
+girafe_styled(p_classbar, height_svg = 4.2)
 ```
 
 ```{r classification_table}
@@ -638,6 +640,7 @@ p_ct_scatter <- ggplot(sc_tt, aes(x = coverage * 100, y = n_contigs)) +
                      labels = function(x) paste0(x, "%")) +
   scale_y_continuous(limits = c(0.5, max(2, y_top) + 0.5)) +
   theme_classic(base_family = base_family, base_size = base_font_pt) +
+  report_text_theme +
   axis_theme +
   theme(panel.grid.major = element_line(color = "grey92", linewidth = 0.3),
         legend.position = "right") +
@@ -647,7 +650,7 @@ p_ct_scatter <- ggplot(sc_tt, aes(x = coverage * 100, y = n_contigs)) +
     x = "Union coverage of reference chromosome", y = "Query contigs (fewer = more contiguous)")
 
 save_pdf(pdf_contiguity, p_ct_scatter, width = 7.2, height = 4.6)
-girafe_styled(p_ct_scatter, width_svg = 10, height_svg = 5.5)
+girafe_styled(p_ct_scatter, height_svg = 5.5)
 ```
 
 ```{r contiguity_statebar, eval=has_contiguity, fig.width=10, fig.height=7}
@@ -672,14 +675,15 @@ p_ct_bar <- ggplot(bar_df, aes(y = chrom_y)) +
   # the data unless the layer asks for one, leaving a label without a swatch.
   geom_col(aes(x = covered_mb, fill = state), width = 0.72, show.legend = TRUE) +
   geom_text(aes(x = ref_mb, label = lab), hjust = -0.25,
-            size = (base_font_pt - 2) / .pt, color = "grey30") +
+            size = base_font_pt / .pt, color = "grey30") +
   scale_fill_manual(values = chrom_state_colors, labels = chrom_state_labels,
                     drop = FALSE, name = "State") +
   scale_x_continuous(expand = expansion(mult = c(0, 0.12))) +
   { if (!is.null(facet_var)) facet_wrap(vars(.data[[facet_var]]), scales = "free_y", nrow = 1) } +
   theme_classic(base_family = base_family, base_size = base_font_pt) +
+  report_text_theme +
   axis_theme +
-  theme(axis.text.y = element_text(size = base_font_pt - 2),
+  theme(axis.text.y = element_text(size = base_font_pt),
         panel.grid.major.x = element_line(color = "grey92", linewidth = 0.3),
         legend.position = "bottom") +
   labs(title = paste0("Per-chromosome assembly state (", params$plot_suffix, ")"),
@@ -687,7 +691,7 @@ p_ct_bar <- ggplot(bar_df, aes(y = chrom_y)) +
                          "(\u00d7N = copies, +Nf = fragment contigs, +Nc = collapsed copies)"),
        x = "Length (Mb)", y = NULL)
 
-girafe_styled(p_ct_bar, width_svg = 10, height_svg = 7)
+girafe_styled(p_ct_bar, height_svg = 7)
 ```
 
 ```{r contiguity_table, eval=has_contiguity}
@@ -1254,7 +1258,7 @@ p_comp <- ggplot() +
         color = "red", linewidth = 0.2),
       ggiraph::geom_text_interactive(data = bracket_labels,
         aes(x = x, y = y, label = label, tooltip = tooltip, data_id = scaffold),
-        color = "red", size = (base_font_pt + 2) / .pt * 0.5, family = base_family, hjust = 1)
+        color = "red", size = base_font_pt / .pt, family = base_family, hjust = 1)
     ) } +
   # Rearrangement labels
   { if (nrow(rearr_labels) > 0)
@@ -1262,7 +1266,7 @@ p_comp <- ggplot() +
         ggrepel::geom_text_repel(
           data = rearr_labels %>% filter(label_color == col),
           aes(x = label_x, y = y_plot, label = rearr_label),
-          color = col, size = (base_font_pt + 2) / .pt * 0.5, family = base_family,
+          color = col, size = base_font_pt / .pt, family = base_family,
           direction = "x", xlim = c(rearr_label_xmin, NA),
           box.padding = 0.3, point.padding = 0.5,
           segment.color = col, segment.size = 0.2,
@@ -1276,6 +1280,7 @@ p_comp <- ggplot() +
                      labels = str_replace(as.character(y_tbl$chrom_id), "^[Cc]hr", ""),
                      expand = expansion(mult = c(0.01, 0.01))) +
   theme_classic(base_family = base_family, base_size = base_font_pt) +
+  report_text_theme +
   axis_theme +
   theme(axis.ticks = element_blank(),
         plot.title = element_text(hjust = 0.5, size = base_font_pt, family = base_family),
@@ -1350,6 +1355,7 @@ if (has_subgenomes) {
     scale_color_manual(values = col_dark, drop = FALSE) +
     coord_fixed(ratio = 1, xlim = radar_xlim, ylim = radar_ylim, clip = "off") +
     theme_classic(base_family = base_family, base_size = base_font_pt) +
+    report_text_theme +
     theme(axis.title.x = element_text(hjust = 0.5, size = base_font_pt, family = base_family,
                                        margin = margin(t = -2)),
           axis.title.y = element_blank(), axis.text = element_blank(),
@@ -1390,6 +1396,7 @@ if (has_subgenomes) {
     scale_color_manual(values = col_dark, drop = FALSE) +
     scale_y_continuous(limits = c(id_lo, 1), breaks = id_breaks) +
     theme_classic(base_family = base_family, base_size = base_font_pt) +
+    report_text_theme +
     axis_theme + theme(axis.ticks = element_blank(), panel.grid = element_blank(),
                        plot.margin = margin(5.5, 5.5, 5.5, 5.5)) +
     labs(x = "Assigned subgenome", y = "Alignment identity")
@@ -1402,6 +1409,7 @@ if (has_subgenomes) {
     stat_summary(fun = median, geom = "point", shape = 95, size = 7, color = "grey15", show.legend = FALSE) +
     scale_y_continuous(limits = c(id_lo, 1), breaks = id_breaks) +
     theme_classic(base_family = base_family, base_size = base_font_pt) +
+    report_text_theme +
     axis_theme + theme(axis.ticks = element_blank(), panel.grid = element_blank(),
                        plot.margin = margin(5.5, 5.5, 5.5, 5.5)) +
     labs(x = NULL, y = "Alignment identity")
@@ -1430,7 +1438,7 @@ save_pdf(pdf_chrom_overview, full_plot_chrom, width = 7.2, height = fig_height_i
 
 ```{r chrom_overview_widget, eval=has_chrom_assigned && has_segments}
 g_chrom <- ggiraph::girafe(ggobj = full_plot_chrom,
-                           width_svg = 7.2,
+                           width_svg = html_plot_width_in,
                            height_svg = fig_height_in)
 ggiraph::girafe_options(g_chrom,
   ggiraph::opts_sizing(rescale = TRUE, width = 1),
@@ -1812,9 +1820,10 @@ p_class_depth <- ggplot(df_depth_tt, aes(x = depth_median, y = display_class, fi
   scale_color_manual(values = depth_classification_colors, drop = FALSE) +
   scale_y_discrete(labels = function(x) str_replace_all(x, "_", " ")) +
   theme_classic(base_family = base_family, base_size = base_font_pt) +
+  report_text_theme +
   axis_theme +
   theme(plot.title = element_text(hjust = 0.5, size = base_font_pt, family = base_family),
-        axis.text.y = element_text(size = base_font_pt - 1),
+        axis.text.y = element_text(size = base_font_pt),
         panel.grid.major.x = element_line(color = "grey90", linewidth = 0.3)) +
   labs(title = paste0("Read depth by classification (", params$plot_suffix, ")"),
        x = "Median read depth", y = NULL)
@@ -1854,9 +1863,10 @@ if (nrow(df_chrom_depth) > 0) {
                     labels = str_replace(chrom_breaks$chrom_label, "^chr", ""),
                     expand = expansion(mult = c(0.01, 0.01))) +
     theme_classic(base_family = base_family, base_size = base_font_pt) +
+    report_text_theme +
     axis_theme +
     theme(plot.title = element_text(hjust = 0.5, size = base_font_pt, family = base_family),
-          axis.text.y = element_text(size = base_font_pt - 1),
+          axis.text.y = element_text(size = base_font_pt),
           panel.grid.major.x = element_line(color = "grey90", linewidth = 0.3),
           legend.position = "top") +
     labs(title = "Chromosome contig depth", x = "Median depth", y = "Chromosome")
@@ -1883,9 +1893,10 @@ p_breadth <- ggplot(df_breadth, aes(x = breadth, y = display_class, fill = metri
   scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2), labels = scales::percent) +
   scale_y_discrete(labels = function(x) str_replace_all(x, "_", " ")) +
   theme_classic(base_family = base_family, base_size = base_font_pt) +
+  report_text_theme +
   axis_theme +
   theme(plot.title = element_text(hjust = 0.5, size = base_font_pt, family = base_family),
-        axis.text.y = element_text(size = base_font_pt - 1),
+        axis.text.y = element_text(size = base_font_pt),
         panel.grid.major.x = element_line(color = "grey90", linewidth = 0.3),
         legend.position = "top") +
   labs(title = "Coverage breadth by classification", x = "Fraction of bases covered", y = NULL)
@@ -1898,7 +1909,7 @@ save_pdf(pdf_depth, full_plot_depth, width = 7.2, height = 5)
 ```
 
 ```{r depth_widget, eval=has_depth}
-girafe_styled(full_plot_depth, width_svg = 10, height_svg = 6.9)
+girafe_styled(full_plot_depth, height_svg = 6.9)
 ```
 
 ```{r depth_tab_heading, eval=has_depth, results='asis'}
@@ -2000,8 +2011,9 @@ if (nrow(amp_df) == 0) {
     scale_size_area(max_size = 6, name = "Length (Mb)") +
     scale_x_continuous(expand = expansion(mult = c(0, 0.08))) +
     theme_classic(base_family = base_family, base_size = base_font_pt) +
+    report_text_theme +
     axis_theme +
-    theme(axis.text.y = element_text(size = base_font_pt - 2),
+    theme(axis.text.y = element_text(size = base_font_pt),
           panel.grid.major.x = element_line(color = "grey92", linewidth = 0.3),
           legend.position = "right") +
     labs(title = paste0("Contig relative depth (copy-number signal, ", params$plot_suffix, ")"),
@@ -2011,7 +2023,7 @@ if (nrow(amp_df) == 0) {
          x = "Relative depth (x single-copy depth)", y = NULL)
   save_pdf(paste0(params$out_prefix, ".amplification.pdf"), p_amp,
            width = 7.2, height = max(2.2, nrow(amp_df) * 0.22 + 1.2))
-  girafe_styled(p_amp, width_svg = 10, height_svg = max(2.6, nrow(amp_df) * 0.3 + 1.4))
+  girafe_styled(p_amp, height_svg = max(2.6, nrow(amp_df) * 0.3 + 1.4))
 }
 ```
 

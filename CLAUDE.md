@@ -418,6 +418,7 @@ When creating or modifying visualizations:
 - **DPI**: 300 for print-quality output
 - **Device**: Use `cairo_pdf` for better font rendering
 - **HTML versions**: Create interactive HTML versions using ggiraph where appropriate
+- **HTML size and text**: the report content column is at most 1024 px (`common.css`); ggiraph widgets are drawn `html_plot_width_in` wide (`common.R`, the default of `girafe_styled()`), so a plot point is a CSS point at full width, and plot text is `base_font_pt` (8.25 pt = the 11 px table text). Add `report_text_theme` after `theme_classic()`/`theme_minimal()`, which shrink tick labels, legend text and facet labels to 0.8 of the base size
 - **Font**: Use a consistent base font family (e.g., "Helvetica" or system default)
 - **Colors**: Use colorblind-friendly palettes where possible
 

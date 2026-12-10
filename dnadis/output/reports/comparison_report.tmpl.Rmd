@@ -1034,11 +1034,12 @@ if (has_per_asm) {
       scale_color_manual(values = asm_colors, name = NULL) +
       labs(x = "Nx (%)", y = "Contig length (Mb)") +
       theme_minimal(base_size = base_font_pt, base_family = base_family) +
+      report_text_theme +
       axis_theme +
       theme(legend.position = "bottom")
     p_nx <- apply_legend_theme(p_nx)
 
-    girafe_styled(ggobj = p_nx, width_svg = 10, height_svg = 5)
+    girafe_styled(ggobj = p_nx, height_svg = 5)
   } else {
     cat("No contig data available for Nx curves.")
   }
@@ -1229,8 +1230,7 @@ if (has_any_chrom) {
   hm_width  <- max(6, n_chroms * 0.45 + n_sg_gaps * 0.8 + 2.5)
   hm_height <- max(3, n_asm * 0.5 + 2.0)
   pdf_w     <- min(7.2, hm_width)
-  html_w    <- min(13, hm_width * 1.4)
-  pdf_h     <- max(3, pdf_w * hm_height / html_w)
+  pdf_h     <- max(3, pdf_w * hm_height / html_plot_width_in)
 
   # Effective x-extent in plot units (column count + inter-subgenome gaps).
   x_range_units <- max(x_positions$x_center) - min(x_positions$x_center) + 1.0
@@ -1401,7 +1401,7 @@ if (has_any_chrom) {
   p_hm <- p_hm +
     geom_text(data = x_positions,
               aes(x = x_center, y = label_y, label = chrom_label),
-              size = base_font_pt / .pt * 0.8, family = base_family,
+              size = base_font_pt / .pt, family = base_family,
               hjust = 0.5)
 
   # 6. Assembly labels (left of grid)
@@ -1409,7 +1409,7 @@ if (has_any_chrom) {
   p_hm <- p_hm +
     geom_text(data = y_positions,
               aes(x = x_left_edge, y = y_center, label = assembly),
-              size = base_font_pt / .pt * 0.8, hjust = 1, family = base_family)
+              size = base_font_pt / .pt, hjust = 1, family = base_family)
 
   # Scales and theme
   p_hm <- p_hm +
@@ -1426,7 +1426,7 @@ if (has_any_chrom) {
       plot.caption = element_text(size = 6, hjust = 0, color = "#666")
     )
 
-  # Figure dimensions (hm_width, pdf_w, html_w, pdf_h) are computed earlier
+  # Figure dimensions (hm_width, pdf_w, pdf_h) are computed earlier
   # so pill_hw can be derived from pdf_w; reuse them here.
   # PDF height is scaled to match HTML aspect ratio so pills keep the same
   # proportions across the two media.
@@ -1445,9 +1445,7 @@ if (has_any_chrom) {
   p_hm_html <- add_multi_labels(p_hm, base_font_pt + 2)
 
   save_pdf(pdf_heatmap, p_hm_pdf, width = pdf_w, height = pdf_h)
-  girafe_styled(ggobj = p_hm_html,
-                width_svg = html_w,
-                height_svg = hm_height)
+  girafe_styled(ggobj = p_hm_html, height_svg = hm_height)
 } else {
   cat("No chromosome-assigned contigs found in any assembly.")
 }
@@ -1522,6 +1520,11 @@ ctdf <- compl_df %>%
                           ifelse(n_collapsed > 0, paste0(" +", n_collapsed, "c"), "")))
   )
 
+# Chromosome numbers alternate between two rows where two-digit numbers
+# would run together in the 7.2-in PDF (about 6.3 in of columns).
+n_ct_cols <- nrow(distinct(ctdf, sg, chrom_num))
+ct_label_rows <- if (6.3 * 72 / n_ct_cols < 1.4 * base_font_pt) 2 else 1
+
 p_ct_hm <- ggplot(ctdf, aes(x = chrom_num, y = assembly, fill = state)) +
   ggiraph::geom_tile_interactive(
     aes(tooltip = tooltip, data_id = paste(assembly, ref_id)),
@@ -1542,17 +1545,18 @@ p_ct_hm <- ggplot(ctdf, aes(x = chrom_num, y = assembly, fill = state)) +
     label.r = unit(0.05, "lines")) +
   scale_fill_manual(values = chrom_state_colors, labels = chrom_state_labels,
                     drop = FALSE, name = "State") +
+  scale_x_discrete(guide = guide_axis(n.dodge = ct_label_rows)) +
   { if (has_subgenomes) facet_grid(cols = vars(sg), scales = "free_x", space = "free_x") } +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
+  report_text_theme +
   theme(panel.grid = element_blank(),
-        axis.text.x = element_text(size = base_font_pt - 2),
         legend.position = "bottom") +
   labs(title = "Per-chromosome assembly state across assemblies",
        x = "Chromosome", y = NULL)
 
 pdf_ct_hm <- paste0(params$out_prefix, ".chromosome_contiguity.pdf")
 save_pdf(pdf_ct_hm, p_ct_hm, width = 7.2, height = max(2.4, n_asm * 0.22 + 1.8))
-girafe_styled(ggobj = p_ct_hm, width_svg = 10, height_svg = max(3, n_asm * 0.34 + 2.4))
+girafe_styled(ggobj = p_ct_hm, height_svg = max(3, n_asm * 0.34 + 2.4))
 ```
 
 ```{r contiguity_cmp_bar, eval=ct_has, fig.width=10, fig.height=max(2.6, n_asm * 0.3 + 1.6)}
@@ -1565,12 +1569,13 @@ p_ct_bar <- ggplot(bar_df, aes(y = assembly, x = n, fill = state)) +
   scale_fill_manual(values = chrom_state_colors, labels = chrom_state_labels,
                     drop = FALSE, name = "State") +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
+  report_text_theme +
   axis_theme +
   theme(panel.grid.major.y = element_blank(), legend.position = "bottom") +
   labs(title = "Chromosome assembly-state composition by assembly",
        x = "Reference chromosomes", y = NULL)
 
-girafe_styled(ggobj = p_ct_bar, width_svg = 10, height_svg = max(3, n_asm * 0.3 + 1.6))
+girafe_styled(ggobj = p_ct_bar, height_svg = max(3, n_asm * 0.3 + 1.6))
 ```
 
 `r if (has_any_chrom) "## Chromosome Summary"`
@@ -1821,11 +1826,12 @@ p_si <- ggplot(si_df, aes(x = length_mb, y = seq_identity_vs_ref * 100,
   scale_y_continuous(limits = c(40, 100), breaks = seq(40, 100, 10)) +
   labs(x = "Contig length (Mb)", y = "Sequence identity vs reference (%)") +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
+  report_text_theme +
   axis_theme +
   theme(legend.position = "bottom")
 p_si <- apply_legend_theme(p_si)
 
-girafe_styled(ggobj = p_si, width_svg = 10, height_svg = 6)
+girafe_styled(ggobj = p_si, height_svg = 6)
 ```
 
 ```{r scatter_coverage_header, eval=(has_any_chrom && has_per_asm && exists("has_scatter_cov") && has_scatter_cov), results='asis'}
@@ -1850,11 +1856,12 @@ p_sc <- ggplot(sc_df, aes(x = length_mb, y = ref_coverage * 100, color = assembl
   scale_color_manual(values = asm_colors, name = NULL) +
   labs(x = "Contig length (Mb)", y = "Reference coverage (%)") +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
+  report_text_theme +
   axis_theme +
   theme(legend.position = "bottom")
 p_sc <- apply_legend_theme(p_sc)
 
-girafe_styled(ggobj = p_sc, width_svg = 10, height_svg = 6)
+girafe_styled(ggobj = p_sc, height_svg = 6)
 ```
 
 ```{r completeness_table_setup, include=FALSE}
@@ -3127,6 +3134,7 @@ build_synteny_plot <- function(sg) {
   # Theme
   p <- p +
     theme_minimal(base_size = base_font_pt, base_family = base_family) +
+    report_text_theme +
     theme(
       axis.text.x.bottom = element_text(size = base_font_pt, face = "bold",
                                        family = base_family, margin = margin(t = 2)),
@@ -3187,7 +3195,7 @@ for (sg_i in seq_along(subgenome_order)) {
 
   # Render interactive HTML widget
   g <- ggiraph::girafe(ggobj = result$plot,
-                       width_svg = min(13, result$width + 2),
+                       width_svg = html_plot_width_in,
                        height_svg = result$height)
   g <- ggiraph::girafe_options(g,
     ggiraph::opts_tooltip(css = paste0(
@@ -3452,6 +3460,7 @@ p_wident <- ggplot(wident_df, aes(x = value, y = assembly, fill = sg, color = sg
   labs(x = "Per-contig weighted identity (%)\n(seq identity × fraction of contig aligned to assigned reference)",
        y = NULL) +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
+  report_text_theme +
   axis_theme +
   theme(panel.grid.major.y = element_blank())
 
@@ -3489,6 +3498,7 @@ p_ident <- ggplot(ident_df, aes(x = value, y = assembly, fill = sg, color = sg))
   }} +
   labs(x = "Sequence identity vs reference (%)", y = NULL) +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
+  report_text_theme +
   axis_theme +
   theme(panel.grid.major.y = element_blank())
 
@@ -3526,6 +3536,7 @@ p_collin <- ggplot(collin_df, aes(x = value, y = assembly, fill = sg, color = sg
   }} +
   labs(x = "Collinearity (%)", y = NULL) +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
+  report_text_theme +
   axis_theme +
   theme(panel.grid.major.y = element_blank())
 
@@ -3563,6 +3574,7 @@ p_gc <- ggplot(gc_df, aes(x = value, y = assembly, fill = sg, color = sg)) +
   }} +
   labs(x = "|GC deviation| (std devs from reference)", y = NULL) +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
+  report_text_theme +
   axis_theme +
   theme(panel.grid.major.y = element_blank())
 
@@ -3649,6 +3661,7 @@ if (nrow(dh) > 0) {
     scale_y_discrete(expand = expansion(add = c(0.3, 1))) +
     labs(x = sprintf("Read depth of %s windows on chromosome contigs", depth_windows), y = NULL) +
     theme_minimal(base_size = base_font_pt, base_family = base_family) +
+    report_text_theme +
     axis_theme +
     theme(panel.grid.major.y = element_blank())
 

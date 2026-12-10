@@ -89,7 +89,14 @@ showtext_auto()
 # ---------------------------------------------------------------------------
 # Shared theming
 # ---------------------------------------------------------------------------
-base_font_pt <- 8
+# HTML plots are drawn report_content_px wide (the content column's maximum
+# width, common.css) at 96 px per inch, so a point in a plot is a CSS point
+# when the column is at full width.  Plot text is then the size of the table
+# text (table_font_px, gt_theme()): 11 px = 8.25 pt.
+report_content_px <- 1024
+html_plot_width_in <- report_content_px / 96
+table_font_px <- 11
+base_font_pt <- table_font_px * 72 / 96
 axis_title_margin_pt <- 4
 axis_text_margin_pt <- 4
 
@@ -101,6 +108,16 @@ axis_theme <- theme(
   axis.text.x = element_text(size = base_font_pt, family = base_family,
                                margin = margin(t = axis_text_margin_pt)),
   axis.text.y = element_text(size = base_font_pt, family = base_family)
+)
+
+# Added after theme_classic()/theme_minimal(base_size = base_font_pt): those
+# set tick labels, legend text and facet labels to 0.8 of the base size,
+# smaller than the table text.
+report_text_theme <- theme(
+  axis.text = element_text(size = base_font_pt),
+  legend.text = element_text(size = base_font_pt),
+  legend.title = element_text(size = base_font_pt),
+  strip.text = element_text(size = base_font_pt)
 )
 
 apply_legend_theme <- function(p, text_pt = base_font_pt, key_pt = base_font_pt,
@@ -218,7 +235,7 @@ save_pdf <- function(path, plot, width = 7.2, height = 5, dpi = 300) {
   invisible(ggsave(path, plot, width = width, height = height, dpi = dpi, device = dev))
 }
 
-girafe_styled <- function(ggobj, width_svg = 10, height_svg = 6.9) {
+girafe_styled <- function(ggobj, width_svg = html_plot_width_in, height_svg = 6.9) {
   g <- ggiraph::girafe(ggobj = ggobj, width_svg = width_svg, height_svg = height_svg)
   ggiraph::girafe_options(g,
     ggiraph::opts_tooltip(css = paste0(
@@ -233,7 +250,7 @@ girafe_styled <- function(ggobj, width_svg = 10, height_svg = 6.9) {
 gt_theme <- function(gt_obj) {
   gt_obj %>%
     tab_options(
-      table.font.size = px(11),
+      table.font.size = px(table_font_px),
       column_labels.font.weight = "bold",
       column_labels.border.top.style = "none",
       column_labels.border.bottom.width = px(2),
