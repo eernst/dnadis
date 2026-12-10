@@ -90,6 +90,37 @@ def test_short_side_below_min_side_bp_is_not_a_junction():
     assert len(find_junctions({"c1": blocks}, min_side_bp=30_000)) == 1
 
 
+def test_repeat_array_piled_onto_one_reference_locus_is_not_a_side():
+    # a 540 kb array inside a chr2A contig: two blocks, 63 kb aligned, on
+    # 28.6 kb of chr9A (copies of one short reference repeat), density 0.12
+    blocks = [
+        blk("c1", "chr2A", "+", 0, 2_000_000, 1_000_000, 3_000_000),
+        blk("c1", "chr9A", "+", 2_050_000, 2_400_000, 4_000_000, 4_028_600, union=42_000),
+        blk("c1", "chr9A", "-", 2_400_000, 2_590_000, 4_005_000, 4_020_000, union=21_000),
+        blk("c1", "chr2A", "+", 2_640_000, 4_000_000, 3_640_000, 5_000_000),
+    ]
+    runs = build_runs(blocks, min_block_bp=10_000, min_side_bp=50_000)
+    assert [r.ref_id for r in runs] == ["chr2A"]
+    assert find_junctions({"c1": blocks}) == []
+    assert len(find_junctions({"c1": blocks}, ref_span_gate=False)) == 2
+    # a segment of chr9A inserted there covers as much reference as contig
+    real = blocks[:1] + [
+        blk("c1", "chr9A", "+", 2_050_000, 2_400_000, 4_000_000, 4_350_000, union=42_000),
+        blk("c1", "chr9A", "+", 2_400_000, 2_590_000, 4_350_000, 4_540_000, union=21_000),
+    ] + blocks[3:]
+    js = find_junctions({"c1": real})
+    assert [(j.left.ref_id, j.right.ref_id) for j in js] == [("chr2A", "chr9A"), ("chr9A", "chr2A")]
+    # two chains over the same contig stretch on one 60 kb locus: the
+    # reference covers 0.6 of the contig span but less than half the
+    # aligned bp (copies stacked on one locus)
+    stacked = blocks[:1] + [
+        blk("c1", "chr9A", "+", 2_050_000, 2_150_000, 4_000_000, 4_060_000, union=90_000),
+        blk("c1", "chr9A", "-", 2_050_000, 2_150_000, 4_000_000, 4_060_000, union=90_000),
+    ] + blocks[3:]
+    assert find_junctions({"c1": stacked}) == []
+    assert len(find_junctions({"c1": stacked[:2] + stacked[3:]})) == 2
+
+
 def test_insertion_gives_two_junctions():
     blocks = [
         blk("c1", "chr16A", "-", 0, 800_000, 5_900_000, 6_700_000),
