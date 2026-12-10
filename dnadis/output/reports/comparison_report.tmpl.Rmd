@@ -25,7 +25,7 @@ params:
   # Version of the TSV columns and values this template reads.  Bump it when
   # the template starts to need columns or values that older dnadis runs did
   # not write; refresh_reports.py then refuses to re-render older outputs.
-  output_schema: 7
+  output_schema: 8
 output:
   html_document:
     self_contained: __SELF_CONTAINED__
@@ -649,13 +649,15 @@ clf_short <- c(
   "chrom_unassigned"   = "Unasgn",
   "organelle_complete" = "Org",
   "organelle_partial"  = "OrgP",
-  "organelle_debris"   = "OrgD",
+  "organelle_fragment" = "OrgF",
   "rDNA"               = "rDNA",
   "cobiont"            = "Cob",
   "circular_element"   = "Circ",
-  "chrom_debris"       = "ChrD",
-  "debris"             = "Debris",
-  "unclassified"       = "Unclf"
+  "haplotypic_duplication" = "HapDup",
+  "false_duplication"  = "FalseDup",
+  "extra_copy"         = "Extra",
+  "redundant"          = "Copy",
+  "unplaced"           = "Unpl"
 )
 
 col_labels <- setNames(

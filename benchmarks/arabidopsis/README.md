@@ -62,13 +62,10 @@ have no organelle sequences.
 
 ### Class names
 
-The expectations use the classes of the current release
-(`organelle_complete`, `chrom_assigned`, ...). The copy-class rework
-(`feat/copy-classes`: `chrom_debris`/`debris`/`unclassified` →
-`haplotypic_duplication`, `false_duplication`, `extra_copy`, `redundant`,
-`unplaced`; `organelle_debris` → `organelle_fragment`) has not merged; no
-row names a class it renames, except `not_class:organelle_complete`, which
-it keeps.
+No row names a class the copy-class rework renamed (`chrom_debris`,
+`debris` and `unclassified` became `haplotypic_duplication`,
+`false_duplication`, `extra_copy`, `redundant` and `unplaced`;
+`organelle_debris` became `organelle_fragment`).
 
 ## Running
 

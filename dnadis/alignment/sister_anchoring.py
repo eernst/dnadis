@@ -67,9 +67,14 @@ logger = get_logger(__name__)
 _SEP = "|"
 
 # Contig classes eligible as candidates.  Organelles, rDNA, cobionts, circular
-# elements and chromosome debris have their own evidence and are not revisited.
+# elements and haplotypic or false duplications have their own evidence and
+# are not revisited.  Extra copies (full-depth homeologous fragments of a
+# polyploid among them) and undecided copies are, and calls on copies of the
+# contig's own chromosomes are withheld (no_call_redundant).  debris and
+# unclassified are classes of results of earlier dnadis versions.
 CANDIDATE_CLASSES = frozenset(
-    {"chrom_assigned", "chrom_fragment", "chrom_unassigned", "debris", "unclassified"}
+    {"chrom_assigned", "chrom_fragment", "chrom_unassigned", "extra_copy",
+     "redundant", "unplaced", "debris", "unclassified"}
 )
 # Contig classes eligible as anchors (with enough reference anchoring).
 ANCHOR_CLASSES = frozenset({"chrom_assigned", "chrom_fragment"})

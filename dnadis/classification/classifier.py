@@ -1727,7 +1727,7 @@ def classify_all_contigs(
     - chrom_unassigned: Chromosome-length contigs without synteny
     - organelle_complete: Complete organelle genomes (chrC, chrM)
     - organelle_partial: Contigs that together cover an organelle genome
-    - organelle_debris: Other organelle sequences
+    - organelle_fragment: Other organelle sequences
     - rDNA: Ribosomal DNA repeat units
     - cobiont: Sequences from co-occurring organisms (symbionts, commensals, etc.)
     - circular_element: Circular non-organelle/non-cobiont contigs (eccDNA
@@ -2052,7 +2052,7 @@ def classify_all_contigs(
         if contig not in classified_contigs:
             hit = organelle_hits.get(contig) if organelle_hits else None
             confidence = "low" if hit and hit.coverage < 0.60 else "medium"
-            classifications.append(_organelle_clf(contig, "organelle_debris", "", confidence))
+            classifications.append(_organelle_clf(contig, "organelle_fragment", "", confidence))
             classified_contigs.add(contig)
 
     # 3. rDNA contigs
@@ -2453,7 +2453,7 @@ def apply_organelle_swaps(
     ``detection.organelle.repick_by_read_depth()``.
 
     The new contig becomes ``organelle_complete`` named after the organelle;
-    the old one becomes ``organelle_debris`` with no name.  Call
+    the old one becomes ``organelle_fragment`` with no name.  Call
     ``assign_contig_names(overwrite=True)`` afterwards.
     """
     by_name = {c.original_name: c for c in classifications}
@@ -2468,7 +2468,7 @@ def apply_organelle_swaps(
                 setattr(clf, k, v)
         clf = by_name.get(old) if old is not None else None
         if clf is not None:
-            clf.classification = "organelle_debris"
+            clf.classification = "organelle_fragment"
             clf.new_name = ""
             clf.classification_confidence = "medium"
             for k, v in organelle_fields(organelle_hits.get(old), clf.classification,
@@ -2489,6 +2489,7 @@ def assign_contig_names(
     ``overwrite=True`` every name is regenerated except the fixed
     organelle names (chrC/chrM, chrM_1...); use this after a contig has been
     moved out of a chromosome class, so it loses its chromosome-style name.
+    ``redundancy_target`` (a contig's new name) follows the renaming.
     """
     name_mapping = generate_contig_names(
         classifications,
@@ -2496,8 +2497,14 @@ def assign_contig_names(
         add_subgenome_suffix,
         ref_norm_to_orig=ref_norm_to_orig,
     )
+    input_name = {c.new_name: c.original_name for c in classifications if c.new_name}
     for clf in classifications:
         if overwrite and clf.classification not in ("organelle_complete", "organelle_partial"):
             clf.new_name = ""
         if not clf.new_name:
             clf.new_name = name_mapping.get(clf.original_name, clf.original_name)
+    current = {c.original_name: c.new_name for c in classifications}
+    for clf in classifications:
+        if clf.redundancy_target:
+            target = input_name.get(clf.redundancy_target, clf.redundancy_target)
+            clf.redundancy_target = current.get(target, clf.redundancy_target)

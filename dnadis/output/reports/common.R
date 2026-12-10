@@ -148,13 +148,15 @@ classification_colors <- c(
   "chrom_unassigned"   = oi[2],
   "organelle_complete" = oi[3],
   "organelle_partial"  = lighten(oi[3], amount = 0.4),
-  "organelle_debris"   = oi[4],
+  "organelle_fragment" = oi[4],
   "rDNA"               = oi[1],
   "cobiont"        = oi[7],
   "circular_element"   = "#8856a7",  # dedicated purple (distinct from chrM=oi[6] in depth plot)
-  "chrom_debris"       = lighten(oi[5], amount = 0.5),
-  "debris"             = oi[9],
-  "unclassified"       = oi[8]
+  "haplotypic_duplication" = lighten(oi[5], amount = 0.5),
+  "false_duplication"  = lighten(oi[6], amount = 0.45),
+  "extra_copy"         = darken(oi[5], amount = 0.45),
+  "redundant"          = lighten(oi[8], amount = 0.45),
+  "unplaced"           = oi[8]
 )
 
 classification_labels <- c(
@@ -163,13 +165,15 @@ classification_labels <- c(
   "chrom_unassigned"   = "Chromosome (unassigned)",
   "organelle_complete" = "Organelle (complete)",
   "organelle_partial"  = "Organelle (partial set)",
-  "organelle_debris"   = "Organelle (debris)",
+  "organelle_fragment" = "Organelle (fragment)",
   "rDNA"               = "rDNA",
   "cobiont"        = "Cobiont",
   "circular_element"   = "Circular element",
-  "chrom_debris"       = "Chromosome debris",
-  "debris"             = "Debris",
-  "unclassified"       = "Unclassified"
+  "haplotypic_duplication" = "Haplotypic duplication",
+  "false_duplication"  = "False duplication",
+  "extra_copy"         = "Extra copy",
+  "redundant"          = "Copy (kind undecided)",
+  "unplaced"           = "Unplaced"
 )
 
 clf_labels_short <- c(
@@ -178,19 +182,21 @@ clf_labels_short <- c(
   "chrom_unassigned"   = "Chr unassigned",
   "organelle_complete" = "Organelle",
   "organelle_partial"  = "Organelle partial",
-  "organelle_debris"   = "Organelle debris",
+  "organelle_fragment" = "Organelle fragment",
   "rDNA"               = "rDNA",
   "cobiont"        = "Cobiont",
   "circular_element"   = "Circular element",
-  "chrom_debris"       = "Chr debris",
-  "debris"             = "Debris",
-  "unclassified"       = "Unclassified"
+  "haplotypic_duplication" = "Haplotypic dup",
+  "false_duplication"  = "False dup",
+  "extra_copy"         = "Extra copy",
+  "redundant"          = "Copy (undecided)",
+  "unplaced"           = "Unplaced"
 )
 
 classification_levels <- c(
   "chrom_assigned", "chrom_fragment", "chrom_unassigned", "organelle_complete",
-  "organelle_partial", "organelle_debris", "rDNA", "cobiont", "circular_element", "chrom_debris",
-  "debris", "unclassified"
+  "organelle_partial", "organelle_fragment", "rDNA", "cobiont", "circular_element",
+  "haplotypic_duplication", "false_duplication", "extra_copy", "redundant", "unplaced"
 )
 
 # ---------------------------------------------------------------------------

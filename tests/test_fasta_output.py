@@ -43,7 +43,8 @@ def query(tmp_path):
         "ctg2": "GGGCCCAT" * 40,
         "ctg3": "TTTTAAAAC" * 30,
         "circ1": "ATATGCGC" * 20,
-        "deb1": "CCCCGGGGA" * 10,
+        "dup1": "CCCCGGGGA" * 10,
+        "unp1": "GATTACAG" * 12,
     }
     path = tmp_path / "query.fa"
     path.write_text("".join(f">{k}\n{v}\n" for k, v in seqs.items()))
@@ -82,7 +83,8 @@ def test_classified_fasta_layout(tmp_path, query):
         _clf("ctg2", "chr2A", "chrom_assigned", "chr2A"),
         _clf("ctg3", "chr2A_f1", "chrom_fragment", "chr2A"),
         _clf("circ1", "contig_1", "circular_element"),
-        _clf("deb1", "contig_2", "chrom_debris"),
+        _clf("dup1", "contig_2", "false_duplication"),
+        _clf("unp1", "contig_3", "unplaced"),
     ]
     prefix = tmp_path / "asm"
     paths = write_classified_fastas(
@@ -98,7 +100,10 @@ def test_classified_fasta_layout(tmp_path, query):
         "chr2A_f1": seqs["ctg3"],
     }
     assert read_fasta_sequences(paths["circles"]) == {"contig_1": seqs["circ1"]}
-    assert read_fasta_sequences(paths["debris"]) == {"contig_2": seqs["deb1"]}
+    assert read_fasta_sequences(paths["false_duplications"]) == {"contig_2": seqs["dup1"]}
+    assert read_fasta_sequences(paths["unplaced"]) == {"contig_3": seqs["unp1"]}
+    assert paths["haplotypic_duplications"].name == "asm.haplotypic_duplications.fasta.gz"
+    assert not fasta_has_records(paths["haplotypic_duplications"])
     assert not fasta_has_records(paths["cobionts"])
 
     plain = write_classified_fastas(qpath, clfs, {}, tmp_path / "p", compress=False)
@@ -569,7 +574,7 @@ def test_builtin_scaffolder_leaves_out_of_order_fragments_out(
     assert "RagTag location confidence" not in caplog.text
 
 
-def test_concatemer_unit_goes_to_organelles_and_whole_contig_to_debris(tmp_path):
+def test_concatemer_unit_goes_to_organelles_and_whole_contig_to_fragments(tmp_path):
     unit = "ACGTTGCAAGGC" * 10
     seq = "TT" + unit + unit + unit + "GG"
     q = tmp_path / "q.fa"
@@ -581,11 +586,11 @@ def test_concatemer_unit_goes_to_organelles_and_whole_contig_to_debris(tmp_path)
     paths = write_classified_fastas(q, clfs, {}, tmp_path / "asm")
     assert read_fasta_sequences(paths["organelles"]) == {
         "chrC": unit, "chrM": reverse_complement(unit)}
-    assert read_fasta_sequences(paths["debris"]) == {
+    assert read_fasta_sequences(paths["organelle_fragments"]) == {
         "chrC_concatemer": seq, "chrM_concatemer": seq}
 
 
-def test_contig_with_overlapping_ends_goes_to_debris_as_untrimmed(tmp_path):
+def test_contig_with_overlapping_ends_goes_to_fragments_as_untrimmed(tmp_path):
     unit = "ACGTTGCAAGGC" * 10
     seq = unit + unit[:30]
     q = tmp_path / "q.fa"
@@ -593,7 +598,7 @@ def test_contig_with_overlapping_ends_goes_to_debris_as_untrimmed(tmp_path):
     clfs = [_clf("ovl", "chrC", "organelle_complete", "chrC", organelle_unit=(0, len(unit), True))]
     paths = write_classified_fastas(q, clfs, {}, tmp_path / "asm")
     assert read_fasta_sequences(paths["organelles"]) == {"chrC": reverse_complement(unit)}
-    assert read_fasta_sequences(paths["debris"]) == {"chrC_untrimmed": seq}
+    assert read_fasta_sequences(paths["organelle_fragments"]) == {"chrC_untrimmed": seq}
 
 
 def test_organelles_written_with_their_layout(tmp_path):

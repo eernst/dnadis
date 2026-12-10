@@ -47,6 +47,7 @@ The main output file containing classification results and quality metrics for e
 | `original_name` | string | Original contig name from input FASTA |
 | `classification` | string | Classification category (see [Categories](#classification-categories)) |
 | `classification_confidence` | string | Confidence level: `high`, `medium`, or `low` (see [Confidence](#classification-confidence)) |
+| `insdc_role` | string | INSDC role of the class: `chromosome` (chromosome-scale `chrom_assigned`), `unlocalized` (other `chrom_assigned`, `chrom_fragment`), `organelle` (`organelle_complete`, `organelle_partial`), `removed` (`haplotypic_duplication`, `false_duplication`, `cobiont`, `organelle_fragment`), `unplaced` (all others) |
 | `reversed` | yes/no | Whether the contig was reverse-complemented to match reference orientation |
 | `cobiont_taxid` | integer | NCBI taxonomy ID (only for `cobiont` classification) |
 | `cobiont_sci` | string | Scientific name of cobiont organism |
@@ -75,6 +76,8 @@ These columns describe how much of a chromosome a contig represents, from refere
 | `redundancy_cov` | float | Fraction of this contig aligned within `redundancy_region`. Near 1 when the contig's sequence is already in an assembled chromosome (allelic copy, duplicated copy, assembly duplicate); low for unique sequence. |
 | `redundancy_identity` | float | Gap-compressed identity (1 − minimap2 `de`) over those alignments, weighted by alignment length. |
 | `target_depth_ratio` | float | Median read depth over `redundancy_region` ÷ single-copy depth (as for `depth_ratio`). Requires `--reads`. With `depth_ratio`: both ≈0.5 for an allelic copy of a heterozygous region (reads split by allele) or for near-identical copies reads cannot tell apart; this contig ≈1 or more for a copy present in the genome in addition to the chromosome's. Copies count as haplotypes when both are at ≤ 0.75 of the matched chromosome contig's `depth_ratio` (of single-copy depth when that is below 1): where that contig holds two collapsed copies (≈2), copies the assembler did assemble apart are both ≈1. With `--scaffold`, these columns keep `chrom_fragment` copies out of joins (`scaffold_exclusion`); with `--sister-anchoring`, they block sister promotion (`no_call_redundant`). |
+| `copy_sites` | string | Pooled read support at the substitutions between this contig and `redundancy_region`, as `allelic/error/ambiguous/low-depth` site counts (up to 200 sites). At each site the reads of both copies are counted together: a site is allelic when both bases are carried by ≥25% of them, an assembly error at ≤10%, low-depth below 6 reads. Tested only for copies with the contig at 0.3–0.75× (the classes the reads decide); needs the depth alignment (kept until phase 12, then removed unless `--keep-depth-bam`; cached in `read_depth/copy_sites.json`). A depth cache whose alignment was removed before any read test ran (older dnadis versions) realigns the reads once. |
+| `copy_verdict` | string | `allelic` or `error` when ≥60% of ≥3 informative sites agree, else empty. |
 | `rearrangement_candidates` | string | Comma-separated list of off-target reference chromosomes with significant synteny span (fraction ≥ `--rearrangement-threshold`), indicating potential rearrangements such as homeologous exchanges; in protein mode, homeolog entries mostly reflect protein best hits switching between homeologs |
 
 ### Sister-Assembly Anchoring Columns
@@ -120,7 +123,7 @@ These columns provide the underlying evidence used to determine classification c
 | `organelle_len_ratio` | float | Organelle contigs: contig length / reference length (above 1 for concatemers and long mitochondrial graph walks) |
 | `organelle_ref` | string | Organelle contigs: the organelle reference the contig matches best, `chrC`/`chrM`, or `chrC_A` etc. when the reference has one per species (see README, Organelle references) |
 | `organelle_ref_margin` | float | Organelle contigs, with several species' references for the organelle: identity to the best reference minus identity to the next species' reference. Empty with one reference |
-| `organelle_unit` | string | `organelle_complete` chrC cut from a tandem concatemer, or trimmed from a contig whose ends overlap: the unit written to `organelles.fasta.gz`, as 1-based `start-end` on the contig and the strand it reads on, e.g. `41747-182188(+)`. The other `organelle_*` columns then describe the unit, while `length` stays the contig's. The whole contig is in `debris.fasta.gz` as `chrC_concatemer` (two or more copies) or `chrC_untrimmed`. Empty otherwise |
+| `organelle_unit` | string | `organelle_complete` chrC cut from a tandem concatemer, or trimmed from a contig whose ends overlap: the unit written to `organelles.fasta.gz`, as 1-based `start-end` on the contig and the strand it reads on, e.g. `41747-182188(+)`. The other `organelle_*` columns then describe the unit, while `length` stays the contig's. The whole contig is in `organelle_fragments.fasta.gz` as `chrC_concatemer` (two or more copies) or `chrC_untrimmed`. Empty otherwise |
 | `organelle_origin` | string | `organelle_complete` and `organelle_partial`: the contig position written as base 1 of the organelle sequence and the strand it is read on, e.g. `52311(-)`. Empty otherwise |
 | `organelle_layout` | string | How that start and strand were chosen (`--organelle-layout`): `refseq` (a circular plastome starting at the first base of its large single-copy region, next to *psbA*, with *psbA* on the minus strand), `reference` (the reference's strand and, for a circle, the position aligned to its first base) or `assembled`. Empty otherwise |
 | `organelle_ssc` | string | chrC circles: the plastome isomer, `as_reference` or `opposite_to_reference` (the small single-copy region, between the two inverted repeat copies, aligns to the other strand of the reference than the large single-copy region; the sequence is not changed), or `no_inverted_repeats`. Empty otherwise |
@@ -213,15 +216,17 @@ These depth metrics are useful for:
 | `chrom_assigned` | Chromosome-length contig assigned to a reference chromosome |
 | `chrom_fragment` | Sub-chromosome-length contig with a passing reference assignment, representing unique chromosomal sequence too short to be called a full chromosome. Included with chromosomes in `chrs.fasta.gz`, the per-subgenome FASTAs, and the compleasm `chrs` subset. Distinguished from `chrom_debris` by reference-footprint containment: a fragment is reclassified as `chrom_debris` only if its reference footprint is largely contained (≥80%) within a longer placed contig's footprint AND its chain identity to the reference is ≥ `--fragment-debris-min-identity` (0.98 gap-compressed in nucleotide mode, 0.90 amino-acid in protein mode). Against a sister-species reference, whole chromosomes reach 0.84–0.96 gap-compressed identity, so the nucleotide floor admits only copies of the reference's own genotype. Fragment confidence drops to `medium` below 0.85 and `low` below 0.80 chain identity in nucleotide mode (0.8 and 0.5 in protein mode). |
 | `chrom_unassigned` | Chromosome-length contig without reference assignment (novel or failed synteny gates) |
-| `organelle_complete` | One contig holds the organelle genome (chrC or chrM): it covers ≥ `--organelle-min-ref-cov` of the reference, ≥ `--organelle-min-cov` of the contig aligns, and its length is within the organelle's min/max ratio to the reference; a chrC contig's ends must also meet on the reference (`--chrC-max-end-gap`), whether or not the assembler marked it circular. Candidates are ranked whole circles first (chrC: no reference sequence missing where the ends meet; chrM: marked circular), then by length closest to the reference; the others become `organelle_debris` |
+| `organelle_complete` | One contig holds the organelle genome (chrC or chrM): it covers ≥ `--organelle-min-ref-cov` of the reference, ≥ `--organelle-min-cov` of the contig aligns, and its length is within the organelle's min/max ratio to the reference; a chrC contig's ends must also meet on the reference (`--chrC-max-end-gap`), whether or not the assembler marked it circular. Candidates are ranked whole circles first (chrC: no reference sequence missing where the ends meet; chrM: marked circular), then by length closest to the reference; the others become `organelle_fragment` |
 | `organelle_partial` | When no single contig passes, the fewest contigs (each ≥ `--organelle-min-cov` aligned) that together cover ≥ `--organelle-set-min-ref-cov` of the reference, named `chrM_1`, `chrM_2`, … in selection order. Written to `*.organelles.fasta.gz` |
-| `organelle_debris` | Other contig with ≥50% of its length aligned to an organelle reference; each contig is assigned to the organelle it matches best (aligned fraction × identity) |
-| `rDNA` | Contig made up mostly of 45S rDNA: seed BLAST coverage ≥ `--rdna-min-cov`, or rDNA array span coverage ≥ `--rdna-min-cov` after the consensus step (which can reroute `chrom_fragment`, debris and unclassified contigs). Named `contig_N`. If the contig also passed the synteny gate, `assigned_ref_id` is kept as a "homologous to chrN" annotation; this rests on rDNA similarity, which is shared between NORs. Written to `*.rdna.fasta.gz` and not scaffolded unless `--scaffold-rdna-contigs`. |
+| `organelle_fragment` | Other contig with ≥50% of its length aligned to an organelle reference; each contig is assigned to the organelle it matches best (aligned fraction × identity) |
+| `rDNA` | Contig made up mostly of 45S rDNA: seed BLAST coverage ≥ `--rdna-min-cov`, or rDNA array span coverage ≥ `--rdna-min-cov` after the consensus step (which can reroute `chrom_fragment`, copy-class and unplaced contigs). Named `contig_N`. If the contig also passed the synteny gate, `assigned_ref_id` is kept as a "homologous to chrN" annotation; this rests on rDNA similarity, which is shared between NORs. Written to `*.rdna.fasta.gz` and not scaffolded unless `--scaffold-rdna-contigs`. |
 | `cobiont` | Sequence from a co-occurring organism (symbiont, commensal, etc.) |
 | `circular_element` | Circular contig (per assembler evidence) that is not better explained as an organelle, rDNA, or cobiont — an extrachromosomal circular DNA (eccDNA) candidate rather than part of a linear nuclear chromosome. Rerouted from `chrom_fragment`/`chrom_debris`/`chrom_unassigned`/`debris`/`unclassified`; `assigned_ref_id` is kept as a "homologous to chrN" annotation. Written to `*.circles.fasta.gz` and excluded from `chrs.fasta.gz`, the compleasm `chrs` subset, phylogeny, and scaffolding. Circularity is resolved from `--circular-fasta`/`--circular-list`, an auto-detected `*.circ.fasta*` sibling of the query, or the hifiasm `ptg*c`/`h1tg*c` circular name suffix. See `is_circular` / `depth_ratio` for the orthogonal circularity and amplification signals. |
-| `chrom_debris` | High-coverage (≥80%), high-identity (≥98% gap-compressed, primary alignments) duplicate of an assembled chromosome, or a sub-chromosome-length contig whose reference footprint is redundant with a longer placed contig |
-| `debris` | Assembly debris with reference homology (≥50% coverage) or protein hits (≥2) |
-| `unclassified` | Could not be classified (below chromosome-length threshold) |
+| `haplotypic_duplication` | Copy of a chromosome region (≥80% of the contig in one window of a chromosome-length contig, identity ≥ `--haplotig-min-identity`) carrying the other haplotype: contig ≤0.75× single-copy depth (of the matched chromosome contig's depth when that holds collapsed copies), contig + region ≤ `--haplotig-max-depth-sum`, and no assembly-error verdict from the reads at the substitutions between the copies (`copy_verdict`). A `chrom_fragment` becomes one only when the matched contig is assigned to its own reference chromosome (half-depth gametologs and paralogs also meet the depth rules) |
+| `false_duplication` | Copy of a chromosome region that is the same sequence: error verdict (the pooled reads carry one base at the substitutions), contig <0.3×, or ≥99.9% identical with no verdict |
+| `extra_copy` | Copy of a chromosome region with the contig at >0.75× (segmental duplication, extra homeolog, collapsed repeat), or at haplotype depth beside a full-depth region |
+| `redundant` | Copy of a chromosome region whose kind the evidence does not decide: no read depth, no depth over the region, or (for a `chrom_debris`) no single window of a chromosome contig holding it |
+| `unplaced` | Unique sequence with no chromosome placement |
 
 ### Classification Confidence
 
@@ -254,13 +259,14 @@ The `classification_confidence` column indicates how certain the classification 
 | `chrom_unassigned` | — | GC deviation <2σ | GC deviation ≥2σ |
 | `organelle_complete` | Reference coverage ≥98% | Reference coverage <98% | — |
 | `organelle_partial` | — | Always | — |
-| `organelle_debris` | — | Contig aligned ≥60% | Contig aligned <60% |
+| `organelle_fragment` | — | Contig aligned ≥60% | Contig aligned <60% |
 | `rDNA` | Coverage ≥80% AND identity ≥95% | Coverage 50-80% OR identity <95% | Coverage <60% |
 | `cobiont` | Coverage ≥80% OR GC deviation >2σ | Coverage 50-80% | Coverage <50% |
 | `circular_element` | Always (assembler circularity is strong structural evidence) | — | — |
-| `chrom_debris` | Coverage ≥90%, identity ≥99.5%, GC deviation <3σ | Coverage 80-90% OR identity 98-99.5% OR GC deviation ≥3σ | Coverage 80-90% or identity <99.5%, AND GC deviation ≥3σ |
-| `debris` | Coverage ≥80% OR ≥5 protein hits | Coverage 50-80% OR 2-5 protein hits | GC deviation >3σ AND no synteny |
-| `unclassified` | — | — | Always (no evidence) |
+| `haplotypic_duplication`, `false_duplication` | Decided by the reads at the substitutions between the copies | Depth alone | No read depth |
+| `extra_copy` | — | Always | — |
+| `redundant` | — | — | Always |
+| `unplaced` | Reference coverage ≥80% OR ≥5 protein hits | Coverage 50-80% OR 2-5 protein hits | No evidence, or GC deviation >3σ AND no synteny |
 
 **`chrom_assigned` confidence** is set in three steps, each applied to the result of the one before:
 
@@ -284,7 +290,7 @@ Step 3 can undo a GC demotion to `medium` (2-3σ) but not to `low` (>3σ), so a 
 
 ## sister_anchoring.tsv
 
-Written to `{output_dir}/sister_anchoring/` with `--sister-anchoring`. One row per revisited contig: length ≥ `--sister-min-len`, less than `--sister-max-ref-frac` of its length aligned to the reference, and classified `chrom_assigned`, `chrom_fragment`, `chrom_unassigned`, `debris` or `unclassified` in the first pass.
+Written to `{output_dir}/sister_anchoring/` with `--sister-anchoring`. One row per revisited contig: length ≥ `--sister-min-len`, less than `--sister-max-ref-frac` of its length aligned to the reference, and classified `chrom_assigned`, `chrom_fragment`, `chrom_unassigned`, `extra_copy`, `redundant` or `unplaced` in the first pass (`debris` or `unclassified` in results of earlier versions).
 
 | Column | Type | Description |
 |--------|------|-------------|
@@ -532,7 +538,7 @@ The assembly report adds a "Reference chromosomes" row to its BUSCO Completeness
 | 2 | integer | Gap start, 0-based |
 | 3 | integer | Gap end, exclusive |
 
-Organelle columns: `chrC_found` / `chrM_found` are `yes` (one `organelle_complete` contig), `partial` (an `organelle_partial` set) or `no`; `chrC_n_contigs` / `chrM_n_contigs` count those contigs; `chrC_ref_cov` / `chrM_ref_cov` give the fraction of the reference they cover (combined, for a set), and `chrC_ref_name` / `chrM_ref_name` name that reference (`chrC_A` etc. with per-species references). `organelle_bp` sums `organelle_complete`, `organelle_partial` and `organelle_debris`.
+Organelle columns: `chrC_found` / `chrM_found` are `yes` (one `organelle_complete` contig), `partial` (an `organelle_partial` set) or `no`; `chrC_n_contigs` / `chrM_n_contigs` count those contigs; `chrC_ref_cov` / `chrM_ref_cov` give the fraction of the reference they cover (combined, for a set), and `chrC_ref_name` / `chrM_ref_name` name that reference (`chrC_A` etc. with per-species references). `organelle_bp` sums `organelle_complete`, `organelle_partial` and `organelle_fragment`. `haplotypic_duplication_bp`, `false_duplication_bp`, `extra_copy_bp`, `redundant_bp` and `unplaced_bp` give the bp of each copy class and of unplaced contigs. `heterozygosity` is heterozygous sites per base (two bases each carried by ≥3 reads and ≥25% of them) over about 10 Mb of 1-kb windows of the `chrom_assigned` contigs at 0.75–1.25× single-copy depth; empty without `--reads`.
 
 ## misjoins.tsv
 
@@ -855,7 +861,7 @@ A comprehensive, self-contained HTML report that aggregates all analysis results
 | **Read Depth Analysis** | Interactive depth overview (if `--reads` provided); depth summary by category (mean, median, CV, breadth) |
 | **Organelles & rDNA** | Organelle and rDNA summary tables (conditional on detected contigs); rDNA annotations if rDNA consensus building ran (default) |
 | **Cobionts** | Interactive cobiont table (conditional on detected cobionts) |
-| **Unclassified & Debris** | Table of unclassified and debris contigs with reasons |
+| **Copies & Unplaced Contigs** | Copy-class, `chrom_unassigned` and unplaced contigs with the region each copies, identity, depths and the read verdict |
 
 ### Interactive Widgets
 

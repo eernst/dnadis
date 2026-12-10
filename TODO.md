@@ -1,64 +1,40 @@
 # TODO
 
-## Stage 2: haplotig, assembly duplicate and extra-copy classes
+## Copy classes: open items
 
-Stage 1 (`detection/redundancy.py`) writes the `redundancy_*` and
-`target_depth_ratio` contig_summary columns: the best window of each
-non-chromosome-length contig on the assembly's chromosome-length contigs,
-its gap-compressed identity, and the depth of the contig and of the matched
-region. Classes do not use them yet. Stage 2 dissolves `chrom_debris` and
-`debris` and sorts their contigs on two axes:
+The copy classes (`classification/copies.py`) replaced `chrom_debris`,
+`debris` and `unclassified`. Still open:
 
-1. Relation to the assembly's own chromosomes, within the contig's own
-   subgenome set: redundant (a collinear match over ≥ ~80% of the contig),
-   partial, or unique (scattered repeat-only hits).
-2. Depth of the contig and of the region it matches (needs `--reads`).
-
-| Class | Evidence | FASTA |
-|---|---|---|
-| `chrom_fragment` | unique, placed on the reference (unchanged) | chrs |
-| `haplotig` | redundant, ≥ 98% and < 99.9% identical, contig and matched region both ~0.5× (reads separate the alleles) | haplotigs |
-| `assembly_duplicate` | redundant, ≥ 99.9% identical with reads split between the copies (mosdepth runs without a MAPQ filter, so each reads ~0.5×), or contig < 0.3× | duplicates |
-| `extra_copy` | redundant, contig ≥ ~0.8×: a segmental duplication or an extra homeolog of a region at ~1×, flagged as collapsed or amplified at ≥ 1.5× (`depth_ratio`) | extra_copies |
-| `foreign` (candidate) | low depth, closer to the reference or a sister assembly than to the contig's own chromosomes | foreign, or cobionts |
-| `redundant` | redundant, but no read depth | redundant |
-
-Each class gets its own report colour and comparison columns. The
-non-synteny `debris` class (reference coverage > 50% or ≥ 2 protein hits,
-no `best_ref`) goes too: its contigs are sorted on the same axes, and those
-with no evidence become `unclassified`. `organelle_debris` could become
-`organelle_fragment` (likely nuclear insertions of organelle DNA, or partial
-organelle genomes).
-
-Without reads, unique contigs and contigs with no evidence are sorted as
-above, and redundant ones go to `redundant`, since haplotig, duplicate and
-extra copy differ only in depth. Still to decide: whether ≥ 99.9% copies
-without reads are `assembly_duplicate` (as `is_own_assembly_copy()` already
-treats them for scaffolding and sister anchoring, where only the haplotig
-arm needs depth) or `redundant` with the rest.
-
-Cases it has to cover:
-
-- On a chromosome split into query subgenome sets, a fragment whose
-  reference footprint every full-length copy already covers, but that is
-  not near-identical to any of them, is flagged `subgenome_basis =
-  extra_copy` and left without a set. It stays `chrom_fragment` (in
-  `chrs.fasta.gz`); scaffolding emits it on its own and phylogeny BUSCO
-  extraction skips it.
-- Full-depth homeologous copies ≥ 98% identical still become `chrom_debris`
-  through the phase-6 gate. `is_own_assembly_copy()` needs the depth test
-  there too.
-- In a polyploid, a fragment of one subgenome set aligns at 95–99% to the
-  other set's chromosome. Compare a fragment only with chromosomes of its
-  own set, at an identity above the assembly's identity between sets.
-- The footprint-containment route to `chrom_debris` gates on chain identity
-  to the *reference* (`--fragment-debris-min-identity`, 0.98 gap-compressed
-  in nucleotide mode), which a divergent reference never reaches. Coverage
-  by the assembled copies catches these contigs whatever the reference
-  distance.
-
-Read depth is collected before classification (phase 12) since the phase
-reorder, so these classes can use it.
+- **Foreign copies.** A low-depth contig closer to the reference or to a
+  sister assembly than to the contig's own chromosomes (contamination by a
+  related line, or a sample mix-up) is now `false_duplication` (contig
+  < 0.3×) or `unplaced`. A `foreign` class (or a cobiont route) needs the
+  sister or reference identity next to the own-assembly one.
+- **Subgenome sets.** The redundancy alignment takes the best window on any
+  chromosome-length contig. In a polyploid, a fragment of one subgenome set
+  aligns at 95–99% to the other set's chromosome; at full depth it is
+  `extra_copy` (a `chrom_fragment` stays), but at half depth beside a
+  half-depth homeolog it can read as an allelic pair. Compare a fragment
+  only with chromosomes of its own set, at an identity above the assembly's
+  identity between sets.
+- **Fragments flagged `subgenome_basis = extra_copy`.** On a chromosome split
+  into query subgenome sets, a fragment whose reference footprint every
+  full-length copy already covers, but that is not near-identical to any of
+  them, stays `chrom_fragment` without a set; scaffolding emits it on its own
+  and phylogeny BUSCO extraction skips it. The copy classes leave it there
+  unless it is a haplotypic or false duplication.
+- **Full-depth homeologs through the phase-6 gate.** Full-depth homeologous
+  copies ≥ 98% identical become interim `chrom_debris` and then `extra_copy`,
+  not `chrom_fragment`. Judging them by their own set (above) would keep
+  them placed.
+- **Dosage of `extra_copy`.** The class holds both full-depth copies and
+  half-dosage third copies; a column for the copy's dosage (from
+  `depth_ratio`) would separate them in the reports.
+- **ENA list files.** Write the chromosome and unlocalised lists from
+  `insdc_role` (and AGP for scaffolds) for submission.
+- **Read test without the alignment.** A rerun whose depth BAM was removed
+  reuses the pairs it tested before; new pairs go untested. Realigning only
+  the reads of those pairs' regions would avoid a full realignment.
 
 ## True contaminant (adapter / vector) detection phase
 

@@ -136,6 +136,8 @@ CONFIG_SCHEMA: Dict[str, Dict[str, str]] = {
         "chr_debris_min_cov": "chr_debris_min_cov",
         "chr_debris_min_identity": "chr_debris_min_identity",
         "fragment_debris_min_identity": "fragment_debris_min_identity",
+        "haplotig_min_identity": "haplotig_min_identity",
+        "haplotig_max_depth_sum": "haplotig_max_depth_sum",
     },
     "thresholds_cobiont": {
         "cobiont_min_score": "cobiont_min_score",
