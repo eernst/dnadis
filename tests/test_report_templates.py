@@ -598,3 +598,83 @@ source("{tmp_path / 'legend.R'}")
     assert proc.returncode == 0, proc.stderr[-3000:]
     assert "Read depth of every 500 bp window" in proc.stdout
     assert "the same reads" in proc.stdout
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_pairwise_ribbons_keep_dnadis_names():
+    """Pairwise macro_blocks already use dnadis names (chrs.fasta.gz), so the
+    names that place ribbons stay as they are; the input names are only added
+    for tooltips.  An input chr2 that dnadis named chr3 must not send a block
+    of dnadis chr2 to chr3."""
+    script = f"""
+suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
+pw <- data.frame(left_assembly = "a", right_assembly = "b",
+                 ref_id = c("chr2", "chr3"), contig = c("chr2", "chr3"))
+lookup <- data.frame(assembly = c("a", "a", "b", "b"),
+                     contig = c("chr2", "chr3", "chr2", "chr3"),
+                     original_name = c("chr2", "chr4", "chr3", "chr2"))
+out <- pairwise_input_names(pw, lookup)
+cat(out$ref_id, "\\n"); cat(out$contig, "\\n")
+cat(out$orig_ref_id, "\\n"); cat(out$orig_contig, "\\n")
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    lines = [line.split() for line in proc.stdout.splitlines()]
+    assert lines[0] == ["chr2", "chr3"]
+    assert lines[1] == ["chr2", "chr3"]
+    assert lines[2] == ["chr2", "chr4"]
+    assert lines[3] == ["chr3", "chr2"]
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_merge_collinear_blocks():
+    """Neighboring blocks of one contig pair and strand join when both gaps
+    are within max_gap_bp and the reference runs in strand order; a block of
+    another reference between them, a reference jump or a strand change does
+    not join."""
+    script = f"""
+suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
+blk <- function(ref, ctg, qs, qe, rs, re, strand = "+", bp = qe - qs, id = 0.9)
+  data.frame(ref_id = ref, contig = ctg, qstart = qs, qend = qe,
+             ref_start = rs, ref_end = re, strand = strand, union_bp = bp,
+             identity = id, qspan_bp = qe - qs)
+show <- function(df) for (i in seq_len(nrow(df)))
+  cat(df$ref_id[i], df$contig[i], df$strand[i], df$qstart[i], df$qend[i],
+      df$ref_start[i], df$ref_end[i], df$union_bp[i], round(df$identity[i], 3), "\\n")
+# Three + blocks with 10 kb gaps, then a reference jump of 5 Mb.
+plus <- rbind(blk("r1", "c1", 0, 100e3, 0, 100e3, id = 0.9),
+              blk("r1", "c1", 110e3, 200e3, 110e3, 200e3, id = 1.0),
+              blk("r1", "c1", 210e3, 300e3, 205e3, 300e3, id = 0.9),
+              blk("r1", "c1", 310e3, 400e3, 5.3e6, 5.4e6))
+show(merge_collinear_blocks(plus, 50e3))
+cat("--\\n")
+# - strand: reference descends along the query.
+minus <- rbind(blk("r1", "c2", 0, 100e3, 900e3, 1e6, "-"),
+               blk("r1", "c2", 120e3, 200e3, 780e3, 880e3, "-"))
+show(merge_collinear_blocks(minus, 50e3))
+cat("--\\n")
+# A 60 kb block of r2 between two r1 blocks ends the r1 run; a 5 kb one does
+# not when min_break_bp is 50 kb.
+ins <- rbind(blk("r1", "c3", 0, 100e3, 0, 100e3),
+             blk("r2", "c3", 101e3, 161e3, 0, 60e3),
+             blk("r1", "c3", 162e3, 200e3, 120e3, 158e3))
+show(merge_collinear_blocks(ins, 100e3, 50e3))
+cat("--\\n")
+small <- rbind(blk("r1", "c4", 0, 100e3, 0, 100e3),
+               blk("r2", "c4", 101e3, 106e3, 0, 5e3),
+               blk("r1", "c4", 107e3, 200e3, 107e3, 200e3))
+show(merge_collinear_blocks(small, 100e3, 50e3))
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    groups = [[line.split() for line in g.strip().splitlines()]
+              for g in proc.stdout.split("--")]
+    plus, minus, ins, small = groups
+    assert plus == [["r1", "c1", "+", "0", "3e+05", "0", "3e+05", "280000", "0.932"],
+                    ["r1", "c1", "+", "310000", "4e+05", "5300000", "5400000", "90000", "0.9"]]
+    assert minus == [["r1", "c2", "-", "0", "2e+05", "780000", "1e+06", "180000", "0.9"]]
+    assert [row[0] for row in ins] == ["r1", "r2", "r1"]
+    assert [row[0] for row in small] == ["r1", "r2"]
+    assert small[0][3:5] == ["0", "2e+05"]

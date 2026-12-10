@@ -2106,27 +2106,12 @@ if (!is.null(all_agp_df) && nrow(all_agp_df) > 0 && nrow(asm_lookup_df) > 0) {
   }
 }
 
-# --- Fix pairwise macro_blocks: map original contig names -> renamed names ---
-# Preserve the original names in parallel columns (orig_ref_id / orig_contig)
-# so ribbon tooltips can show "original (dnadis)" like the assembly report.
-if (!is.null(pairwise_macro_df) && nrow(asm_lookup_df) > 0) {
-  left_map <- asm_lookup_df %>%
-    distinct(assembly, original_name, .keep_all = TRUE) %>%
-    select(left_assembly = assembly, original_name, new_ref_id = contig)
-  right_map <- asm_lookup_df %>%
-    distinct(assembly, original_name, .keep_all = TRUE) %>%
-    select(right_assembly = assembly, original_name, new_contig = contig)
-  pairwise_macro_df <- pairwise_macro_df %>%
-    mutate(orig_ref_id = ref_id, orig_contig = contig) %>%
-    left_join(left_map, by = c("left_assembly", "ref_id" = "original_name")) %>%
-    mutate(ref_id = coalesce(new_ref_id, ref_id)) %>%
-    select(-new_ref_id) %>%
-    left_join(right_map, by = c("right_assembly", "contig" = "original_name")) %>%
-    mutate(contig = coalesce(new_contig, contig)) %>%
-    select(-new_contig)
-} else if (!is.null(pairwise_macro_df)) {
-  pairwise_macro_df <- pairwise_macro_df %>%
-    mutate(orig_ref_id = ref_id, orig_contig = contig)
+# --- Input names of pairwise contigs, for tooltips ---
+# Pairwise macro_blocks name contigs as in chrs.fasta.gz, i.e. by their dnadis
+# names, on both sides.  orig_ref_id / orig_contig hold the input names, so
+# ribbon tooltips can show "input (dnadis)" like the assembly report.
+if (!is.null(pairwise_macro_df)) {
+  pairwise_macro_df <- pairwise_input_names(pairwise_macro_df, asm_lookup_df)
 }
 
 # --- Reference-origin lookup for pairwise ribbon coloring ---
@@ -2317,6 +2302,7 @@ build_synteny_plot <- function(sg) {
   # chr2A_c1 + chr2A_c2 which need more horizontal space).
   max_ref_len <- max(sg_chr$ref_len)
   x_scale <- max_ref_len / 0.8  # ref pill up to 0.8 units for the largest chrom
+  ribbon_min_width <- 0.005     # narrowest ribbon drawn, in plot units
 
   pill_gap <- 0.40  # gap between adjacent pills within the same column
 
@@ -2659,16 +2645,24 @@ build_synteny_plot <- function(sg) {
   # Presence set for (row_name, chrom_id) — used by non-adjacent ribbon coverage check
   pill_chrom_set <- unique(paste(pill_lookup$row_name, pill_lookup$chrom_id, sep = "\x01"))
 
+  # Neighboring collinear blocks are drawn as one ribbon when their gaps are
+  # narrower than the narrowest ribbon drawn (ribbon_min_width).
+  ribbon_max_gap_bp <- ribbon_min_width * x_scale
+
   # Pre-split pairwise macro_blocks by (left_assembly, right_assembly) for O(1) lookup
   pairwise_by_pair <- if (!is.null(pairwise_macro_df)) {
     pw_filtered <- pairwise_macro_df %>% filter(qspan_bp >= min_span)
     if (n_subgenomes > 1) pw_filtered <- pw_filtered %>% filter(subgenome == sg)
-    split(pw_filtered, paste(pw_filtered$left_assembly, pw_filtered$right_assembly, sep = "\x01"))
+    lapply(split(pw_filtered, paste(pw_filtered$left_assembly, pw_filtered$right_assembly,
+                                    sep = "\x01")),
+           merge_collinear_blocks, max_gap_bp = ribbon_max_gap_bp)
   } else { NULL }
 
   # Pre-split per-assembly macro_blocks by assembly for O(1) lookup
   per_asm_by_asm <- if (!is.null(per_asm_macro_df)) {
-    split(per_asm_macro_df, per_asm_macro_df$assembly)
+    lapply(split(per_asm_macro_df, per_asm_macro_df$assembly),
+           merge_collinear_blocks, max_gap_bp = ribbon_max_gap_bp,
+           min_break_bp = min_span)
   } else { NULL }
 
   # --- Build ribbon polygons ---
@@ -2700,8 +2694,8 @@ build_synteny_plot <- function(sg) {
     ms_contig_new <- if ("contig_new" %in% names(macro_src)) as.character(macro_src$contig_new) else NULL
     ms_contig    <- as.character(macro_src$contig)
     # Original (pre-rename) contig names for tooltip "input (dnadis)" display.
-    # orig_ref_id / orig_contig exist on pairwise macros (see :1467); for
-    # per-assembly macros the `contig` column is already the original.
+    # orig_ref_id / orig_contig exist on pairwise macros (pairwise_input_names());
+    # for per-assembly macros the `contig` column is already the original.
     ms_orig_ref_id <- if ("orig_ref_id" %in% names(macro_src))
       as.character(macro_src$orig_ref_id) else NULL
     ms_orig_contig <- if ("orig_contig" %in% names(macro_src))
@@ -2796,7 +2790,7 @@ build_synteny_plot <- function(sg) {
 
         # Skip color segments too narrow to see — these create invisible SVG
         # polygons that cause ghost hovers on unrelated chromosomes
-        if (seg_tx_right - seg_tx_left < 0.005) next
+        if (seg_tx_right - seg_tx_left < ribbon_min_width) next
         seg_bx_left  <- pos_to_x(r_start + frac_s * (r_end - r_start), bot_len, bot_xl, bot_w)
         seg_bx_right <- pos_to_x(r_start + frac_e * (r_end - r_start), bot_len, bot_xl, bot_w)
 

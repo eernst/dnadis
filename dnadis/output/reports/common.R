@@ -650,3 +650,91 @@ hide_strong_supports <- function(labels, kinds) {
     if (all(parts >= thr)) "" else lbl
   }, character(1), USE.NAMES = FALSE)
 }
+
+# Joins neighboring synteny blocks of one contig pair (ref_id, contig) and
+# strand whose query and reference gaps are both at most max_gap_bp and whose
+# reference positions run in the order the strand gives.  Blocks are the
+# pieces chaining leaves between indels and repeat insertions; at plot
+# resolution their gaps cannot be seen, and drawn one by one most are too
+# narrow to draw at all.  A block of another reference or strand spanning at
+# least min_break_bp of query, with its midpoint past the run's last block,
+# ends the run, so an insert from elsewhere is not drawn over.  Coordinates
+# become the run's extent, union_bp the sum and identity the union_bp-weighted
+# mean; other columns come from the run's first block.
+merge_collinear_blocks <- function(df, max_gap_bp, min_break_bp = 0) {
+  if (is.null(df) || nrow(df) < 2) return(df)
+  df <- df[order(df$contig, df$qstart, df$qend), , drop = FALSE]
+  n <- nrow(df)
+  ctg <- as.character(df$contig); ref <- as.character(df$ref_id)
+  strand <- as.character(df$strand)
+  qs <- as.numeric(df$qstart); qe <- as.numeric(df$qend)
+  rs <- as.numeric(df$ref_start); re <- as.numeric(df$ref_end)
+  key <- paste(ref, strand, sep = "\x01")
+  run <- integer(n)
+  n_run <- 0L
+  # Open runs of the current contig, by reference and strand: run id, query
+  # end, and the reference end the next block continues from.
+  open_id <- integer(0); open_q <- numeric(0); open_r <- numeric(0)
+  for (i in seq_len(n)) {
+    if (i == 1 || ctg[i] != ctg[i - 1]) {
+      open_id <- integer(0); open_q <- numeric(0); open_r <- numeric(0)
+    }
+    k <- key[i]
+    minus <- strand[i] == "-"
+    if (qe[i] - qs[i] >= min_break_bp) {
+      mid <- (qs[i] + qe[i]) / 2
+      shut <- names(open_id) != k & open_q < mid
+      open_id <- open_id[!shut]; open_q <- open_q[!shut]; open_r <- open_r[!shut]
+    }
+    joined <- FALSE
+    if (k %in% names(open_id)) {
+      q_gap <- qs[i] - open_q[[k]]
+      r_gap <- if (minus) open_r[[k]] - re[i] else rs[i] - open_r[[k]]
+      joined <- abs(q_gap) <= max_gap_bp && abs(r_gap) <= max_gap_bp
+    }
+    if (joined) {
+      run[i] <- open_id[[k]]
+      open_q[[k]] <- max(open_q[[k]], qe[i])
+      open_r[[k]] <- if (minus) min(open_r[[k]], rs[i]) else max(open_r[[k]], re[i])
+    } else {
+      n_run <- n_run + 1L
+      run[i] <- n_run
+      open_id[k] <- n_run; open_q[k] <- qe[i]
+      open_r[k] <- if (minus) rs[i] else re[i]
+    }
+  }
+  if (n_run == n) return(df)
+  first <- !duplicated(run)
+  out <- df[first, , drop = FALSE]
+  bp <- as.numeric(df$union_bp)
+  out$qstart <- as.vector(tapply(qs, run, min))
+  out$qend <- as.vector(tapply(qe, run, max))
+  out$ref_start <- as.vector(tapply(rs, run, min))
+  out$ref_end <- as.vector(tapply(re, run, max))
+  out$union_bp <- as.vector(tapply(bp, run, sum))
+  if ("identity" %in% names(df)) {
+    w <- ifelse(is.na(bp) | bp <= 0, 1, bp)
+    out$identity <- as.vector(tapply(as.numeric(df$identity) * w, run, sum) /
+                                tapply(w, run, sum))
+  }
+  if ("qspan_bp" %in% names(df)) out$qspan_bp <- out$qend - out$qstart
+  out
+}
+
+# Adds the input names of pairwise contigs (orig_ref_id for the left assembly,
+# orig_contig for the right) to pairwise macro_blocks, whose ref_id and contig
+# are dnadis names (pairwise alignments read chrs.fasta.gz).  lookup has the
+# columns assembly, contig (dnadis name) and original_name; names it lacks
+# (scaffolds) are kept.
+pairwise_input_names <- function(pw, lookup) {
+  pw$orig_ref_id <- as.character(pw$ref_id)
+  pw$orig_contig <- as.character(pw$contig)
+  if (is.null(lookup) || nrow(lookup) == 0) return(pw)
+  map <- setNames(as.character(lookup$original_name),
+                  paste(lookup$assembly, lookup$contig, sep = "\x01"))
+  left <- map[paste(pw$left_assembly, pw$ref_id, sep = "\x01")]
+  right <- map[paste(pw$right_assembly, pw$contig, sep = "\x01")]
+  pw$orig_ref_id <- ifelse(is.na(left), pw$orig_ref_id, unname(left))
+  pw$orig_contig <- ifelse(is.na(right), pw$orig_contig, unname(right))
+  pw
+}
