@@ -2631,11 +2631,17 @@ build_synteny_plot <- function(sg) {
 
   # Pre-split pairwise macro_blocks by (left_assembly, right_assembly) for O(1) lookup
   pairwise_by_pair <- if (!is.null(pairwise_macro_df)) {
-    pw_filtered <- pairwise_macro_df %>% filter(qspan_bp >= min_span)
+    pw_filtered <- pairwise_macro_df
     if (n_subgenomes > 1) pw_filtered <- pw_filtered %>% filter(subgenome == sg)
+    # Merged before the min_span filter, so collinear runs of shorter blocks
+    # are drawn, as for reference rows.
     lapply(split(pw_filtered, paste(pw_filtered$left_assembly, pw_filtered$right_assembly,
                                     sep = "\x01")),
-           merge_collinear_blocks, max_gap_bp = ribbon_max_gap_bp)
+           function(df) {
+             df <- merge_collinear_blocks(df, max_gap_bp = ribbon_max_gap_bp,
+                                          min_break_bp = min_span)
+             df[which(as.numeric(df$qspan_bp) >= min_span), , drop = FALSE]
+           })
   } else { NULL }
 
   # Pre-split per-assembly macro_blocks by assembly for O(1) lookup
@@ -2687,6 +2693,12 @@ build_synteny_plot <- function(sg) {
     ms_strand    <- as.character(macro_src$strand)
     ms_identity  <- as.numeric(macro_src$identity)
     ms_union_bp  <- as.numeric(macro_src$union_bp)
+    # Anchors of merged pairwise runs (merge_collinear_blocks()); reference
+    # rows have one piece per block and need none.
+    ms_q_anchors <- if (!gm$top_is_ref && "q_anchors" %in% names(macro_src))
+      macro_src$q_anchors else NULL
+    ms_r_anchors <- if (!gm$top_is_ref && "r_anchors" %in% names(macro_src))
+      macro_src$r_anchors else NULL
     n_blk <- nrow(macro_src)
 
     for (b in seq_len(n_blk)) {
@@ -2764,12 +2776,13 @@ build_synteny_plot <- function(sg) {
         frac_e <- cs_frac_end[seg_i]
         cid <- cs_cid[seg_i]
 
-        # Fractions are along the bottom contig; on the - strand the top
-        # runs the other way.
-        top_s <- if (strand_val == "-") 1 - frac_e else frac_s
-        top_e <- if (strand_val == "-") 1 - frac_s else frac_e
-        seg_tx_left  <- pos_to_x(l_start + top_s * (l_end - l_start), top_len, top_xl, top_w)
-        seg_tx_right <- pos_to_x(l_start + top_e * (l_end - l_start), top_len, top_xl, top_w)
+        # Fractions are along the bottom contig; top_range() maps them to the
+        # top, through the blocks of a merged run.
+        top <- top_range(frac_s, frac_e, l_start, l_end, r_start, r_end, strand_val,
+                         if (!is.null(ms_q_anchors)) ms_q_anchors[[b]],
+                         if (!is.null(ms_r_anchors)) ms_r_anchors[[b]])
+        seg_tx_left  <- pos_to_x(top[1], top_len, top_xl, top_w)
+        seg_tx_right <- pos_to_x(top[2], top_len, top_xl, top_w)
 
         # Skip color segments too narrow to see — these create invisible SVG
         # polygons that cause ghost hovers on unrelated chromosomes
@@ -2781,8 +2794,8 @@ build_synteny_plot <- function(sg) {
           tmp <- seg_bx_left; seg_bx_left <- seg_bx_right; seg_bx_right <- tmp
         }
 
-        seg_l_start <- l_start + top_s * (l_end - l_start)
-        seg_l_end   <- l_start + top_e * (l_end - l_start)
+        seg_l_start <- top[1]
+        seg_l_end   <- top[2]
         seg_r_start <- r_start + frac_s * (r_end - r_start)
         seg_r_end   <- r_start + frac_e * (r_end - r_start)
 
@@ -2800,7 +2813,8 @@ build_synteny_plot <- function(sg) {
           bot_orig = ms_orig_contig[b],
           cid = cid, l_start = seg_l_start, l_end = seg_l_end,
           r_start = seg_r_start, r_end = seg_r_end,
-          union_bp = ms_union_bp[b],
+          # The piece's share of the block's aligned bp.
+          union_bp = ms_union_bp[b] * (frac_e - frac_s),
           ident = ident_val, strand = strand_val)
       }
     }
@@ -2858,6 +2872,8 @@ build_synteny_plot <- function(sg) {
       pd_strand   <- as.character(pair_df$strand)
       pd_identity <- as.numeric(pair_df$identity)
       pd_union_bp <- as.numeric(pair_df$union_bp)
+      pd_q_anchors <- if ("q_anchors" %in% names(pair_df)) pair_df$q_anchors else NULL
+      pd_r_anchors <- if ("r_anchors" %in% names(pair_df)) pair_df$r_anchors else NULL
 
       for (b in seq_len(nrow(pair_df))) {
         tp <- pill_idx[[paste(r_top_asm, pd_ref_id[b], sep = "\x01")]]
@@ -2910,10 +2926,11 @@ build_synteny_plot <- function(sg) {
             if (mid_covered) next
           }
           frac_s <- cs_frac_start[seg_i]; frac_e <- cs_frac_end[seg_i]
-          top_s <- if (strand_val == "-") 1 - frac_e else frac_s
-          top_e <- if (strand_val == "-") 1 - frac_s else frac_e
-          seg_l_start <- l_start + top_s * (l_end - l_start)
-          seg_l_end   <- l_start + top_e * (l_end - l_start)
+          top <- top_range(frac_s, frac_e, l_start, l_end, r_start, r_end, strand_val,
+                           if (!is.null(pd_q_anchors)) pd_q_anchors[[b]],
+                           if (!is.null(pd_r_anchors)) pd_r_anchors[[b]])
+          seg_l_start <- top[1]
+          seg_l_end   <- top[2]
           seg_r_start <- r_start + frac_s * (r_end - r_start)
           seg_r_end   <- r_start + frac_e * (r_end - r_start)
           tx_left  <- pos_to_x(seg_l_start, top_len, top_xl, top_w)
@@ -2937,7 +2954,7 @@ build_synteny_plot <- function(sg) {
             bot_orig = pd_orig_contig[b],
             cid = cid, l_start = seg_l_start, l_end = seg_l_end,
             r_start = seg_r_start, r_end = seg_r_end,
-            union_bp = pd_union_bp[b],
+            union_bp = pd_union_bp[b] * (frac_e - frac_s),
             ident = ident_val, strand = strand_val)
         }
       }

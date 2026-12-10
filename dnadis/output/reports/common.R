@@ -652,15 +652,20 @@ hide_strong_supports <- function(labels, kinds) {
 }
 
 # Joins neighboring synteny blocks of one contig pair (ref_id, contig) and
-# strand whose query and reference gaps are both at most max_gap_bp and whose
-# reference positions run in the order the strand gives.  Blocks are the
+# strand whose query and reference gaps are both at most max_gap_bp, the
+# reference gap taken in the direction the strand gives (a step back of up to
+# max_gap_bp, as from a short tandem duplication, joins too).  Blocks are the
 # pieces chaining leaves between indels and repeat insertions; at plot
 # resolution their gaps cannot be seen, and drawn one by one most are too
 # narrow to draw at all.  A block of another reference or strand spanning at
 # least min_break_bp of query, with its midpoint past the run's last block,
-# ends the run, so an insert from elsewhere is not drawn over.  Coordinates
+# ends the run, so an insert from elsewhere is not drawn over.  A block that
+# continues no open run starts one beside them (a repeat copy or duplicated
+# stretch elsewhere on the reference), leaving them open.  Coordinates
 # become the run's extent, union_bp the sum and identity the union_bp-weighted
-# mean; other columns come from the run's first block.
+# mean; other columns come from the run's first block.  A run of several
+# blocks gets q_anchors and r_anchors (list columns): the query and reference
+# positions of its blocks' ends, which top_range() maps positions through.
 merge_collinear_blocks <- function(df, max_gap_bp, min_break_bp = 0) {
   if (is.null(df) || nrow(df) < 2) return(df)
   df <- df[order(df$contig, df$qstart, df$qend), , drop = FALSE]
@@ -672,41 +677,44 @@ merge_collinear_blocks <- function(df, max_gap_bp, min_break_bp = 0) {
   key <- paste(ref, strand, sep = "\x01")
   run <- integer(n)
   n_run <- 0L
-  # Open runs of the current contig, by reference and strand: run id, query
-  # end, and the reference end the next block continues from.
-  open_id <- integer(0); open_q <- numeric(0); open_r <- numeric(0)
+  # Open runs of the current contig: run id, reference and strand, query end,
+  # and the reference end the next block continues from.  One reference and
+  # strand can have several open runs, so a block aligned elsewhere on the
+  # same reference (a repeat copy) does not cut the run it lies in.
+  open_id <- integer(0); open_k <- character(0)
+  open_q <- numeric(0); open_r <- numeric(0)
   for (i in seq_len(n)) {
     if (i == 1 || ctg[i] != ctg[i - 1]) {
-      open_id <- integer(0); open_q <- numeric(0); open_r <- numeric(0)
+      open_id <- integer(0); open_k <- character(0)
+      open_q <- numeric(0); open_r <- numeric(0)
     }
     k <- key[i]
     minus <- strand[i] == "-"
+    # Runs the query has moved past can no longer be joined.
+    shut <- open_q < qs[i] - max_gap_bp
     if (qe[i] - qs[i] >= min_break_bp) {
       mid <- (qs[i] + qe[i]) / 2
-      shut <- names(open_id) != k & open_q < mid
-      open_id <- open_id[!shut]; open_q <- open_q[!shut]; open_r <- open_r[!shut]
+      shut <- shut | (open_k != k & open_q < mid)
     }
-    joined <- FALSE
-    nested <- FALSE
-    if (k %in% names(open_id)) {
-      q_gap <- qs[i] - open_q[[k]]
-      r_gap <- if (minus) open_r[[k]] - re[i] else rs[i] - open_r[[k]]
-      joined <- abs(q_gap) <= max_gap_bp && abs(r_gap) <= max_gap_bp
-      # A block starting well inside the open run (a duplicated stretch)
-      # stays apart and leaves the run open.
-      nested <- !joined && q_gap < -max_gap_bp
+    open_id <- open_id[!shut]; open_k <- open_k[!shut]
+    open_q <- open_q[!shut]; open_r <- open_r[!shut]
+    target <- 0L
+    same <- which(open_k == k)
+    if (length(same) > 0) {
+      q_gap <- qs[i] - open_q[same]
+      r_gap <- if (minus) open_r[same] - re[i] else rs[i] - open_r[same]
+      ok <- abs(q_gap) <= max_gap_bp & abs(r_gap) <= max_gap_bp
+      if (any(ok)) target <- same[ok][which.min(abs(r_gap[ok]))]
     }
-    if (joined) {
-      run[i] <- open_id[[k]]
-      open_q[[k]] <- max(open_q[[k]], qe[i])
-      open_r[[k]] <- if (minus) min(open_r[[k]], rs[i]) else max(open_r[[k]], re[i])
+    if (target > 0L) {
+      run[i] <- open_id[target]
+      open_q[target] <- max(open_q[target], qe[i])
+      open_r[target] <- if (minus) min(open_r[target], rs[i]) else max(open_r[target], re[i])
     } else {
       n_run <- n_run + 1L
       run[i] <- n_run
-      if (!nested) {
-        open_id[k] <- n_run; open_q[k] <- qe[i]
-        open_r[k] <- if (minus) rs[i] else re[i]
-      }
+      open_id <- c(open_id, n_run); open_k <- c(open_k, k)
+      open_q <- c(open_q, qe[i]); open_r <- c(open_r, if (minus) rs[i] else re[i])
     }
   }
   if (n_run == n) return(df)
@@ -729,7 +737,35 @@ merge_collinear_blocks <- function(df, max_gap_bp, min_break_bp = 0) {
                            NA_real_)
   }
   if ("qspan_bp" %in% names(df)) out$qspan_bp <- out$qend - out$qstart
+  members <- split(seq_len(n), run)
+  out$q_anchors <- I(lapply(members, function(ix)
+    if (length(ix) < 2) NULL else as.vector(rbind(qs[ix], qe[ix]))))
+  out$r_anchors <- I(lapply(members, function(ix)
+    if (length(ix) < 2) NULL
+    else if (strand[ix[1]] == "-") as.vector(rbind(re[ix], rs[ix]))
+    else as.vector(rbind(rs[ix], re[ix]))))
   out
+}
+
+# Reference (top) range of the piece of a ribbon between fractions frac_s and
+# frac_e of its query (bottom) span [r_start, r_end], within the ribbon's
+# reference span [l_start, l_end].  With the anchors of a merged run
+# (merge_collinear_blocks()), positions are mapped through the run's blocks,
+# so a piece boundary lands where its block puts it rather than where the
+# run's overall ratio of reference to query would; otherwise linearly,
+# reversed on the - strand.  Returns c(start, end).
+top_range <- function(frac_s, frac_e, l_start, l_end, r_start, r_end, strand,
+                      q_anchors = NULL, r_anchors = NULL) {
+  if (length(q_anchors) >= 2 && length(q_anchors) == length(r_anchors)) {
+    p <- r_start + c(frac_s, frac_e) * (r_end - r_start)
+    t <- stats::approx(q_anchors, r_anchors, xout = p, rule = 2,
+                       ties = mean)$y
+    t <- pmin(pmax(t, l_start), l_end)
+    return(c(min(t), max(t)))
+  }
+  top_s <- if (strand == "-") 1 - frac_e else frac_s
+  top_e <- if (strand == "-") 1 - frac_s else frac_e
+  c(l_start + top_s * (l_end - l_start), l_start + top_e * (l_end - l_start))
 }
 
 # Adds the input names of pairwise contigs (orig_ref_id for the left assembly,
@@ -753,10 +789,11 @@ pairwise_input_names <- function(pw, lookup) {
 # Reference-origin segments of the query stretch [q_start, q_end) from
 # intervals (qs, qe) of a contig aligned to reference chromosomes cid: in
 # query order, consecutive intervals of one chromosome joined, each clipped to
-# the stretch and to the end of the segment before it.  The segments then
-# cover the whole stretch: each reaches to the start of the next, the first
-# from q_start and the last to q_end.  Returns list(qstart, qend, cid,
-# total_bp), total_bp the aligned bp of each segment.
+# the stretch and to the end of the segment before it, after intervals at
+# least half covered by a longer one of another chromosome are dropped.  The
+# segments then cover the whole stretch: each reaches to the start of the
+# next, the first from q_start and the last to q_end.  Returns list(qstart,
+# qend, cid, total_bp), total_bp the aligned bp of each segment.
 origin_segments <- function(qs, qe, cid, q_start, q_end) {
   cs <- pmax(qs, q_start); ce <- pmin(qe, q_end)
   keep <- ce > cs
@@ -764,6 +801,16 @@ origin_segments <- function(qs, qe, cid, q_start, q_end) {
   empty <- list(qstart = numeric(0), qend = numeric(0), cid = character(0),
                 total_bp = numeric(0))
   if (length(cs) == 0) return(empty)
+  # An interval at least half covered by a longer one of another chromosome
+  # (a stretch aligned to both, e.g. a duplicated segment) gives way to it,
+  # whichever starts first.
+  len <- ce - cs
+  covered <- vapply(seq_along(cs), function(i) {
+    other <- cid != cid[i] & len > len[i]
+    any(other) &&
+      any(pmin(ce[other], ce[i]) - pmax(cs[other], cs[i]) >= 0.5 * len[i])
+  }, logical(1))
+  cs <- cs[!covered]; ce <- ce[!covered]; cid <- cid[!covered]
   ord <- order(cs, ce)
   cs <- cs[ord]; ce <- ce[ord]; cid <- cid[ord]
   s_qs <- numeric(0); s_qe <- numeric(0); s_cid <- character(0); s_bp <- numeric(0)
