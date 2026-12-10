@@ -1726,6 +1726,18 @@ def test_chain_of_copies_with_one_distant_hit_is_not_called():
     assert _ctgA_chrB(_run(rows)) == []
 
 
+def test_sparse_copies_over_a_short_reference_stretch_are_not_called():
+    """Two 20 kb copies 60 kb apart on the query, landing on different
+    parts of a 34 kb reference stretch: their blocks align about as much
+    reference as query, but the run spans 100 kb of query over 34 kb of
+    reference."""
+    row = _copies_chain_row([3_970_000, 3_984_000], copy_bp=20_000,
+                            gap=60_000)
+    rows = _on_target_outside((row[7], row[8])) + [row]
+    rows += _repeat_partner_rows(2_000_000)
+    assert _ctgA_chrB(_run(rows)) == []
+
+
 def test_sparsely_aligned_single_copy_segment_is_called():
     """A divergent segment aligned over a third of its query span: its
     blocks align as much reference as query, whatever the gaps."""
@@ -1737,10 +1749,10 @@ def test_sparsely_aligned_single_copy_segment_is_called():
 
 
 def test_segment_duplicated_after_the_move_is_called():
-    """Two copies of a 60 kb segment, each over the same reference: the
-    gate sits at 0.5, which a duplication reaches."""
+    """Two tandem copies of a 60 kb segment, each over the same reference:
+    the gate sits at 0.5, which a duplication reaches."""
     hits = [1_000_000 + i * 20_000 for i in range(3)] * 2
-    row = _copies_chain_row(hits)
+    row = _copies_chain_row(hits, gap=0)
     rows = _on_target_outside((row[7], row[8])) + [row]
     rows += _repeat_partner_rows(2_000_000)
     assert len(_ctgA_chrB(_run(rows))) == 1

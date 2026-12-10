@@ -37,16 +37,14 @@ logger = get_logger("rearrangements")
 # this is inflated by introns, so it is paired with the union/gene/segment
 # gates below to require real aligned content.
 _MIN_OFF_TARGET_SPAN_BP = 50_000
-# A run's aligned reference bp (merged reference intervals of its alignment
-# blocks on the run partner) must be at least this fraction of its aligned
-# query bp (merged query intervals of the same blocks).  Copies of one short
-# reference repeat (a satellite array or retrotransposon the reference holds
-# a few kb of, with minimizers unique there) chain into runs of 0.07-5 Mb on
-# a query that assembles the array, over 10-35 kb of reference, and a chain
-# can join copies whose hits lie megabases apart on the reference, so chain
-# ranges overstate the reference covered.  A single-copy segment aligns about
-# as much reference as query, whatever its divergence; a segment duplicated
-# after the move sits at 0.5 and passes.
+# A run's reference bp must be at least this fraction of its query bp, on
+# the run partner, both over its chains' ranges and over their alignment
+# blocks (_clears_ref_span).  Copies of one short reference repeat (a
+# satellite array or retrotransposon the reference holds a few kb of, with
+# minimizers unique there) chain into runs of 0.07-5 Mb on a query that
+# assembles the array, over 10-35 kb of reference.  A single-copy segment
+# covers about as much reference as query, whatever its divergence; a
+# segment duplicated after the move sits at 0.5 and passes.
 _MIN_REF_SPAN_RATIO = 0.5
 # Minimum aligned content (sum of chain union_bp) on the off-target reference.
 # Guards against single intron-spanning protein hits whose qspan_bp is large
@@ -209,34 +207,53 @@ def _block_bounds(blocks: List[dict]) -> Tuple[int, int, int, int]:
     )
 
 
-def _aligned_ref_query_bp(blocks: List[dict]) -> Optional[Tuple[int, int]]:
-    """Aligned reference and query bp of *blocks* on their run partner
-    (``_run_partner``): the merged reference intervals of the partner's
-    alignment blocks and the merged query intervals of the same blocks.
+def _ref_query_bp(blocks: List[dict]) -> Optional[Tuple[int, int, int, int]]:
+    """Reference and query bp of *blocks* on their run partner
+    (``_run_partner``): (reference, query) over the merged chain ranges
+    (``ref_start``-``ref_end``, ``qstart``-``qend``), then (reference,
+    query) over the merged intervals of the chains' alignment blocks.
     None when no block carries reference coordinates (17-field rows).
 
-    Both come from the alignment blocks rather than the chain ranges,
-    since a chain of repeat copies can join hits megabases apart on the
-    reference, and both from one reference, since in protein mode a run
-    holds homeologs (``_partner_key``) and a stretch aligned to two of
-    them would count its reference span twice.
+    Only the partner's blocks count: in protein mode a run holds
+    homeologs (``_partner_key``), and a stretch aligned to two of them
+    would count its reference twice.
     """
     with_ref = [b for b in blocks if b["ref_ivs"]]
     if not with_ref:
         return None
     partner = _run_partner(with_ref)
     own = [b for b in with_ref if b["ref_id"] == partner]
-    _, ref_bp = merge_intervals([iv for b in own for iv in b["ref_ivs"]])
-    _, query_bp = merge_intervals([iv for b in own for iv in b["query_ivs"]])
-    return ref_bp, query_bp
+
+    def bp(intervals):
+        return merge_intervals(intervals)[1]
+
+    return (
+        bp([(b["ref_start"], b["ref_end"]) for b in own]),
+        bp([(b["qstart"], b["qend"]) for b in own]),
+        bp([iv for b in own for iv in b["ref_ivs"]]),
+        bp([iv for b in own for iv in b["query_ivs"]]),
+    )
 
 
 def _clears_ref_span(blocks: List[dict]) -> bool:
-    """Whether the aligned reference bp of *blocks* is at least
-    ``_MIN_REF_SPAN_RATIO`` of their aligned query bp
-    (``_aligned_ref_query_bp``), or unknown."""
-    bp = _aligned_ref_query_bp(blocks)
-    return bp is None or bp[0] >= _MIN_REF_SPAN_RATIO * bp[1]
+    """Whether *blocks* cover at least ``_MIN_REF_SPAN_RATIO`` as much
+    reference as query, over both their chain ranges and their alignment
+    blocks (``_ref_query_bp``), or the reference is unknown.
+
+    Each measure misses repeat copies the other rejects.  Chain ranges
+    are density-blind on both sides, so copies aligned sparsely along the
+    query over a short stretch of reference fail them even when each copy
+    lands on another part of that stretch; but a chain can join copies
+    whose hits lie megabases apart on the reference, and its reference
+    range then spans them all.  Alignment blocks count only the reference
+    the hits cover.
+    """
+    bp = _ref_query_bp(blocks)
+    if bp is None:
+        return True
+    ref_range, query_range, ref_aligned, query_aligned = bp
+    return (ref_range >= _MIN_REF_SPAN_RATIO * query_range
+            and ref_aligned >= _MIN_REF_SPAN_RATIO * query_aligned)
 
 
 def _union_query_span(blocks: List[dict]) -> int:
@@ -576,9 +593,10 @@ def _detect_translocations(
     confidence.  Each run must clear:
     - genomic span (``_MIN_OFF_TARGET_SPAN_BP``)
     - aligned content / union_bp (``_MIN_OFF_TARGET_UNION_BP``)
-    - aligned reference bp >= ``_MIN_REF_SPAN_RATIO`` of the aligned query
-      bp, on the run partner (``_clears_ref_span``): copies of a short
-      reference repeat align along a long stretch of the query only
+    - reference bp >= ``_MIN_REF_SPAN_RATIO`` of the query bp, on the run
+      partner, over chain ranges and over alignment blocks
+      (``_clears_ref_span``): copies of a short reference repeat align
+      along a long stretch of the query only
 
     In protein mode, two additional gates apply, summed over the runs to
     that reference that clear the span and union gates (a segment in a
