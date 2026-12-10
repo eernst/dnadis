@@ -3570,8 +3570,11 @@ girafe_styled(ggobj = p_gc, height_svg = ridge_h)  # girafe for SVG device
 `r if (has_any_depth) "# 5. Read Depth" else ""`
 
 ```{r depth_section, eval=(has_any_depth && has_per_asm), fig.width=10, fig.height=ridge_h}
+# Median window depth per chromosome contig: a mean is pulled up by collapsed
+# repeats (rDNA, plastid insertions that take the plastome reads when the
+# assembly has no plastome contig), which favors assemblies that leave them out.
 depth_df <- all_summary_df %>%
-  filter(classification == "chrom_assigned", !is.na(depth_mean))
+  filter(classification == "chrom_assigned", !is.na(depth_median))
 
 if (nrow(depth_df) > 0) {
   # Add subgenome info
@@ -3587,7 +3590,7 @@ if (nrow(depth_df) > 0) {
 
   n_depth_sg <- length(unique(depth_df$sg))
 
-  p_depth <- ggplot(depth_df, aes(x = depth_mean, y = assembly, fill = sg, color = sg)) +
+  p_depth <- ggplot(depth_df, aes(x = depth_median, y = assembly, fill = sg, color = sg)) +
     geom_density_ridges(alpha = 0.6, scale = 1.4, linewidth = 0.4,
                         rel_min_height = 0.01,
                         quantile_lines = TRUE, quantiles = 2) +
@@ -3603,7 +3606,7 @@ if (nrow(depth_df) > 0) {
         scale_color_manual(values = c("All" = oi[5]), guide = "none")
       )
     }} +
-    labs(x = "Mean read depth (chromosome contigs)", y = NULL) +
+    labs(x = "Median read depth (chromosome contigs)", y = NULL) +
     theme_minimal(base_size = base_font_pt, base_family = base_family) +
     axis_theme +
     theme(panel.grid.major.y = element_blank())

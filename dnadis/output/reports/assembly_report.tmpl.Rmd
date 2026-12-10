@@ -1767,8 +1767,12 @@ depth_classification_colors <- c(
   "unplaced"           = oi[8]
 )
 
+# Plots use each contig's median window depth: a mean is pulled up by collapsed
+# repeats (an rDNA array, a plastid insertion that takes every plastome read
+# when the assembly has no plastome contig) and so favors assemblies that
+# leave those sequences out.
 df_depth <- summary_df %>%
-  filter(!is.na(depth_mean)) %>%
+  filter(!is.na(depth_median)) %>%
   mutate(
     display_class = case_when(
       contig == "chrC" ~ "chrC",
@@ -1795,7 +1799,7 @@ df_depth_tt <- df_depth %>%
     "\nBreadth 1x: ", sprintf("%.1f%%", depth_breadth_1x * 100),
     "\nBreadth 10x: ", sprintf("%.1f%%", depth_breadth_10x * 100)))
 
-p_class_depth <- ggplot(df_depth_tt, aes(x = depth_mean, y = display_class, fill = display_class)) +
+p_class_depth <- ggplot(df_depth_tt, aes(x = depth_median, y = display_class, fill = display_class)) +
   geom_violin(alpha = 0.5, scale = "width", width = 0.7) +
   geom_boxplot(alpha = 0.7, outlier.shape = NA, width = 0.3) +
   ggiraph::geom_point_interactive(
@@ -1810,7 +1814,7 @@ p_class_depth <- ggplot(df_depth_tt, aes(x = depth_mean, y = display_class, fill
         axis.text.y = element_text(size = base_font_pt - 1),
         panel.grid.major.x = element_line(color = "grey90", linewidth = 0.3)) +
   labs(title = paste0("Read depth by classification (", params$plot_suffix, ")"),
-       x = "Mean read depth", y = NULL)
+       x = "Median read depth", y = NULL)
 
 # Chromosome depth bars
 df_chrom_depth <- df_depth %>%
@@ -1834,9 +1838,10 @@ if (nrow(df_chrom_depth) > 0) {
       coalesce(if (has_subgenomes) lone_sg_group(assigned_ref_id) else NA_character_, "NA")),
       tooltip = paste0("Contig: ", contig, "\nChromosome: ", chrom_label,
         "\nLength: ", sprintf("%.2f", length_mb), " Mbp",
+        "\nMedian depth: ", sprintf("%.1f", depth_median), "x",
         "\nMean depth: ", sprintf("%.1f", depth_mean), "x"))
 
-  p_chrom_depth <- ggplot(df_chrom_depth, aes(x = depth_mean, y = plot_order)) +
+  p_chrom_depth <- ggplot(df_chrom_depth, aes(x = depth_median, y = plot_order)) +
     ggiraph::geom_col_interactive(
       aes(fill = fill_category, tooltip = tooltip),
       width = 0.8, alpha = 0.85, orientation = "y") +
@@ -1851,7 +1856,7 @@ if (nrow(df_chrom_depth) > 0) {
           axis.text.y = element_text(size = base_font_pt - 1),
           panel.grid.major.x = element_line(color = "grey90", linewidth = 0.3),
           legend.position = "top") +
-    labs(title = "Chromosome contig depth", x = "Mean depth", y = "Chromosome")
+    labs(title = "Chromosome contig depth", x = "Median depth", y = "Chromosome")
   p_chrom_depth <- apply_legend_theme(p_chrom_depth, text_pt = 6, key_pt = 6, tight = TRUE) +
     theme(legend.margin = margin(1, 1, 1, 1))
 } else {
