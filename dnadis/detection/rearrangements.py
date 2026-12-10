@@ -44,7 +44,8 @@ _MIN_OFF_TARGET_SPAN_BP = 50_000
 # minimizers unique there) chain into runs of 0.07-5 Mb on a query that
 # assembles the array, over 10-35 kb of reference.  A single-copy segment
 # covers about as much reference as query, whatever its divergence; a
-# segment duplicated after the move sits at 0.5 and passes.
+# tandem duplicate made after the move sits at 0.5 and passes (copies apart
+# on the query fail the chain-range measure).
 _MIN_REF_SPAN_RATIO = 0.5
 # Minimum aligned content (sum of chain union_bp) on the off-target reference.
 # Guards against single intron-spanning protein hits whose qspan_bp is large
@@ -426,8 +427,9 @@ def _passing_runs(runs: List[List[dict]], *,
     ``ref_span_gate``, the reference span gate (``_clears_ref_span``).
 
     Fusion sides leave the reference gate out: they have their own, the
-    reference footprint as a fraction of the contig span
-    (``_FUSION_MIN_REF_RATIO``), which also rejects repeat-copy runs.
+    reference footprint (chain ranges) as a fraction of the contig span
+    (``_FUSION_MIN_REF_RATIO``), which rejects repeat-copy runs over a
+    short stretch of reference but not a chain joining distant hits.
     """
     return [
         r for r in runs

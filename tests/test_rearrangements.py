@@ -68,7 +68,8 @@ def _macro_row(
         gene_count,
         ref_start,
         ref_end,
-    ) + ((tuple(ref_ivs), tuple(query_ivs)) if ref_ivs is not None else ())
+    ) + ((tuple(ref_ivs), tuple(query_ivs or [(qstart, qend)]))
+         if ref_ivs is not None else ())
 
 
 # ---------------------------------------------------------------------------
