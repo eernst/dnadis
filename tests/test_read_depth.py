@@ -172,6 +172,7 @@ import random  # noqa: E402
 import subprocess  # noqa: E402
 
 from dnadis.analysis.read_depth import (  # noqa: E402
+    mark_read_tests_done,
     _metadata_matches,
     _run_settings,
     calculate_depth_metrics,
@@ -233,7 +234,10 @@ def test_depth_and_sampling(tmp_path):
             assert 7 <= got[c].median_depth <= 13, (mode, c)
 
     # Cached: the same settings reuse the output; other mapper settings redo it.
+    # (Its BAM is gone, so a run must have recorded the copy read test, as
+    # run_assembly() does, for the cache to be reused.)
     out = tmp_path / "bam" / "depth.regions.bed.gz"
+    mark_read_tests_done(tmp_path / "bam")
     mtime = out.stat().st_mtime_ns
     calculate_depth_metrics(gz, asm, lengths, tmp_path / "bam", threads=4)
     assert out.stat().st_mtime_ns == mtime
@@ -264,6 +268,7 @@ def test_position_ordered_head_sample_is_redone(tmp_path):
         assert got[c].breadth_1x > 0.95
     # The bernoulli redo serves the next head request (no remapping).
     regions = work / "depth.regions.bed.gz"
+    mark_read_tests_done(work)
     mtime = regions.stat().st_mtime_ns
     calculate_depth_metrics(gz, asm, lengths, work, threads=4, target_coverage=10,
                             sampling="head")

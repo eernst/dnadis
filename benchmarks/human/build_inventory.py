@@ -13,7 +13,9 @@ hand-written ones in curated.tsv:
 - grch38: falsely duplicated regions (GRC exclusions BED; Aganezov et al.
   2022). On a main chromosome they are copies within that chromosome, which
   dnadis does not call (``none``); the two unlocalized scaffolds made of
-  them should be ``chrom_debris``.
+  them should be copies.  The benchmark runs without reads, and they are
+  < 99.9% identical to their regions, so the class is ``redundant`` (a copy
+  whose kind needs read depth to tell).
 - grch38: every region of Porubsky et al. 2023 Table S4 (GRCh38
   misorientations, and inversions where GRCh38 or CHM13 carries the minor
   allele): GRCh38 and CHM13 differ in orientation there, so an inversion is
@@ -161,8 +163,9 @@ def false_dup_rows(data: Path) -> List[Dict[str, str]]:
                                              "GIAB GRCh38 GRC exclusions BED")
         if chrom.endswith("_random") or chrom.startswith("chrUn"):
             out.append(_row(id=f"grch38_falsedup_{chrom}", start="", end="", size_bp=e - s,
-                            expected="class:chrom_debris", check="scored",
-                            notes="Whole unlocalized scaffold duplicates sequence of a main chromosome",
+                            expected="class:redundant", check="scored",
+                            notes="Whole unlocalized scaffold duplicates sequence of a main chromosome "
+                                  "(redundant: a copy, without reads to call it a false duplication)",
                             **common))
         else:
             out.append(_row(id=f"grch38_falsedup_{chrom}_{s}", start=s, end=e, size_bp=e - s,

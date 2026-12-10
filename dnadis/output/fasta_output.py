@@ -36,20 +36,29 @@ def sort_key(name: str):
 # Output categories, in write order.  Chromosome contigs (chrom_assigned and
 # chrom_fragment) go to "chrs"; with --scaffold the pseudomolecules go to a
 # separate "chrs.scaffolds" file.
-FASTA_CATEGORIES = ["chrs", "organelles", "rdna", "cobionts", "circles", "debris", "unclassified"]
+FASTA_CATEGORIES = [
+    "chrs", "organelles", "organelle_fragments", "rdna", "cobionts", "circles",
+    "haplotypic_duplications", "false_duplications", "extra_copies", "redundant",
+    "unplaced",
+]
 
+# chrom_unassigned (chromosome-length, no reference assignment) shares the
+# unplaced file: both are unplaced in INSDC terms.
 _CATEGORY_BY_CLASS = {
     "chrom_assigned": "chrs",
     "chrom_fragment": "chrs",
-    "chrom_unassigned": "unclassified",
+    "chrom_unassigned": "unplaced",
     "organelle_complete": "organelles",
     "organelle_partial": "organelles",
+    "organelle_fragment": "organelle_fragments",
     "rDNA": "rdna",
     "cobiont": "cobionts",
     "circular_element": "circles",
-    "chrom_debris": "debris",
-    "debris": "debris",
-    "organelle_debris": "debris",
+    "haplotypic_duplication": "haplotypic_duplications",
+    "false_duplication": "false_duplications",
+    "extra_copy": "extra_copies",
+    "redundant": "redundant",
+    "unplaced": "unplaced",
 }
 
 
@@ -80,14 +89,14 @@ def write_classified_fastas(
     contigs (no joins), that file is a symlink to the chrs FASTA.
 
     Returns dict mapping category -> output path:
-    - chrs, organelles, rdna, cobionts, circles, debris, unclassified
+    - one per ``FASTA_CATEGORIES`` entry
     - chrs_scaffolds (only when *scaffolded_seqs* is given)
     """
     sequences = read_fasta_sequences(query_fasta)
 
     category_contigs: Dict[str, List[ContigClassification]] = defaultdict(list)
     for clf in classifications:
-        category = _CATEGORY_BY_CLASS.get(clf.classification, "unclassified")
+        category = _CATEGORY_BY_CLASS.get(clf.classification, "unplaced")
         category_contigs[category].append(clf)
 
     output_paths: Dict[str, Path] = {}
@@ -113,7 +122,7 @@ def write_classified_fastas(
                 orig_seq = reverse_complement(orig_seq)
             out_seqs[clf.new_name] = orig_seq
 
-        if category == "debris":
+        if category == "organelle_fragments":
             # The whole contig an organelle unit was cut from: a concatemer
             # (two or more copies), or a contig whose ends overlap
             for clf in classifications:
@@ -208,7 +217,8 @@ def write_per_subgenome_chrs_fastas(
 
 _OUTPUT_FASTA_RE = (
     r"\.(?:chrs(?:\.[^.]+)*|organelles|rdna|cobionts|circles|circular_elements"
-    r"|debris|unclassified|scaffolded)\.fasta(?:\.gz)?"
+    r"|organelle_fragments|haplotypic_duplications|false_duplications|extra_copies"
+    r"|redundant|unplaced|debris|unclassified|scaffolded)\.fasta(?:\.gz)?"
     r"|\.(?:scaffolded|chrs\.scaffolds)\.agp"
 )
 

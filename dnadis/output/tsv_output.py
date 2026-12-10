@@ -8,10 +8,21 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from dnadis.models import ContigClassification, CobiontHitExtended, DepthStats, RearrangementCall, RdnaArray, RdnaLocus
+from dnadis.classification.copies import insdc_role
 from dnadis.utils.reference_utils import split_chrom_subgenome
 
 # Use a large but finite value instead of infinity to avoid parsing issues
 MAX_SCORE_RATIO = 1e9
+
+# Classes whose assigned_ref_id comes from their own detection, not from
+# synteny chain evidence (organelles, rDNA, cobionts, copies, unplaced).
+_NON_CHAIN_CLASSES = frozenset({
+    "organelle_complete", "organelle_partial", "organelle_fragment", "rDNA",
+    "cobiont", "circular_element", "haplotypic_duplication", "false_duplication",
+    "extra_copy", "redundant", "unplaced",
+    # interim classes, in case a caller writes before apply_copy_classes()
+    "chrom_debris", "debris", "unclassified",
+})
 
 
 def _denormalize_ref_id(ref_id: str, ref_norm_to_orig: Optional[Dict[str, str]]) -> str:
@@ -113,6 +124,7 @@ def write_contig_summary_tsv(
         "original_name",
         "classification",
         "classification_confidence",
+        "insdc_role",
         "reversed",
         "cobiont_taxid",
         "cobiont_sci",
@@ -142,6 +154,8 @@ def write_contig_summary_tsv(
         "redundancy_cov",
         "redundancy_identity",
         "target_depth_ratio",
+        "copy_sites",
+        "copy_verdict",
         "rearrangement_candidates",
         "sister_decision",
         "sister_ref_id",
@@ -236,10 +250,8 @@ def write_contig_summary_tsv(
 
             # For non-chromosome classifications (organelles, rDNA, cobionts, debris),
             # use the classification's assigned_ref_id instead of chain evidence
-            clf_class = clf.classification if clf else "unclassified"
-            if clf and clf_class in ("organelle_complete", "organelle_partial", "organelle_debris", "rDNA",
-                                     "cobiont", "circular_element", "debris",
-                                     "chrom_debris", "unclassified"):
+            clf_class = clf.classification if clf else "unplaced"
+            if clf and clf_class in _NON_CHAIN_CLASSES:
                 assigned_ref_id = clf.assigned_ref_id if clf.assigned_ref_id else ""
             else:
                 assigned_ref_id = chain_assigned_ref_id
@@ -253,9 +265,7 @@ def write_contig_summary_tsv(
 
             # For non-chromosome classifications (organelles, debris, etc.), don't require
             # chain evidence (bs > 0) - they have assigned_ref_id from their detection method
-            needs_chain_evidence = clf_class not in ("organelle_complete", "organelle_partial", "organelle_debris",
-                                                      "rDNA", "cobiont", "circular_element",
-                                                      "debris", "chrom_debris", "unclassified")
+            needs_chain_evidence = clf_class not in _NON_CHAIN_CLASSES
             if not assigned_ref_id or (needs_chain_evidence and bs <= 0.0):
                 assigned_chrom_id, assigned_subgenome = ("", "NA")
                 status = "NO_HITS"
@@ -296,7 +306,7 @@ def write_contig_summary_tsv(
             # Classification columns
             original_name = q
             new_name = clf.new_name if clf else q
-            classification = clf.classification if clf else "unclassified"
+            classification = clf.classification if clf else "unplaced"
             classification_confidence = clf.classification_confidence if clf and clf.classification_confidence else ""
             reversed_val = "yes" if contig_orientations.get(q, False) else "no"
             cobiont_taxid = str(clf.cobiont_taxid) if clf and clf.cobiont_taxid is not None else ""
@@ -381,6 +391,7 @@ def write_contig_summary_tsv(
                         original_name,
                         classification,
                         classification_confidence,
+                        insdc_role(classification, bool(clf and clf.is_chromosome_scale)),
                         reversed_val,
                         cobiont_taxid,
                         cobiont_sci,
@@ -410,6 +421,8 @@ def write_contig_summary_tsv(
                         redundancy_cov,
                         redundancy_identity,
                         target_depth_ratio,
+                        clf.copy_sites if clf and clf.copy_sites else "",
+                        clf.copy_verdict if clf and clf.copy_verdict else "",
                         rearrangement_candidates,
                         sister_decision,
                         sister_ref_id,

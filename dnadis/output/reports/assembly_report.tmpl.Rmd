@@ -27,7 +27,7 @@ params:
   # Version of the TSV columns and values this template reads.  Bump it when
   # the template starts to need columns or values that older dnadis runs did
   # not write; refresh_reports.py then refuses to re-render older outputs.
-  output_schema: 6
+  output_schema: 7
 output:
   html_document:
     self_contained: __SELF_CONTAINED__
@@ -1740,28 +1740,31 @@ cat('<div class="note-box">Read depth data is not available. Provide sequencing 
 
 # Extended classification colors for depth (includes chrC/chrM splits)
 depth_classification_order <- c(
-  "chrom_assigned", "chrom_fragment", "chrom_debris", "chrom_unassigned",
-  "chrC", "chrC_debris", "chrM", "chrM_debris",
-  "organelle_complete", "organelle_partial", "organelle_debris",
-  "rDNA", "cobiont", "circular_element", "debris", "unclassified"
+  "chrom_assigned", "chrom_fragment", "haplotypic_duplication", "false_duplication",
+  "extra_copy", "redundant", "chrom_unassigned",
+  "chrC", "chrC_fragment", "chrM", "chrM_fragment",
+  "organelle_complete", "organelle_partial", "organelle_fragment",
+  "rDNA", "cobiont", "circular_element", "unplaced"
 )
 depth_classification_colors <- c(
   "chrom_assigned"     = oi[5],
   "chrom_fragment"     = lighten(oi[5], amount = 0.25),
-  "chrom_debris"       = lighten(oi[5], amount = 0.5),
+  "haplotypic_duplication" = classification_colors[["haplotypic_duplication"]],
+  "false_duplication"  = classification_colors[["false_duplication"]],
+  "extra_copy"         = classification_colors[["extra_copy"]],
+  "redundant"          = classification_colors[["redundant"]],
   "chrom_unassigned"   = oi[2],
   "chrC"               = oi[3],
-  "chrC_debris"        = lighten(oi[3], amount = 0.5),
+  "chrC_fragment"      = lighten(oi[3], amount = 0.5),
   "chrM"               = oi[6],
-  "chrM_debris"        = lighten(oi[6], amount = 0.5),
+  "chrM_fragment"      = lighten(oi[6], amount = 0.5),
   "organelle_complete" = oi[3],
   "organelle_partial"  = lighten(oi[3], amount = 0.4),
-  "organelle_debris"   = oi[4],
+  "organelle_fragment" = oi[4],
   "rDNA"               = oi[1],
   "cobiont"        = oi[7],
   "circular_element"   = "#8856a7",
-  "debris"             = oi[9],
-  "unclassified"       = oi[8]
+  "unplaced"           = oi[8]
 )
 
 df_depth <- summary_df %>%
@@ -1770,8 +1773,8 @@ df_depth <- summary_df %>%
     display_class = case_when(
       contig == "chrC" ~ "chrC",
       contig == "chrM" ~ "chrM",
-      classification == "organelle_debris" & assigned_ref_id == "chrC" ~ "chrC_debris",
-      classification == "organelle_debris" & assigned_ref_id == "chrM" ~ "chrM_debris",
+      classification == "organelle_fragment" & assigned_ref_id == "chrC" ~ "chrC_fragment",
+      classification == "organelle_fragment" & assigned_ref_id == "chrM" ~ "chrM_fragment",
       TRUE ~ classification
     ),
     display_class = factor(display_class, levels = rev(depth_classification_order)),
@@ -2005,7 +2008,7 @@ if (nrow(amp_df) == 0) {
 
 ```{r organelle_rdna_data}
 org_df <- summary_df %>%
-  filter(classification %in% c("organelle_complete", "organelle_partial", "organelle_debris"))
+  filter(classification %in% c("organelle_complete", "organelle_partial", "organelle_fragment"))
 rdna_df <- summary_df %>% filter(classification == "rDNA")
 has_organelles <- nrow(org_df) > 0
 has_rdna <- nrow(rdna_df) > 0
@@ -2188,7 +2191,7 @@ org_show <- org_df %>%
 
 org_complete <- org_show %>% filter(classification == "organelle_complete")
 org_partial  <- org_show %>% filter(classification == "organelle_partial") %>% arrange(type, contig)
-org_debris   <- org_show %>% filter(classification == "organelle_debris")
+org_debris   <- org_show %>% filter(classification == "organelle_fragment")
 if (has_depth) {
   org_debris <- org_debris %>% arrange(desc(depth_val))
 }
@@ -2260,8 +2263,8 @@ gt_tbl <- debris_summary %>%
   gt_plt_dist(length_dist, type = "boxplot", line_color = "steelblue",
               fill_color = "lightsteelblue") %>%
   cols_move(columns = length_text, after = length_dist) %>%
-  tab_header(title = md("**Organelle Debris**"),
-             subtitle = md(paste0(nrow(org_debris), " debris contigs summarized by type"))) %>%
+  tab_header(title = md("**Organelle Fragments**"),
+             subtitle = md(paste0(nrow(org_debris), " fragment contigs summarized by type"))) %>%
   gt_theme()
 
 if (has_depth) {
@@ -2419,36 +2422,45 @@ if (nrow(ct_df) > 0) {
 cat('<div class="note-box">No cobiont sequences were detected. If cobiont screening was not performed, provide a Centrifuger index with <code>--centrifuger-idx</code>.</div>')
 ```
 
-# 9. Unclassified & Debris
+# 9. Copies & Unplaced Contigs
 
-```{r debris_table}
-debris_df <- summary_df %>%
-  filter(classification %in% c("unclassified", "debris", "chrom_debris",
-                                "chrom_unassigned")) %>%
+```{r copies_table}
+require_columns(summary_df, c("insdc_role", "redundancy_target", "redundancy_identity",
+                              "depth_ratio", "target_depth_ratio", "copy_verdict"),
+                "copies table")
+copy_classes <- c("haplotypic_duplication", "false_duplication", "extra_copy",
+                  "redundant", "chrom_unassigned", "unplaced")
+copies_df <- summary_df %>%
+  filter(classification %in% copy_classes) %>%
   mutate(
     length_mb = length / 1e6,
-    best_ref = if ("assigned_ref_id" %in% names(.)) assigned_ref_id else NA_character_,
-    aligned_bp = if ("best_ref_union_bp" %in% names(.)) best_ref_union_bp else NA_integer_,
-    reason = case_when(
-      classification == "chrom_unassigned" ~ "Below synteny gates",
-      classification == "chrom_debris" ~ "Duplicate of assembled chromosome",
-      TRUE ~ classification
-    )
-  ) %>% arrange(desc(length_mb))
+    class_label = unname(classification_labels[classification]),
+    identity = suppressWarnings(as.numeric(redundancy_identity)),
+    contig_depth = suppressWarnings(as.numeric(depth_ratio)),
+    region_depth = suppressWarnings(as.numeric(target_depth_ratio)),
+    copy_of = ifelse(is.na(redundancy_target) | redundancy_target == "", NA_character_,
+                     paste0(redundancy_target, ":", redundancy_region))
+  ) %>%
+  arrange(factor(classification, levels = copy_classes), desc(length_mb))
 
-if (nrow(debris_df) > 0) {
-  debris_df %>% head(50) %>%
-    select(contig, original_name, length_mb, classification, best_ref, aligned_bp, reason) %>%
+if (nrow(copies_df) > 0) {
+  copies_df %>% head(50) %>%
+    select(contig, length_mb, class_label, insdc_role, copy_of, identity,
+           contig_depth, region_depth, copy_verdict) %>%
     gt() %>%
-    cols_label(contig = "Contig", original_name = "Original Name", length_mb = "Length (Mb)", classification = "Category",
-               best_ref = "Best Ref Hit", aligned_bp = "Aligned Bp", reason = "Reason") %>%
-    fmt_number(columns = length_mb, decimals = 2) %>%
-    fmt_number(columns = any_of("aligned_bp"), decimals = 0) %>%
+    cols_label(contig = "Contig", length_mb = "Length (Mb)", class_label = "Class",
+               insdc_role = "INSDC role", copy_of = "Copy of", identity = "Identity",
+               contig_depth = "Depth", region_depth = "Region depth",
+               copy_verdict = "Reads at differences") %>%
+    fmt_number(columns = length_mb, decimals = 3) %>%
+    fmt_number(columns = identity, decimals = 4) %>%
+    fmt_number(columns = c(contig_depth, region_depth), decimals = 2) %>%
     sub_missing(missing_text = "\u2014") %>%
-    tab_header(title = md("**Unclassified & Debris**"),
-               subtitle = md(paste0("Showing up to 50 of ", nrow(debris_df), " contigs"))) %>%
+    tab_header(title = md("**Copies & Unplaced Contigs**"),
+               subtitle = md(paste0("Showing up to 50 of ", nrow(copies_df),
+                                    " contigs; depths relative to single-copy depth"))) %>%
     gt_theme()
 } else {
-  htmltools::HTML('<div class="note-box">No unclassified or debris contigs.</div>')
+  htmltools::HTML('<div class="note-box">No copies or unplaced contigs.</div>')
 }
 ```

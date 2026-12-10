@@ -976,8 +976,16 @@ def calculate_depth_metrics(
     if check_depth_cache(regions_file, metadata_path, reads, assembly, reads_type,
                          target_coverage, window_size, sampling=sampling,
                          fast_chaining=fast_chaining):
-        logger.info(f"Reusing cached depth output: {regions_file}")
-        return parse_mosdepth_regions(regions_file, contig_lengths)
+        if read_tests_available(reads, work_dir):
+            logger.info(f"Reusing cached depth output: {regions_file}")
+            return parse_mosdepth_regions(regions_file, contig_lengths)
+        logger.info(
+            "Cached depth output has no read alignment, and the copy read test "
+            "has not run on it (an earlier run removed the alignment): "
+            "realigning the reads"
+        )
+    # Depth is recomputed: copy read tests on the earlier output no longer apply.
+    clear_read_tests_marker(work_dir)
 
     try:
         read_format = detect_read_format(reads)
@@ -1099,3 +1107,61 @@ def calculate_depth_metrics(
             logger.warning(f"Could not cleanup BAM: {e}")
 
     return depth_stats
+
+
+def depth_alignment(reads: Path, work_dir: Path) -> Optional[Path]:
+    """The read alignment behind the depth step, when it still exists.
+
+    Pre-aligned BAM/CRAM input is used as given; otherwise the depth step's
+    own ``aligned_reads.sorted.bam`` in *work_dir*, if present and indexed.
+    """
+    try:
+        fmt = detect_read_format(reads)
+    except ValueError:
+        return None
+    if fmt in (ReadFormat.ALIGNED_BAM, ReadFormat.ALIGNED_CRAM):
+        return reads
+    bam = work_dir / "aligned_reads.sorted.bam"
+    if bam.exists() and (Path(str(bam) + ".bai").exists() or Path(str(bam) + ".csi").exists()):
+        return bam
+    return None
+
+
+READ_TESTS_MARKER = "read_tests.done"
+
+
+def read_tests_available(reads: Path, work_dir: Path) -> bool:
+    """Whether the copy read test can run on, or has run on, this depth output.
+
+    True when the read alignment is still there (:func:`depth_alignment`) or a
+    run already tested its copy pairs with it and recorded so
+    (:func:`mark_read_tests_done`); the test results are cached beside the
+    depth output.  A depth cache from before the test existed has neither.
+    """
+    return (work_dir / READ_TESTS_MARKER).exists() or depth_alignment(reads, work_dir) is not None
+
+
+def mark_read_tests_done(work_dir: Path) -> None:
+    """Record that the copy read test and heterozygosity ran on this depth output."""
+    (work_dir / READ_TESTS_MARKER).write_text("")
+
+
+def clear_read_tests_marker(work_dir: Path) -> None:
+    try:
+        (work_dir / READ_TESTS_MARKER).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def remove_depth_alignment(work_dir: Path) -> None:
+    """Remove the depth step's own BAM and index (never a pre-aligned input)."""
+    bam = work_dir / "aligned_reads.sorted.bam"
+    existed = bam.exists()
+    for p in (bam, Path(str(bam) + ".bai"), Path(str(bam) + ".csi")):
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError as e:
+            logger.warning(f"Could not remove {p}: {e}")
+    if existed and not bam.exists():
+        logger.info(f"Removed the read alignment: {bam.name}")

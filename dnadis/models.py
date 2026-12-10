@@ -184,15 +184,27 @@ class ContigClassification:
     - organelle_complete: Complete organelle genome (chrC or chrM) in one contig
     - organelle_partial: One of the contigs that together cover an organelle
       genome when no single contig does
-    - organelle_debris: Other organelle sequence
+    - organelle_fragment: Other organelle sequence
     - rDNA: Ribosomal DNA repeat unit
     - cobiont: Sequence from a co-occurring organism (symbiont, commensal, or other cobiont)
-    - chrom_debris: High-coverage duplicate of assembled chromosome
     - circular_element: Circular non-organelle/non-cobiont contig (extrachromosomal
       circular DNA candidate); circularity from the assembler, not part of a
       linear nuclear chromosome
-    - debris: Assembly fragment with reference homology
-    - unclassified: No classification evidence
+    - haplotypic_duplication: Copy of a chromosome region carrying the other
+      haplotype (contig and region together at about one chromosomal depth)
+    - false_duplication: Copy of a chromosome region that the reads show to be
+      the same sequence (assembly duplicate)
+    - extra_copy: Copy of a chromosome region at full depth (segmental
+      duplication, extra homeolog, collapsed repeat), or at haplotype depth
+      beside a full-depth region
+    - redundant: Copy of a chromosome region whose kind the evidence does not
+      decide (no read depth, no depth over the region, or no single window
+      of a chromosome contig holding it)
+    - unplaced: Unique sequence with no chromosome placement
+
+    During classification ``chrom_debris``, ``debris`` and ``unclassified``
+    are interim classes; ``classification/copies.py:apply_copy_classes()``
+    replaces them once read depth and the copy evidence are attached.
 
     Confidence levels (high/medium/low) are determined by:
     - Gene proportion: Fraction of reference genes aligned (for chromosomes)
@@ -203,7 +215,7 @@ class ContigClassification:
     """
     original_name: str
     new_name: str
-    classification: str  # chrom_assigned, chrom_unassigned, chrom_debris, organelle_complete, organelle_partial, organelle_debris, rDNA, cobiont, circular_element, debris, unclassified
+    classification: str  # see the class list above
     reversed: bool
     cobiont_taxid: Optional[int]  # NCBI taxonomy ID for cobionts
     cobiont_sci: Optional[str]  # Scientific name for cobionts
@@ -291,6 +303,11 @@ class ContigClassification:
     redundancy_cov: Optional[float] = None  # fraction of this contig in that region
     redundancy_identity: Optional[float] = None  # gap-compressed identity there
     target_depth_ratio: Optional[float] = None  # median depth of the region / single-copy depth
+    # Pooled read support at the substitutions between the contig and its
+    # region (redundancy.SiteSupport.as_text: allelic/error/ambiguous/low-depth
+    # site counts) and the verdict it gives (allelic, error, or None).
+    copy_sites: Optional[str] = None
+    copy_verdict: Optional[str] = None
     # Why scaffolding kept this contig out of joins (own_assembly_copy,
     # chimeric_fragment, gap_ambiguous, no_gap_bracket,
     # out_of_reference_order); None otherwise
@@ -832,6 +849,8 @@ class AssemblyResult:
     evidence_tsv: Path
     macro_blocks_tsv: Path
     cobionts_tsv: Optional[Path] = None
+    # Heterozygous sites per callable base in single-copy chromosome windows
+    heterozygosity: Optional[float] = None
     rdna_annotations_tsv: Optional[Path] = None
     rdna_arrays_tsv: Optional[Path] = None
     agp_tsv: Optional[Path] = None

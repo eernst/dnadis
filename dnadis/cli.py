@@ -32,7 +32,7 @@ import argparse
 import sys
 import time
 import traceback
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, Optional, Set, Tuple
@@ -850,7 +850,10 @@ def _run_assembly_phases(
             reads_type=args.reads_type,
             window_size=args.depth_window_size,
             target_coverage=args.depth_target_coverage if args.depth_target_coverage > 0 else None,
-            keep_bam=args.keep_depth_bam,
+            # Kept until the copy classes have been tested with reads at the
+            # bases where the copies differ (phase 12); removed then unless
+            # --keep-depth-bam.
+            keep_bam=True,
             sampling=args.depth_sampling,
             fast_chaining=args.depth_fast_chaining,
             resource_spec=depth_spec if use_cluster else None,
@@ -1286,8 +1289,8 @@ def _run_assembly_phases(
             exclude_contigs=already_classified,
             resource_spec=debris_spec if use_cluster else None,
         )
-        # Own-assembly redundancy evidence (classes do not use it): permissive
-        # alignment of every non-chromosome-length contig to the
+        # Own-assembly copy evidence for the copy classes (phase 12):
+        # permissive alignment of every non-chromosome-length contig to the
         # chromosome-length contigs.
         from dnadis.detection.redundancy import detect_redundancy
         redundancy_future = executor.submit(
@@ -1355,8 +1358,8 @@ def _run_assembly_phases(
             f"(coverage < {args.cobiont_min_coverage:.0%})"
         )
 
-    # --- Phase 8: Debris/unclassified classification ---
-    logger.phase("Phase 8: Debris/unclassified classification")
+    # --- Phase 8: Reference homology of remaining contigs ---
+    logger.phase("Phase 8: Reference homology of remaining contigs")
 
     already_classified = already_classified | set(cobionts_filtered.keys()) | chromosome_contigs
     remaining_contigs = _reference_homology_contigs(qry_lengths, already_classified, best_ref)
@@ -1609,6 +1612,124 @@ def _run_assembly_phases(
             if d is not None:
                 clf.target_depth_ratio = d / depth_baseline
 
+    # Copy classes: contigs left as chrom_debris/debris/unclassified (and
+    # chrom_fragments that copy an assembled chromosome) are sorted by their
+    # copy evidence, read depth and the reads at the bases where the copies
+    # differ.
+    from dnadis.analysis.read_depth import (
+        depth_alignment, mark_read_tests_done, remove_depth_alignment,
+    )
+    from dnadis.classification.copies import (
+        apply_copy_classes, COPY_CLASSES, host_depth_ratios,
+    )
+    from dnadis.detection.redundancy import (
+        FALSE_DUPLICATION_MAX_DEPTH_RATIO, HAPLOTIG_MAX_DEPTH_RATIO,
+        COPY_MIN_COV, COPY_MIN_IDENTITY, pair_site_support,
+    )
+    depth_dir = work_dir / "read_depth"
+    alignment = depth_alignment(reads, depth_dir) if reads else None
+    depth_bam = alignment if depth_baseline else None
+    if use_cluster:
+        from dnadis.utils.resource_estimation import estimate_read_test_resources
+        read_test_spec = estimate_read_test_resources(cluster_config)
+    else:
+        read_test_spec = None
+
+    # Heterozygosity reads chrom_assigned contigs only, which the copy classes
+    # do not change: submitted first, beside the copy read test.
+    heterozygosity_future = None
+    if depth_bam is not None:
+        from dnadis.analysis.heterozygosity import estimate_heterozygosity_cached
+        heterozygosity_future = executor.submit(
+            estimate_heterozygosity_cached,
+            depth_bam,
+            depth_dir / "depth.regions.bed.gz",
+            [c.original_name for c in classifications if c.classification == "chrom_assigned"],
+            depth_baseline,
+            cache_path=depth_dir / "heterozygosity.json",
+            reference=qry,
+            resource_spec=read_test_spec,
+        )
+
+    site_support_by_contig: Dict = {}
+    if redundancy_hits and depth_baseline:
+        # Only pairs whose class the reads can decide: a copy with the contig
+        # at haplotype depth.
+        to_test = {}
+        host_depth = host_depth_ratios(classifications)
+        for clf in classifications:
+            h = best.get(clf.original_name)
+            # Relative to the matched chromosome contig when it holds
+            # collapsed copies (classify_copy)
+            scaled = (None if clf.depth_ratio is None else
+                      clf.depth_ratio / max(1.0, host_depth.get(clf.original_name) or 1.0))
+            if (h is not None and h.sites
+                    and clf.classification in ("chrom_debris", "debris", "unclassified", "chrom_fragment")
+                    and (clf.redundancy_cov or 0) >= COPY_MIN_COV
+                    and (clf.redundancy_identity or 0) >= COPY_MIN_IDENTITY
+                    and scaled is not None
+                    and FALSE_DUPLICATION_MAX_DEPTH_RATIO <= scaled <= HAPLOTIG_MAX_DEPTH_RATIO):
+                to_test[clf.original_name] = h
+        if to_test:
+            try:
+                site_support_by_contig = executor.submit(
+                    pair_site_support,
+                    to_test, depth_bam, depth_dir / "copy_sites.json", reference=qry,
+                    resource_spec=read_test_spec,
+                ).result()
+            except Exception as e:  # optional evidence: classes fall back to depth
+                logger.warning(f"Copy read test failed: {e}")
+            logger.done(
+                f"Copy pairs tested with reads: {len(site_support_by_contig)}/{len(to_test)}"
+            )
+    moves = apply_copy_classes(
+        classifications,
+        support=site_support_by_contig,
+        has_depth=depth_baseline is not None,
+        min_identity=args.haplotig_min_identity,
+        max_depth_sum=args.haplotig_max_depth_sum,
+    )
+    new_counts: Counter = Counter()
+    for (src, new), n in moves.items():
+        if new != src:
+            new_counts[new] += n
+    if new_counts:
+        logger.info("Copy classes: " + ", ".join(
+            f"{cls} {new_counts[cls]}" for cls in (*COPY_CLASSES, "unplaced") if new_counts.get(cls)
+        ))
+    if any(src == "chrom_fragment" and new != src for src, new in moves):
+        assign_contig_names(
+            classifications, qry_lengths, args.add_subgenome_suffix,
+            ref_norm_to_orig=ref_norm_to_orig, overwrite=True,
+        )
+
+    heterozygosity = None
+    if heterozygosity_future is not None:
+        try:
+            heterozygosity = heterozygosity_future.result()
+        except Exception as e:  # optional estimate
+            logger.warning(f"Heterozygosity estimate failed: {e}")
+        else:
+            if heterozygosity is None:
+                # The reason is in the job's log with --cluster.
+                logger.info("No heterozygosity estimate (no qualifying window or "
+                            "unreadable alignment)")
+    elif depth_baseline:
+        from dnadis.analysis.heterozygosity import cached_heterozygosity
+        heterozygosity = cached_heterozygosity(depth_dir / "heterozygosity.json")
+    if heterozygosity is not None and heterozygosity.rate is not None:
+        logger.done(
+            f"Heterozygosity: {heterozygosity.rate * 1000:.2f} sites/kb over "
+            f"{heterozygosity.callable_bp:,} single-copy bp"
+        )
+    if alignment is not None:
+        # A rerun reuses this depth output (and the cached test results)
+        # without the alignment; without this record it realigns the reads.
+        # Also without a single-copy baseline, when there was nothing to test.
+        mark_read_tests_done(depth_dir)
+        if not args.keep_depth_bam:
+            remove_depth_alignment(depth_dir)
+
     # --- Phase 13: Rearrangement detection ---
     logger.phase("Phase 13: Rearrangement detection")
     from dnadis.detection.rearrangements import detect_rearrangements
@@ -1702,10 +1823,11 @@ def _run_assembly_phases(
 
                 # Update classifications for newly identified rDNA contigs
                 n_reclassified = 0
+                rerouted_from: Counter = Counter()
                 for clf in classifications:
                     if clf.original_name in new_rdna_contigs and clf.classification not in (
                         "chrom_assigned", "organelle_complete", "organelle_partial",
-                        "organelle_debris", "rDNA",
+                        "organelle_fragment", "rDNA",
                     ):
                         old_class = clf.classification
                         clf.classification = "rDNA"
@@ -1717,10 +1839,15 @@ def _run_assembly_phases(
                             f"(rDNA span coverage={cov:.2f})"
                         )
                         n_reclassified += 1
+                        rerouted_from[old_class] += 1
                         rdna_contigs.add(clf.original_name)
 
                 if n_reclassified:
-                    logger.done(f"Reclassified {n_reclassified} contigs as rDNA using consensus probe")
+                    # The phase-12 copy-class counts are before this reroute.
+                    logger.done(
+                        f"Reclassified {n_reclassified} contigs as rDNA using consensus probe ("
+                        + ", ".join(f"{n} {c}" for c, n in rerouted_from.most_common()) + ")"
+                    )
                     # A rerouted chrom_fragment would otherwise keep its
                     # chromosome-style name; its reference association stays
                     # in assigned_ref_id.
@@ -2038,6 +2165,7 @@ def _run_assembly_phases(
         organelle_ref_cov=organelle_calls.set_ref_coverage,
         organelle_ref_name=organelle_calls.ref_name,
         single_copy_depth=depth_baseline,
+        heterozygosity=heterozygosity.rate if heterozygosity is not None else None,
     )
     result.rearrangements = rearrangement_calls
     result.rearrangements_tsv = rearrangements_tsv
@@ -2787,6 +2915,19 @@ def main():
              "reference footprint lies within a longer placed contig's to become chrom_debris "
              "instead of chrom_fragment [0.98 gap-compressed in nucleotide mode, "
              "0.90 amino-acid in protein mode]",
+    )
+    chr_debris_thresh.add_argument(
+        "--haplotig-min-identity", type=float, default=0.97,
+        help="Min gap-compressed identity between a contig and the chromosome region it "
+             "copies for haplotypic_duplication; below it a half-depth copy is extra_copy "
+             "(lower it for haplotypes of a divergent hybrid) [0.97]",
+    )
+    chr_debris_thresh.add_argument(
+        "--haplotig-max-depth-sum", type=float, default=1.30,
+        help="Max depth of a contig plus the chromosome region it copies, relative to "
+             "single-copy depth, for haplotypic_duplication (an allelic pair carries one "
+             "chromosomal depth between its copies; a higher sum is a third copy, "
+             "extra_copy) [1.30]",
     )
 
     # =========================================================================

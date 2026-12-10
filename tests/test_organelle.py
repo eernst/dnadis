@@ -619,7 +619,7 @@ def test_classifier_names_partial_set_and_routes_fasta(tmp_path):
     assert by["m1"].organelle_ref_cov == 0.55
     assert (by["c1"].classification, by["c1"].new_name) == ("organelle_complete", "chrC")
     assert by["c1"].classification_confidence == "medium"  # ref cov < 0.98
-    assert by["d1"].classification == "organelle_debris"
+    assert by["d1"].classification == "organelle_fragment"
     assert by["d1"].classification_confidence == "low"
     assign_contig_names(clfs, lengths, None, overwrite=True)
     assert {c.new_name for c in clfs if c.original_name in ("m1", "m2", "c1")} == {"chrM_1", "chrM_2", "chrC"}
@@ -862,10 +862,10 @@ def test_apply_organelle_swaps():
         return ContigClassification(original_name=name, new_name=new, classification=cls,
                                     reversed=False, cobiont_taxid=None, cobiont_sci=None,
                                     assigned_ref_id="chrM", ref_gene_proportion=None, contig_len=1)
-    clfs = [clf("old", "organelle_complete", "chrM"), clf("new", "organelle_debris", "contig_3")]
+    clfs = [clf("old", "organelle_complete", "chrM"), clf("new", "organelle_fragment", "contig_3")]
     hits = {"new": OrganelleHit("chrM", 1.0, 0.999, 0.7, 0.97, "complete")}
     apply_organelle_swaps(clfs, {"chrM": ("old", "new")}, hits)
-    assert (clfs[0].classification, clfs[0].new_name) == ("organelle_debris", "")
+    assert (clfs[0].classification, clfs[0].new_name) == ("organelle_fragment", "")
     assert (clfs[1].classification, clfs[1].new_name) == ("organelle_complete", "chrM")
     assert clfs[1].classification_confidence == "medium"
     assert clfs[1].organelle_ref_cov == 0.97
@@ -883,7 +883,7 @@ def test_apply_organelle_swaps_carries_trimmed_unit():
                                     assigned_ref_id="chrC", ref_gene_proportion=None,
                                     contig_len=length, organelle_ref_cov=0.99)
     clfs = [clf("old", "organelle_complete", "chrC", CHRC),
-            clf("new", "organelle_debris", "", CHRC + 10_000)]
+            clf("new", "organelle_fragment", "", CHRC + 10_000)]
     hits = {"old": OrganelleHit("chrC", 1.0, 0.999, 1.0, 0.99, "debris"),
             "new": OrganelleHit("chrC", 1.0, 0.999, (CHRC + 10_000) / CHRC, 1.0, "complete",
                                 unit=OrganelleUnit(0, CHRC, False, 1.0, 1.0, 0.999))}

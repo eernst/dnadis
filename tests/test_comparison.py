@@ -861,7 +861,7 @@ def test_contig_summary_writes_organelle_layout(tmp_path):
 
 
 def test_cut_concatemer_bp_accounting(tmp_path):
-    """A cut unit counts as organelle_complete bp, the rest of its concatemer as debris."""
+    """A cut unit counts as organelle_complete bp, the rest of its concatemer as organelle fragment."""
     c = _make_classification("cat", "organelle_complete", 1_000_000)
     c.assigned_ref_id = "chrC"
     c.organelle_unit = (100, 140_100, False)
@@ -875,7 +875,7 @@ def test_cut_concatemer_bp_accounting(tmp_path):
         evidence_tsv=base / "ev.tsv", macro_blocks_tsv=base / "mb.tsv",
     )
     assert r.classification_bp["organelle_complete"] == 140_000
-    assert r.classification_bp["debris"] == 860_000
+    assert r.classification_bp["organelle_fragment"] == 860_000
 
 
 def test_contig_summary_writes_telomere_status_columns_last(tmp_path):

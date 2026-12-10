@@ -142,6 +142,7 @@ def build_assembly_result(
     organelle_ref_cov: Optional[Dict[str, float]] = None,
     organelle_ref_name: Optional[Dict[str, str]] = None,
     single_copy_depth: Optional[float] = None,
+    heterozygosity: Optional[float] = None,
 ) -> AssemblyResult:
     """Build an AssemblyResult summarizing one assembly's analysis.
 
@@ -196,11 +197,12 @@ def build_assembly_result(
         classification_counts[clf.classification] += 1
         if clf.organelle_unit is not None:
             # One unit is written as the organelle and the whole concatemer to
-            # the debris FASTA; count the unit as organelle and the rest as
-            # debris so class totals still sum to the assembly size
+            # the organelle-fragment FASTA; count the unit as organelle and the
+            # rest as organelle fragment so class totals still sum to the
+            # assembly size
             start, end, _ = clf.organelle_unit
             classification_bp[clf.classification] += end - start
-            classification_bp["debris"] += clf.contig_len - (end - start)
+            classification_bp["organelle_fragment"] += clf.contig_len - (end - start)
         else:
             classification_bp[clf.classification] += clf.contig_len
 
@@ -418,6 +420,7 @@ def build_assembly_result(
         mean_chrom_depth=mean_chrom_depth,
         single_copy_depth=single_copy_depth,
         collapsed_bp=collapsed_total,
+        heterozygosity=heterozygosity,
         chrom_ref_coverage=chrom_ref_coverage,
         classifications=classifications,
         summary_tsv=summary_tsv,
@@ -503,11 +506,15 @@ def write_comparison_summary_tsv(
         "chrC_ref_name",
         "chrM_ref_name",
         "organelle_bp",
-        "debris_bp",
-        "unclassified_bp",
+        "haplotypic_duplication_bp",
+        "false_duplication_bp",
+        "extra_copy_bp",
+        "redundant_bp",
+        "unplaced_bp",
         "mean_chrom_depth",
         "single_copy_depth",
         "collapsed_bp",
+        "heterozygosity",
         "compleasm_lineage",
         "compleasm_chrs_N",
         "compleasm_chrs_S",
@@ -534,10 +541,8 @@ def write_comparison_summary_tsv(
         for r in results:
             organelle_bp = sum(
                 r.classification_bp.get(c, 0)
-                for c in ("organelle_complete", "organelle_partial", "organelle_debris")
+                for c in ("organelle_complete", "organelle_partial", "organelle_fragment")
             )
-            debris_bp = r.classification_bp.get("debris", 0) + r.classification_bp.get("chrom_debris", 0)
-            unclassified_bp = r.classification_bp.get("unclassified", 0)
 
             # Per-chromosome state tally (excludes absent refs below chr scale is
             # already handled upstream; here we count every reference chromosome).
@@ -606,11 +611,13 @@ def write_comparison_summary_tsv(
                 r.chrC_ref_name or "",
                 r.chrM_ref_name or "",
                 str(organelle_bp),
-                str(debris_bp),
-                str(unclassified_bp),
+                *(str(r.classification_bp.get(c, 0)) for c in (
+                    "haplotypic_duplication", "false_duplication", "extra_copy",
+                    "redundant", "unplaced")),
                 _fmt(r.mean_chrom_depth, ".2f"),
                 _fmt(r.single_copy_depth, ".2f"),
                 "" if r.collapsed_bp is None else str(r.collapsed_bp),
+                _fmt(r.heterozygosity, ".6f"),
                 # Compleasm columns
                 r.compleasm_chrs.lineage if r.compleasm_chrs else "",
                 *(r.compleasm_chrs.tsv_fields() if r.compleasm_chrs else [""] * 6),

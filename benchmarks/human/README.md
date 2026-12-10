@@ -91,7 +91,7 @@ derived from the truth files that `fetch_data.sh` downloads:
 |---|---|
 | CHM13 v1.0→v1.1 rDNA patch BED | the five v1.0 rDNA arrays (`none`) |
 | CHM13v2.0 PAR BED | HG002 pseudoautosomal regions (`no_call`, `info`) |
-| GIAB GRCh38 GRC exclusions BED (Aganezov et al. 2022) | GRCh38 false duplications: within-chromosome copies (`none`), unlocalized scaffolds made of them (`class:chrom_debris`) |
+| GIAB GRCh38 GRC exclusions BED (Aganezov et al. 2022) | GRCh38 false duplications: within-chromosome copies (`none`), unlocalized scaffolds made of them (`class:redundant`: copies, with no reads to call them false duplications) |
 | Porubsky et al. 2023, Additional file 2, Table S4 | all 70 regions where GRCh38 and CHM13 differ in orientation (26 GRCh38 misorientations, 33 GRCh38 and 11 CHM13 minor alleles) |
 | Porubsky et al. 2023, Additional file 2, Table S1 | inversions HG002 (NA24385) carries relative to CHM13, phased genotype and Arbigent verdict `pass` |
 
@@ -169,5 +169,5 @@ join hits far apart on the reference, and one reciprocal translocation.
 - **rDNA arrays inside chromosomes.** The rDNA arrays of CHM13 and HG002 lie
   in assembled acrocentric chromosomes, which stay `chrom_assigned`; the
   GRCh38 unplaced scaffolds that carry rDNA units (`chrUn_GL000220v1`,
-  `chr22_KI270733v1_random`) are mostly other sequence and stay
-  `chrom_debris`. No row tests the `rDNA` class.
+  `chr22_KI270733v1_random`) are mostly other sequence and are copy
+  classes (`redundant` without reads). No row tests the `rDNA` class.
