@@ -11,12 +11,13 @@ span or their aligned bp (``detection/rearrangements.py:clears_ref_span``,
 the gate of the rearrangement calls, here over the merged chain ranges of
 the macro blocks and the run's aligned bp; the TSV has no alignment-block
 intervals) are copies of a short reference repeat piled onto one locus (a
-satellite or transposon array).  Between two runs of one chromosome such a
-run is dropped the same way, before the short runs, and the chromosome's
-runs re-merge; elsewhere (at a contig end, or between two chromosomes) its
-junctions are kept with ``Side.piled`` set, since a side in a region the
-reference holds collapsed spans more contig than reference too.  Runs with less than ``min_side_bp`` of aligned sequence are
-then dropped, smallest first, and their neighbours re-merged, so short
+satellite or transposon array), or a region the reference holds collapsed:
+the reference does not place that chromosome there.  Their junctions are
+kept with ``Side.piled`` set (the call is flagged ``piled_side`` and not
+broken without reads): dropping the run would also drop a misjoin at the
+array's edge, such as a scaffold gap joining it to the rest of the
+chromosome.  Runs with less than ``min_side_bp`` of aligned sequence are
+dropped, smallest first, and their neighbours re-merged, so short
 off-target blocks (repeats, small segments placed elsewhere by a divergent
 reference) do not split a run.  Each boundary between two remaining runs on different
 reference chromosomes is a *junction*: a candidate break.
@@ -198,26 +199,20 @@ def piled_on_reference(run: Run) -> bool:
     return not (clears_ref_span(ref, query) and clears_ref_span(ref, run.aligned_bp))
 
 
-def build_runs(blocks: Iterable[Block], min_block_bp: int, min_side_bp: int,
-               ref_span_gate: bool = True) -> List[Run]:
+def build_runs(blocks: Iterable[Block], min_block_bp: int, min_side_bp: int) -> List[Run]:
     """Group blocks into runs per reference chromosome along the contig.
 
-    Blocks under *min_block_bp* aligned bp are ignored.  Runs piled onto a
-    short stretch of reference (``piled_on_reference``, with
-    *ref_span_gate*) between two runs of one chromosome, then runs under
-    *min_side_bp*, are removed one at a time, smallest first (ties:
+    Blocks under *min_block_bp* aligned bp are ignored.  Runs under
+    *min_side_bp* are removed one at a time, smallest first (ties:
     leftmost), re-merging their neighbours after each removal.
     """
     kept = sorted((b for b in blocks if b.union_bp >= min_block_bp), key=lambda b: b.sort_key)
     runs = _merge_adjacent([Run(b.ref_id, [b]) for b in kept])
     while runs:
-        piled = [(r.aligned_bp, r.qstart, i) for i, r in enumerate(runs)
-                 if ref_span_gate and 0 < i < len(runs) - 1
-                 and runs[i - 1].ref_id == runs[i + 1].ref_id and piled_on_reference(r)]
         small = [(r.aligned_bp, r.qstart, i) for i, r in enumerate(runs) if r.aligned_bp < min_side_bp]
-        if not (piled or small):
+        if not small:
             break
-        _, _, i = min(piled or small)
+        _, _, i = min(small)
         runs = _merge_adjacent(runs[:i] + runs[i + 1:])
     return runs
 
@@ -246,7 +241,7 @@ def find_junctions(
     out: List[Junction] = []
     for contig in sorted(blocks_by_contig):
         blocks = blocks_by_contig[contig]
-        runs = build_runs(blocks, min_block_bp, min_side_bp, ref_span_gate)
+        runs = build_runs(blocks, min_block_bp, min_side_bp)
         for n, (left, right) in enumerate(zip(runs, runs[1:]), start=1):
             last = max(left.blocks, key=lambda b: (b.qend, b.union_bp, b.qstart))
             first = min(right.blocks, key=lambda b: (b.qstart, -b.union_bp, b.qend))

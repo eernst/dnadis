@@ -129,10 +129,10 @@ def _identify_parser(sub) -> None:
                    help="a junction whose two sides are both aligned over less than this "
                         "fraction of their extent is reviewed, not broken")
     g.add_argument("--no-ref-span-gate", dest="ref_span_gate", action="store_false",
-                   help="keep runs whose reference footprint is less than half their "
-                        "contig span or aligned bp (piled repeat copies) as junction sides "
-                        "everywhere; by default they are dropped between two runs of one "
-                        "chromosome and flagged piled_side (review) elsewhere")
+                   help="do not flag junction sides whose reference footprint is less than "
+                        "half their contig span or aligned bp (repeat copies piled onto one "
+                        "locus); by default they are flagged piled_side and not broken "
+                        "without reads")
     g.add_argument("--max-insert-bp", type=int, default=d.max_insert_bp,
                    help="a shorter run between two runs of one chromosome is an insertion, "
                         "not a misjoin")

@@ -90,7 +90,7 @@ def test_short_side_below_min_side_bp_is_not_a_junction():
     assert len(find_junctions({"c1": blocks}, min_side_bp=30_000)) == 1
 
 
-def test_repeat_array_piled_onto_one_reference_locus_is_not_a_side():
+def test_repeat_array_piled_onto_one_reference_locus_is_flagged():
     # a 540 kb array inside a chr2A contig: two blocks, 63 kb aligned, on
     # 28.6 kb of chr9A (copies of one short reference repeat), density 0.12
     blocks = [
@@ -99,10 +99,11 @@ def test_repeat_array_piled_onto_one_reference_locus_is_not_a_side():
         blk("c1", "chr9A", "-", 2_400_000, 2_590_000, 4_005_000, 4_020_000, union=21_000),
         blk("c1", "chr2A", "+", 2_640_000, 4_000_000, 3_640_000, 5_000_000),
     ]
-    runs = build_runs(blocks, min_block_bp=10_000, min_side_bp=50_000)
-    assert [r.ref_id for r in runs] == ["chr2A"]
-    assert find_junctions({"c1": blocks}) == []
-    assert len(find_junctions({"c1": blocks}, ref_span_gate=False)) == 2
+    js = find_junctions({"c1": blocks})
+    assert [(j.left.ref_id, j.right.ref_id) for j in js] == [("chr2A", "chr9A"), ("chr9A", "chr2A")]
+    assert [(j.left.piled, j.right.piled) for j in js] == [(False, True), (True, False)]
+    assert not any(j.left.piled or j.right.piled
+                   for j in find_junctions({"c1": blocks}, ref_span_gate=False))
     # a segment of chr9A inserted there covers as much reference as contig
     real = blocks[:1] + [
         blk("c1", "chr9A", "+", 2_050_000, 2_400_000, 4_000_000, 4_350_000, union=42_000),
@@ -110,6 +111,7 @@ def test_repeat_array_piled_onto_one_reference_locus_is_not_a_side():
     ] + blocks[3:]
     js = find_junctions({"c1": real})
     assert [(j.left.ref_id, j.right.ref_id) for j in js] == [("chr2A", "chr9A"), ("chr9A", "chr2A")]
+    assert not any(j.left.piled or j.right.piled for j in js)
     # two chains over the same contig stretch on one 60 kb locus: the
     # reference covers 0.6 of the contig span but less than half the
     # aligned bp (copies stacked on one locus)
@@ -117,18 +119,11 @@ def test_repeat_array_piled_onto_one_reference_locus_is_not_a_side():
         blk("c1", "chr9A", "+", 2_050_000, 2_150_000, 4_000_000, 4_060_000, union=90_000),
         blk("c1", "chr9A", "-", 2_050_000, 2_150_000, 4_000_000, 4_060_000, union=90_000),
     ] + blocks[3:]
-    assert find_junctions({"c1": stacked}) == []
-    assert len(find_junctions({"c1": stacked[:2] + stacked[3:]})) == 2
-    # between two chromosomes (or at a contig end) the piled run stays a
-    # side, flagged: a region the reference holds collapsed spans more
-    # contig than reference too
-    other = blocks[:3] + [blk("c1", "chr5A", "+", 2_640_000, 4_000_000, 640_000, 2_000_000)]
-    js = find_junctions({"c1": other})
-    assert [(j.left.ref_id, j.right.ref_id) for j in js] == [("chr2A", "chr9A"), ("chr9A", "chr5A")]
-    assert [(j.left.piled, j.right.piled) for j in js] == [(False, True), (True, False)]
+    assert all(j.left.piled or j.right.piled for j in find_junctions({"c1": stacked}))
+    assert not any(j.left.piled or j.right.piled
+                   for j in find_junctions({"c1": stacked[:2] + stacked[3:]}))
     (end,) = find_junctions({"c1": blocks[:3]})
     assert end.right.piled and not end.left.piled
-    assert not any(j.left.piled or j.right.piled for j in find_junctions({"c1": real}))
     j = _junction()
     jc = idf.decide("asm", j, _units(["contradicts"] * 4), idf.IdentifyParams(), [])
     assert (jc.call, jc.action) == ("misjoin", "break")
@@ -136,7 +131,6 @@ def test_repeat_array_piled_onto_one_reference_locus_is_not_a_side():
     jc = idf.decide("asm", j, _units(["contradicts"] * 4), idf.IdentifyParams(), [])
     assert (jc.call, jc.action, jc.confidence) == ("misjoin", "review", "low")
     assert "piled_side" in jc.flags
-    assert not any(j.left.piled for j in find_junctions({"c1": other}, ref_span_gate=False))
 
 
 def test_insertion_gives_two_junctions():

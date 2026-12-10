@@ -78,7 +78,7 @@ in a knob, satellite or transposon-rich region, not chromosome segments),
 a ``break`` becomes ``review`` (flag ``sparse_sides``), as it does when a
 side is piled onto a short stretch of reference (flag ``piled_side``,
 ``junctions.py``: a repeat array, or a region the reference holds
-collapsed).
+collapsed); reads can still confirm the break.
 
 Reads override the action when they are clear (``reads.py``).  A clipped-end
 cluster of ``min_split`` or more reads that are at least ``min_split_share``
