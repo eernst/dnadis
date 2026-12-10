@@ -298,6 +298,11 @@ def _write_derived_summary(
     )
 
 
+# Classes of chromosome-length contigs (at least --chr-like-minlen), the
+# compleasm ``chrs`` subset; every other contig is ``non_chrs``.
+CHROMOSOME_LENGTH_CLASSES = frozenset({"chrom_assigned", "chrom_unassigned"})
+
+
 def derive_chrs_non_chrs_compleasm(
     full_result: CompleasmResult,
     classifications: Iterable[ContigClassification],
@@ -307,8 +312,14 @@ def derive_chrs_non_chrs_compleasm(
     """Derive (compleasm_chrs, compleasm_non_chrs) from a full-assembly run.
 
     Splits ``full_result.full_table_path`` by joining each row's contig
-    against ``classifications`` (chrom_assigned and chrom_fragment → chrs;
-    everything else → non_chrs).  For each split, writes a compleasm-format
+    against ``classifications``: chromosome-length contigs (chrom_assigned and
+    chrom_unassigned, at least ``--chr-like-minlen``) → chrs; everything else
+    (chromosome fragments, copies, unplaced contigs, organelles, …) →
+    non_chrs.  Fragments stay out of chrs because a haplotype-level copy of a
+    chromosome region can pass the fragment test (unique against the
+    reference, short of chromosome length) while duplicating BUSCOs the
+    chromosomes already carry, which would inflate the chromosomes'
+    duplicated share.  For each split, writes a compleasm-format
     ``summary.txt`` and a filtered ``full_table_busco_format.tsv`` under
     ``{out_dir}/{lineage}/`` so the user can browse the split directly.
 
@@ -325,7 +336,7 @@ def derive_chrs_non_chrs_compleasm(
     """
     contig_to_split: dict = {}
     for clf in classifications:
-        cat = "chrs" if clf.classification in ("chrom_assigned", "chrom_fragment") else "non_chrs"
+        cat = "chrs" if clf.classification in CHROMOSOME_LENGTH_CLASSES else "non_chrs"
         contig_to_split[clf.original_name] = cat
         contig_to_split[clf.new_name] = cat
     # Hits on contigs dnadis did not classify (compleasm ran on a FASTA whose

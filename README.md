@@ -19,7 +19,7 @@
 - **Chimera flagging** for contigs with evidence from multiple chromosomes
 - **Orientation determination** for chromosome-assigned contigs
 - **Contig renaming** to reference-based names following the scheme `chr<ref>(_s<set>)?(_c<copy>)?(_p<piece>)?` for chromosome-scale contigs and `chr<ref>(_s<set>)?_f<frag>` for fragments — for example: `chr1A` (chromosome-scale, single copy), `chr1A_s1`/`chr1A_s2` (chromosome-scale, query subgenome sets 1 and 2), `chr1A_f1`/`chr1A_f2` (chromosome fragments by descending length), `chr1A_c1`/`chr1A_c2` (rare duplicate chromosome-scale copies), `chr1A_p1`/`chr1A_p2` (the two complete chromosomes of a fission), `chr1A_s2_f1` (fragment from set 2); non-chromosome contigs are named `contig_1`, `contig_2`, etc. by descending length (see [Contig Naming Scheme](#contig-naming-scheme))
-- **BUSCO completeness evaluation** (optional) via compleasm, run separately on chromosome-assigned and non-chromosome contigs
+- **BUSCO completeness evaluation** (optional) via compleasm, reported separately for chromosome-length contigs and all other contigs
 - **Reference-guided scaffolding** (optional) producing chromosome-scale pseudomolecules with AGP output (uses RagTag if available, otherwise built-in scaffolder)
 - **Read depth analysis** (optional) with automated downsampling and caching
 - **Multi-assembly mode**: analyze multiple assemblies concurrently against a shared reference via `--fofn` (file-of-filenames TSV) or `--assembly-dir` (directory scan)
@@ -333,7 +333,7 @@ Read type to mapper settings:
 | `--compleasm-path` | Path to compleasm executable. If unset, auto-detects from a `compleasm` conda environment or `PATH`. | auto-detect |
 | `--skip-compleasm` | Skip compleasm even if `--compleasm-lineage` is specified | off |
 
-When `--compleasm-lineage` is set, phase 15 runs compleasm once on the full assembly and splits its results by classification: chromosomal contigs (`chrom_assigned` and `chrom_fragment`) and non-chromosome contigs (everything else). Results are included in the per-assembly unified HTML report and in the multi-assembly `comparison_summary.tsv`. Compleasm also runs once on the reference (cached in `reference/compleasm/`); its nuclear chromosomes are the baseline row of both reports' BUSCO tables (`reference/reference.compleasm_summary.tsv`, see [docs/output_formats.md](docs/output_formats.md#referencecompleasm_summarytsv)).
+When `--compleasm-lineage` is set, phase 15 runs compleasm once on the full assembly and splits its results by classification: chromosome-length contigs (`chrom_assigned` and `chrom_unassigned`, at least `--chr-like-minlen`) and other contigs (everything else, chromosome fragments included: a haplotype-level copy of a chromosome region can pass as a fragment and would add to the chromosomes' duplicated BUSCOs). Results are included in the per-assembly unified HTML report and in the multi-assembly `comparison_summary.tsv`. Compleasm also runs once on the reference (cached in `reference/compleasm/`); its nuclear chromosomes are the baseline row of both reports' BUSCO tables (`reference/reference.compleasm_summary.tsv`, see [docs/output_formats.md](docs/output_formats.md#referencecompleasm_summarytsv)).
 
 ### Phylogeny (species tree) options
 
@@ -480,7 +480,7 @@ Produced in the top-level output directory when ≥2 assemblies complete. File n
 
 | File | Description |
 |------|-------------|
-| `{prefix}_summary.tsv` | Per-assembly classification counts, contiguity (N50, contig N50 between scaffold gaps, `n_gaps`), per-chromosome state tallies (`n_chr_t2t`, `n_chr_gapped`, …), chromosomes with a collapsed copy (`n_chr_collapsed`), single-copy depth and `collapsed_bp` (with `--reads`) and BUSCO completeness scores (S/D/F/I/M) for chromosome and non-chromosome contig sets |
+| `{prefix}_summary.tsv` | Per-assembly classification counts, contiguity (N50, contig N50 between scaffold gaps, `n_gaps`), per-chromosome state tallies (`n_chr_t2t`, `n_chr_gapped`, …), chromosomes with a collapsed copy (`n_chr_collapsed`), single-copy depth and `collapsed_bp` (with `--reads`) and BUSCO completeness scores (S/D/F/I/M) for chromosome-length and other contig sets |
 | `{prefix}_chromosome_completeness.tsv` | Per-reference-chromosome coverage, contiguity state (T2T, gapped, single, split, fragments only, absent), scaffold gaps and collapsed copies (`n_collapsed`) across all assemblies (nuclear chromosomes only; `ref_id` as spelled in the reference FASTA) |
 | `{prefix}_chromosome_depth_hist.tsv` | Read depth of every mosdepth window (`--depth-window-size`) on each assembly's chromosome contigs, binned up to 3× the median window depth plus an overflow bin, for the comparison report's Read Depth plot (with read depth only; see [docs/output_formats.md](docs/output_formats.md#chromosome_depth_histtsv)) |
 | `{prefix}.comparison_report.html` | Interactive HTML comparison report with gt tables summarizing classification, scaffolding (with `--scaffold`) and BUSCO results across assemblies; with scaffolded inputs, it adds contig N50 and gap counts |
@@ -542,7 +542,7 @@ Reference preparation runs first: read reference genome, compute GC statistics, 
 | 12 | **Classification** — assign all contigs to categories with confidence levels; rename contigs to reference-based names (e.g., `chr1A`, `chr1A_f1`, `contig_1`); then attach read depth, re-pick organelle genomes by depth, fill the own-assembly copy columns, sort copies into copy classes (testing allelic copies against assembly duplicates with the reads at the bases where they differ) and estimate heterozygosity |
 | 13 | **Rearrangement detection** — identify contigs with evidence from multiple reference chromosomes (protein mode: events of several genes; translocations and fusions with a homeolog partner `low`), and fissions: one reference chromosome held by complete chromosomes with telomeres at both ends |
 | 14 | **rDNA consensus building** — build species-specific 45S rDNA consensus and annotate rRNA sub-features (skip with `--skip-rdna-consensus`) |
-| 15 | **BUSCO completeness evaluation** — compleasm run once on the full assembly, reported for chromosomal and non-chromosome contigs (optional, requires `--compleasm-lineage`; skip with `--skip-compleasm`) |
+| 15 | **BUSCO completeness evaluation** — compleasm run once on the full assembly, reported for chromosome-length and other contigs (optional, requires `--compleasm-lineage`; skip with `--skip-compleasm`) |
 | 16 | **Reference-guided scaffolding** — order and orient contigs into chromosome-scale pseudomolecules with AGP output (optional, `--scaffold`) |
 | 17 | **Write FASTA outputs** — classified FASTA files (chromosomes, organelles, rDNA, etc.) |
 | 18 | **Write summary TSV** — per-contig classification table, evidence summaries, and visualizations |
@@ -594,7 +594,7 @@ Uses Infernal covariance models from Rfam 15.0 for structure-based rRNA boundary
 | Category | Description |
 |----------|-------------|
 | `chrom_assigned` | Chromosome-length contig assigned to a reference chromosome via synteny |
-| `chrom_fragment` | Sub-chromosome-length contig with a passing reference assignment — unique chromosomal sequence too short to be a full chromosome. Grouped with chromosomes in `chrs.fasta.gz`, the per-subgenome FASTAs, and the compleasm `chrs` subset, and scaffolded against the reference. A fragment that copies a longer placed contig (its reference footprint ≥80% contained at high identity, or one window of an assembled chromosome covering it) becomes a copy class instead; it leaves `chrs` only as a haplotypic or false duplication |
+| `chrom_fragment` | Sub-chromosome-length contig with a passing reference assignment — unique chromosomal sequence too short to be a full chromosome. Grouped with chromosomes in `chrs.fasta.gz` and the per-subgenome FASTAs, and scaffolded against the reference. A fragment that copies a longer placed contig (its reference footprint ≥80% contained at high identity, or one window of an assembled chromosome covering it) becomes a copy class instead; it leaves `chrs` only as a haplotypic or false duplication. Its BUSCOs count with the other contigs, not the chromosome-length ones |
 | `chrom_unassigned` | Chromosome-length contig without reference assignment (novel or failed synteny gates) |
 | `organelle_complete` | One contig holds the organelle genome (chrC or chrM): it covers ≥ `--organelle-min-ref-cov` of the reference, ≥ `--organelle-min-cov` of the contig aligns, and its length is within the organelle's min/max ratio to the reference; a chrC contig's ends must also meet on the reference (`--chrC-max-end-gap`), whether or not the assembler marked it circular. Candidates are ranked whole circles first (chrC: no reference sequence missing where the ends meet; chrM: marked circular), then by length closest to the reference; the others become `organelle_fragment` |
 | `organelle_partial` | When no single contig passes, the fewest contigs (each ≥ `--organelle-min-cov` aligned) that together cover ≥ `--organelle-set-min-ref-cov` of the reference, named `chrM_1`, `chrM_2`, … in selection order. Written to `*.organelles.fasta.gz` |
@@ -937,7 +937,7 @@ This produces `*.chrs.scaffolds.fasta.gz` (chromosome pseudomolecules, plus chro
     -t 32
 ```
 
-Compleasm runs on chromosomal contigs (`chrom_assigned` + `chrom_fragment`) and non-chromosome contigs in parallel. Results appear in `*.assembly_report.html` and (in multi-assembly runs) in `comparison_summary.tsv`. The pipeline auto-detects compleasm from a `compleasm` conda environment, or you can pass `--compleasm-path` explicitly.
+Compleasm runs once on the whole assembly; its results are split into chromosome-length contigs (`chrom_assigned` + `chrom_unassigned`) and other contigs. Results appear in `*.assembly_report.html` and (in multi-assembly runs) in `comparison_summary.tsv`. The pipeline auto-detects compleasm from a `compleasm` conda environment, or you can pass `--compleasm-path` explicitly.
 
 ### Multi-assembly mode (file-of-filenames)
 

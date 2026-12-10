@@ -79,6 +79,25 @@ plots. Most other report sections still describe contigs:
 - Joins between copy sets or against sister-assembly evidence are not flagged
   in either report.
 
+## BUSCO tables: choose the contig sets
+
+The BUSCO tables in both reports have two fixed sets, Chromosome-length
+(`chrom_assigned`, `chrom_unassigned`) and Other (every other contig). Make
+each a picker instead:
+
+- Chromosome-length, with an option to add `chrom_fragment` contigs: for
+  contig-level assemblies, whose chromosome sequence is mostly fragments, that
+  is the useful view.
+- Other: All other by default, with a radio list to show one class at a time
+  (`chrom_fragment`, the copy classes, `unplaced`, organelles, rDNA, …), so a
+  duplicated BUSCO can be traced to the class that holds it.
+
+The derived summaries are fixed at run time (`compleasm_chrs/`,
+`compleasm_non_chrs/`), so this needs the per-class S/D/F/M counts written
+out: per class from the full table, and for the chromosome-length set with and
+without fragments, since D counts across contigs and does not add up between
+sets. The report then switches between precomputed rows in the browser.
+
 ## Read evidence for scaffold joins
 
 Reads are aligned to the input contigs (phase 2), never to the scaffolds, so

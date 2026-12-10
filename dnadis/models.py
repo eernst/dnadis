@@ -863,8 +863,10 @@ class AssemblyResult:
     per_subgenome_chrs: Dict[str, Path] = field(default_factory=dict)
 
     # Compleasm (BUSCO) completeness results.  ``compleasm_full`` is the
-    # primary source (compleasm runs once on the full assembly); chrs and
-    # non_chrs are derived by joining the full-table with ContigClassification
+    # primary source (compleasm runs once on the full assembly); chrs
+    # (chromosome-length contigs: chrom_assigned, chrom_unassigned) and
+    # non_chrs (all other contigs) are derived by joining the full-table with
+    # ContigClassification
     # so the per-subset views in the assembly report and comparison TSV stay
     # consistent with the underlying compleasm output.
     compleasm_full: Optional['CompleasmResult'] = None

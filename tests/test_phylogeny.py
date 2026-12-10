@@ -398,6 +398,39 @@ def test_derive_split_counts_correctly(tmp_path):
     assert (non_dir / full.lineage / "full_table_busco_format.tsv").exists()
 
 
+def test_derive_split_keeps_fragments_out_of_chromosome_length(tmp_path):
+    """chrs holds chromosome-length contigs only (chrom_assigned and
+    chrom_unassigned): a chrom_fragment's BUSCOs count with the other
+    contigs, so a haplotype-level copy of a chromosome region cannot add to
+    the chromosomes' duplicated share."""
+    ft = _write_full_table(
+        tmp_path / "full_table.tsv",
+        [
+            # gA: on the chromosome and on a fragment that copies its region
+            ("gA", "Duplicated", "chr1",  1, 100, "+", 90.0, 99),
+            ("gA", "Duplicated", "chr1_f1", 1, 100, "+", 90.0, 99),
+            # gB: on a chromosome-length contig with no reference assignment
+            ("gB", "Complete",   "big",   1, 100, "+", 90.0, 99),
+            # gC: only on the fragment
+            ("gC", "Complete",   "chr1_f1", 300, 400, "+", 90.0, 99),
+        ],
+    )
+    chrom = _mk_classification("chr1", "chr1")
+    frag = _mk_classification("chr1_f1", "chr1")
+    frag.classification = "chrom_fragment"
+    unassigned = _mk_classification("big", "")
+    unassigned.classification = "chrom_unassigned"
+
+    chrs_res, non_res = derive_chrs_non_chrs_compleasm(
+        _mk_compleasm(ft, n_total=10), [chrom, frag, unassigned],
+        tmp_path / "chrs", tmp_path / "non",
+    )
+    # chrs: gA once on chr1 → S, gB on the unassigned chromosome-length contig → S
+    assert (chrs_res.n_single, chrs_res.n_duplicated) == (2, 0)
+    # other: gA and gC on the fragment → S each
+    assert (non_res.n_single, non_res.n_duplicated) == (2, 0)
+
+
 # --------------------------------------------------------------------------
 # Reference BUSCO baseline
 # --------------------------------------------------------------------------

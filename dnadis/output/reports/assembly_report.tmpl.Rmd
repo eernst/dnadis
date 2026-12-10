@@ -734,6 +734,8 @@ tbl_df %>%
 
 `r if (has_compleasm) "## BUSCO Completeness" else ""`
 
+`r if (has_compleasm) paste0('<p class="section-intro"><b>Chromosome-length</b>: contigs at least ', if (is.finite(chr_like_minlen)) paste0(fmt_mb(chr_like_minlen), ' Mb') else 'chromosome length', ' long (<code>&#45;&#45;chr-like-minlen</code>), with or without a reference assignment (<code>chrom_assigned</code>, <code>chrom_unassigned</code>). <b>Other</b>: every other contig, including chromosome fragments, copies, unplaced contigs and organelles. BUSCOs found in both count in each set.</p>') else ""`
+
 ```{r compleasm_table_overview, eval=has_compleasm, results='asis'}
 busco_colors <- c(
   "Single-copy"  = "#33a2c4",
@@ -746,7 +748,7 @@ busco_colors <- c(
 rows <- list()
 if (!is.null(compleasm_chrs)) {
   rows[[length(rows) + 1]] <- tibble(
-    Dataset = "Chromosomes",
+    Dataset = "Chromosome-length",
     S = compleasm_chrs$`Single-copy`, D = compleasm_chrs$Duplicated,
     Frag = compleasm_chrs$Fragmented, Inter = compleasm_chrs$Interspersed,
     M = compleasm_chrs$Missing,
@@ -755,7 +757,7 @@ if (!is.null(compleasm_chrs)) {
 }
 if (!is.null(compleasm_non)) {
   rows[[length(rows) + 1]] <- tibble(
-    Dataset = "Non-chromosomes",
+    Dataset = "Other",
     S = compleasm_non$`Single-copy`, D = compleasm_non$Duplicated,
     Frag = compleasm_non$Fragmented, Inter = compleasm_non$Interspersed,
     M = compleasm_non$Missing,
@@ -1741,7 +1743,7 @@ cat('\n</div>\n')
 # 5. Read Depth Analysis {.tabset}
 
 ```{r depth_placeholder, eval=!has_depth, results='asis'}
-cat('<div class="note-box">Read depth data is not available. Provide sequencing reads with <code>--reads</code> to enable depth analysis.</div>')
+cat('<div class="note-box">Read depth data is not available. Provide sequencing reads with <code>&#45;&#45;reads</code> to enable depth analysis.</div>')
 ```
 
 ```{r depth_build, include=FALSE, eval=has_depth}
@@ -2440,7 +2442,7 @@ if (nrow(ct_df) > 0) {
 ```
 
 ```{r no_cobiont_placeholder, eval=!has_cobionts, results='asis'}
-cat('<div class="note-box">No cobiont sequences were detected. If cobiont screening was not performed, provide a Centrifuger index with <code>--centrifuger-idx</code>.</div>')
+cat('<div class="note-box">No cobiont sequences were detected. If cobiont screening was not performed, provide a Centrifuger index with <code>&#45;&#45;centrifuger-idx</code>.</div>')
 ```
 
 # 9. Copies & Unplaced Contigs
