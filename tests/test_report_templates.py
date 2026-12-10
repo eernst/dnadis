@@ -263,6 +263,19 @@ def test_generated_report_inlines_common_r():
         assert "compute_chrom_contiguity <- function" in filled
 
 
+def test_html_plots_are_drawn_at_the_content_width():
+    """Plot text matches the table text only when the HTML plots are drawn
+    as wide as the content column (common.css) at 96 px per inch."""
+    common_r = (REPORTS_DIR / "common.R").read_text()
+    content_px = int(re.search(r"^report_content_px <- (\d+)$", common_r, re.M).group(1))
+    assert re.search(r"^html_plot_width_in <- report_content_px / 96$", common_r, re.M)
+    css = (REPORTS_DIR / "common.css").read_text()
+    assert re.search(rf"max-width: calc\(\({content_px}px \+ 70px\) / 0\.75\)", css)
+    for template in TEMPLATES:
+        widths = re.findall(r"width_svg\s*=\s*([^,)\s]+)", template.read_text())
+        assert set(widths) <= {"html_plot_width_in"}, (template.name, widths)
+
+
 def test_templates_declare_output_schema():
     import refresh_reports
 

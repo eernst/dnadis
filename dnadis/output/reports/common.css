@@ -5,6 +5,14 @@ body {
   max-width: 1800px;
   margin: auto;
 }
+/* Content column at most 1024 px wide (report_content_px in common.R, which
+   sizes the HTML plots to it).  With the floating TOC the column is 75% of
+   the main container less 70 px of padding (.toc-content); the selector
+   outranks rmarkdown's `div.main-container { max-width: 1200px; }`, which
+   comes later in the page. */
+div.container-fluid.main-container {
+  max-width: calc((1024px + 70px) / 0.75);
+}
 h1.title { font-size: 24px; margin-bottom: 4px; }
 h1 { font-size: 20px; border-bottom: 2px solid #2c3e50; padding-bottom: 4px; }
 h2 { font-size: 16px; }
