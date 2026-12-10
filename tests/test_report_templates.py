@@ -631,8 +631,9 @@ cat(out$orig_ref_id, "\\n"); cat(out$orig_contig, "\\n")
 def test_merge_collinear_blocks():
     """Neighboring blocks of one contig pair and strand join when both gaps
     are within max_gap_bp and the reference runs in strand order; a block of
-    another reference between them, a reference jump or a strand change does
-    not join."""
+    another reference between them, a reference jump, a strand change or a
+    new contig does not join, and a duplicated stretch inside a run leaves
+    the run open."""
     script = f"""
 suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
 blk <- function(ref, ctg, qs, qe, rs, re, strand = "+", bp = qe - qs, id = 0.9)
@@ -665,16 +666,57 @@ small <- rbind(blk("r1", "c4", 0, 100e3, 0, 100e3),
                blk("r2", "c4", 101e3, 106e3, 0, 5e3),
                blk("r1", "c4", 107e3, 200e3, 107e3, 200e3))
 show(merge_collinear_blocks(small, 100e3, 50e3))
+cat("--\n")
+# A strand change and a new contig start new runs.
+strands <- rbind(blk("r1", "c5", 0, 100e3, 0, 100e3),
+                 blk("r1", "c5", 110e3, 200e3, 110e3, 200e3, "-"),
+                 blk("r1", "c6", 0, 100e3, 200e3, 300e3))
+show(merge_collinear_blocks(strands, 50e3))
+cat("--\n")
+# A duplicated stretch inside a run stays apart and the run goes on.
+nested <- rbind(blk("r1", "c7", 0, 200e3, 0, 200e3),
+                blk("r1", "c7", 20e3, 60e3, 5e6, 5.04e6),
+                blk("r1", "c7", 210e3, 300e3, 210e3, 300e3))
+show(merge_collinear_blocks(nested, 50e3))
 """
     proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
                           timeout=300)
     assert proc.returncode == 0, proc.stderr
     groups = [[line.split() for line in g.strip().splitlines()]
               for g in proc.stdout.split("--")]
-    plus, minus, ins, small = groups
+    plus, minus, ins, small, strands, nested = groups
     assert plus == [["r1", "c1", "+", "0", "3e+05", "0", "3e+05", "280000", "0.932"],
                     ["r1", "c1", "+", "310000", "4e+05", "5300000", "5400000", "90000", "0.9"]]
     assert minus == [["r1", "c2", "-", "0", "2e+05", "780000", "1e+06", "180000", "0.9"]]
     assert [row[0] for row in ins] == ["r1", "r2", "r1"]
     assert [row[0] for row in small] == ["r1", "r2"]
     assert small[0][3:5] == ["0", "2e+05"]
+    assert [(row[1], row[2]) for row in strands] == [("c5", "+"), ("c5", "-"), ("c6", "+")]
+    assert [row[0] for row in nested] == ["r1", "r1"]
+    assert nested[0][3:5] == ["0", "3e+05"]
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_origin_segments_follow_query_order():
+    """Reference-origin segments follow the query: hits of another chromosome
+    at both ends of a stretch do not make one segment over all of it, and the
+    segments cover the stretch without overlapping."""
+    script = f"""
+suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
+s <- origin_segments(qs = c(0, 100, 400, 900), qe = c(100, 400, 900, 1000),
+                     cid = c("chr6", "chr3", "chr3", "chr6"), 0, 1000)
+cat(s$cid, "\n"); cat(s$qstart, "\n"); cat(s$qend, "\n")
+s <- origin_segments(qs = c(10, 300, 250), qe = c(200, 500, 280),
+                     cid = c("chr3", "chr8", "chr3"), 0, 600)
+cat(s$cid, "\n"); cat(s$qstart, "\n"); cat(s$qend, "\n")
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    lines = [line.split() for line in proc.stdout.splitlines()]
+    assert lines[0] == ["chr6", "chr3", "chr6"]
+    assert lines[1] == ["0", "100", "900"]
+    assert lines[2] == ["100", "900", "1000"]
+    assert lines[3] == ["chr3", "chr8"]
+    assert lines[4] == ["0", "300"]
+    assert lines[5] == ["300", "600"]

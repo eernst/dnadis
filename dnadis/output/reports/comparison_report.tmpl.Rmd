@@ -2181,29 +2181,9 @@ lookup_ref_origin_segments <- function(asm, ctg, q_start, q_end) {
   mask <- t_qe > q_start & t_qs < q_end
   if (!any(mask)) return(na_result)
 
-  h_qs <- t_qs[mask]; h_qe <- t_qe[mask]; h_cid <- t_cid[mask]
-  clipped_start <- pmax(h_qs, q_start)
-  clipped_end <- pmin(h_qe, q_end)
-  overlap <- clipped_end - clipped_start
-  keep <- overlap > 0
-  if (!any(keep)) return(na_result)
-
-  cids <- h_cid[keep]; cs <- clipped_start[keep]; ce <- clipped_end[keep]; ov <- overlap[keep]
-
-  # Aggregate by ref_chrom_id
-  uq <- unique(cids)
-  s_qs <- vapply(uq, function(c) min(cs[cids == c]), numeric(1))
-  s_qe <- vapply(uq, function(c) max(ce[cids == c]), numeric(1))
-  s_bp <- vapply(uq, function(c) sum(ov[cids == c]), numeric(1))
-  ord <- order(s_qs)
-  list(qstart = s_qs[ord], qend = s_qe[ord], cid = uq[ord], total_bp = s_bp[ord])
-}
-
-# Simple wrapper for cases that just need a single chrom_id
-lookup_ref_origin <- function(asm, ctg, q_start, q_end) {
-  segs <- lookup_ref_origin_segments(asm, ctg, q_start, q_end)
-  if (length(segs$cid) == 0 || all(is.na(segs$cid))) return(NA_character_)
-  segs$cid[which.max(segs$total_bp)]
+  segs <- origin_segments(t_qs[mask], t_qe[mask], t_cid[mask], q_start, q_end)
+  if (length(segs$cid) == 0) return(na_result)
+  segs
 }
 
 # --- Nuclear chromosomes sorted by (subgenome, chrom_num) ---
@@ -2784,9 +2764,12 @@ build_synteny_plot <- function(sg) {
         frac_e <- cs_frac_end[seg_i]
         cid <- cs_cid[seg_i]
 
-        # Interpolate top and bottom x-coordinates for this fraction
-        seg_tx_left  <- pos_to_x(l_start + frac_s * (l_end - l_start), top_len, top_xl, top_w)
-        seg_tx_right <- pos_to_x(l_start + frac_e * (l_end - l_start), top_len, top_xl, top_w)
+        # Fractions are along the bottom contig; on the - strand the top
+        # runs the other way.
+        top_s <- if (strand_val == "-") 1 - frac_e else frac_s
+        top_e <- if (strand_val == "-") 1 - frac_s else frac_e
+        seg_tx_left  <- pos_to_x(l_start + top_s * (l_end - l_start), top_len, top_xl, top_w)
+        seg_tx_right <- pos_to_x(l_start + top_e * (l_end - l_start), top_len, top_xl, top_w)
 
         # Skip color segments too narrow to see — these create invisible SVG
         # polygons that cause ghost hovers on unrelated chromosomes
@@ -2798,8 +2781,8 @@ build_synteny_plot <- function(sg) {
           tmp <- seg_bx_left; seg_bx_left <- seg_bx_right; seg_bx_right <- tmp
         }
 
-        seg_l_start <- l_start + frac_s * (l_end - l_start)
-        seg_l_end   <- l_start + frac_e * (l_end - l_start)
+        seg_l_start <- l_start + top_s * (l_end - l_start)
+        seg_l_end   <- l_start + top_e * (l_end - l_start)
         seg_r_start <- r_start + frac_s * (r_end - r_start)
         seg_r_end   <- r_start + frac_e * (r_end - r_start)
 
@@ -2891,48 +2874,72 @@ build_synteny_plot <- function(sg) {
 
         top_len <- tp$contig_len[1]; top_xl <- tp$x_left[1]; top_w <- tp$pill_width[1]
         bot_len <- bp$contig_len[1]; bot_xl <- bp$x_left[1]; bot_w <- bp$pill_width[1]
-        ref_cid <- lookup_ref_origin(
-          r_bot_asm, as.character(bp$contig[1]), pd_qstart[b], pd_qend[b])
-        cid <- if (!is.na(ref_cid)) ref_cid else as.character(bp$chrom_id[1])
-
-        # Skip if all intermediate rows have pills for this chromosome
-        if (length(mid_rows) > 0) {
-          mid_covered <- all(vapply(mid_rows, function(mr) {
-            paste(mr, cid, sep = "\x01") %in% pill_chrom_set
-          }, logical(1)))
-          if (mid_covered) next
-        }
-
         l_start <- max(0, pd_ref_start[b])
         l_end   <- min(top_len, pd_ref_end[b])
         r_start <- max(0, pd_qstart[b])
         r_end   <- min(bot_len, pd_qend[b])
         if (l_end <= l_start || r_end <= r_start) next
-        tx_left  <- pos_to_x(l_start, top_len, top_xl, top_w)
-        tx_right <- pos_to_x(l_end,   top_len, top_xl, top_w)
-        bx_left  <- pos_to_x(r_start, bot_len, bot_xl, bot_w)
-        bx_right <- pos_to_x(r_end,   bot_len, bot_xl, bot_w)
         strand_val <- pd_strand[b]
-        if (strand_val == "-") { tmp <- bx_left; bx_left <- bx_right; bx_right <- tmp }
         ident_val <- pd_identity[b]
         alpha_ribbon <- 0.8 + 0.15 * min(1, ident_val)
 
-        ribbon_idx <- ribbon_idx + 1
-        append_ribbon(
-          gz_span[1], gz_span[2], tx_left, tx_right, bx_left, bx_right,
-          chrom_id_val = cid, alpha_val = alpha_ribbon,
-          tooltip_text = "", subgenome_val = sg,
-          data_id_val = cid, group_id_val = ribbon_idx
-        )
-        ribbon_meta[[ribbon_idx]] <- list(
-          top_row = r_top_asm, top_ctg = tp$contig[1],
-          bot_row = r_bot_asm, bot_ctg = bp$contig[1],
-          top_orig = pd_orig_ref_id[b],
-          bot_orig = pd_orig_contig[b],
-          cid = cid, l_start = l_start, l_end = l_end,
-          r_start = r_start, r_end = r_end,
-          union_bp = pd_union_bp[b],
-          ident = ident_val, strand = strand_val)
+        # Reference-origin color segments along the bottom contig, as for
+        # adjacent rows.
+        segs <- lookup_ref_origin_segments(
+          r_bot_asm, as.character(bp$contig[1]), r_start, r_end)
+        if (length(segs$cid) == 0 || all(is.na(segs$cid))) {
+          cs_frac_start <- 0; cs_frac_end <- 1
+          cs_cid <- as.character(bp$chrom_id[1])
+        } else {
+          cs_frac_start <- pmax(0, (segs$qstart - r_start) / (r_end - r_start))
+          cs_frac_end   <- pmin(1, (segs$qend   - r_start) / (r_end - r_start))
+          keep <- cs_frac_end > cs_frac_start
+          cs_frac_start <- cs_frac_start[keep]
+          cs_frac_end <- cs_frac_end[keep]
+          cs_cid <- segs$cid[keep]
+        }
+
+        for (seg_i in seq_along(cs_cid)) {
+          cid <- cs_cid[seg_i]
+          # Skip if all intermediate rows have pills for this chromosome
+          # (adjacent ribbons already cover it).
+          if (length(mid_rows) > 0) {
+            mid_covered <- all(vapply(mid_rows, function(mr) {
+              paste(mr, cid, sep = "\x01") %in% pill_chrom_set
+            }, logical(1)))
+            if (mid_covered) next
+          }
+          frac_s <- cs_frac_start[seg_i]; frac_e <- cs_frac_end[seg_i]
+          top_s <- if (strand_val == "-") 1 - frac_e else frac_s
+          top_e <- if (strand_val == "-") 1 - frac_s else frac_e
+          seg_l_start <- l_start + top_s * (l_end - l_start)
+          seg_l_end   <- l_start + top_e * (l_end - l_start)
+          seg_r_start <- r_start + frac_s * (r_end - r_start)
+          seg_r_end   <- r_start + frac_e * (r_end - r_start)
+          tx_left  <- pos_to_x(seg_l_start, top_len, top_xl, top_w)
+          tx_right <- pos_to_x(seg_l_end,   top_len, top_xl, top_w)
+          if (tx_right - tx_left < ribbon_min_width) next
+          bx_left  <- pos_to_x(seg_r_start, bot_len, bot_xl, bot_w)
+          bx_right <- pos_to_x(seg_r_end,   bot_len, bot_xl, bot_w)
+          if (strand_val == "-") { tmp <- bx_left; bx_left <- bx_right; bx_right <- tmp }
+
+          ribbon_idx <- ribbon_idx + 1
+          append_ribbon(
+            gz_span[1], gz_span[2], tx_left, tx_right, bx_left, bx_right,
+            chrom_id_val = cid, alpha_val = alpha_ribbon,
+            tooltip_text = "", subgenome_val = sg,
+            data_id_val = cid, group_id_val = ribbon_idx
+          )
+          ribbon_meta[[ribbon_idx]] <- list(
+            top_row = r_top_asm, top_ctg = tp$contig[1],
+            bot_row = r_bot_asm, bot_ctg = bp$contig[1],
+            top_orig = pd_orig_ref_id[b],
+            bot_orig = pd_orig_contig[b],
+            cid = cid, l_start = seg_l_start, l_end = seg_l_end,
+            r_start = seg_r_start, r_end = seg_r_end,
+            union_bp = pd_union_bp[b],
+            ident = ident_val, strand = strand_val)
+        }
       }
     }
   }

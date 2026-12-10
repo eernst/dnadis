@@ -687,10 +687,14 @@ merge_collinear_blocks <- function(df, max_gap_bp, min_break_bp = 0) {
       open_id <- open_id[!shut]; open_q <- open_q[!shut]; open_r <- open_r[!shut]
     }
     joined <- FALSE
+    nested <- FALSE
     if (k %in% names(open_id)) {
       q_gap <- qs[i] - open_q[[k]]
       r_gap <- if (minus) open_r[[k]] - re[i] else rs[i] - open_r[[k]]
       joined <- abs(q_gap) <= max_gap_bp && abs(r_gap) <= max_gap_bp
+      # A block starting well inside the open run (a duplicated stretch)
+      # stays apart and leaves the run open.
+      nested <- !joined && q_gap < -max_gap_bp
     }
     if (joined) {
       run[i] <- open_id[[k]]
@@ -699,8 +703,10 @@ merge_collinear_blocks <- function(df, max_gap_bp, min_break_bp = 0) {
     } else {
       n_run <- n_run + 1L
       run[i] <- n_run
-      open_id[k] <- n_run; open_q[k] <- qe[i]
-      open_r[k] <- if (minus) rs[i] else re[i]
+      if (!nested) {
+        open_id[k] <- n_run; open_q[k] <- qe[i]
+        open_r[k] <- if (minus) rs[i] else re[i]
+      }
     }
   }
   if (n_run == n) return(df)
@@ -711,11 +717,16 @@ merge_collinear_blocks <- function(df, max_gap_bp, min_break_bp = 0) {
   out$qend <- as.vector(tapply(qe, run, max))
   out$ref_start <- as.vector(tapply(rs, run, min))
   out$ref_end <- as.vector(tapply(re, run, max))
-  out$union_bp <- as.vector(tapply(bp, run, sum))
+  out$union_bp <- as.vector(tapply(bp, run, sum, na.rm = TRUE))
   if ("identity" %in% names(df)) {
+    ident <- as.numeric(df$identity)
     w <- ifelse(is.na(bp) | bp <= 0, 1, bp)
-    out$identity <- as.vector(tapply(as.numeric(df$identity) * w, run, sum) /
-                                tapply(w, run, sum))
+    w[is.na(ident)] <- 0
+    ident[is.na(ident)] <- 0
+    w_sum <- as.vector(tapply(w, run, sum))
+    out$identity <- ifelse(w_sum > 0,
+                           as.vector(tapply(ident * w, run, sum)) / w_sum,
+                           NA_real_)
   }
   if ("qspan_bp" %in% names(df)) out$qspan_bp <- out$qend - out$qstart
   out
@@ -737,4 +748,41 @@ pairwise_input_names <- function(pw, lookup) {
   pw$orig_ref_id <- ifelse(is.na(left), pw$orig_ref_id, unname(left))
   pw$orig_contig <- ifelse(is.na(right), pw$orig_contig, unname(right))
   pw
+}
+
+# Reference-origin segments of the query stretch [q_start, q_end) from
+# intervals (qs, qe) of a contig aligned to reference chromosomes cid: in
+# query order, consecutive intervals of one chromosome joined, each clipped to
+# the stretch and to the end of the segment before it.  The segments then
+# cover the whole stretch: each reaches to the start of the next, the first
+# from q_start and the last to q_end.  Returns list(qstart, qend, cid,
+# total_bp), total_bp the aligned bp of each segment.
+origin_segments <- function(qs, qe, cid, q_start, q_end) {
+  cs <- pmax(qs, q_start); ce <- pmin(qe, q_end)
+  keep <- ce > cs
+  cs <- cs[keep]; ce <- ce[keep]; cid <- as.character(cid[keep])
+  empty <- list(qstart = numeric(0), qend = numeric(0), cid = character(0),
+                total_bp = numeric(0))
+  if (length(cs) == 0) return(empty)
+  ord <- order(cs, ce)
+  cs <- cs[ord]; ce <- ce[ord]; cid <- cid[ord]
+  s_qs <- numeric(0); s_qe <- numeric(0); s_cid <- character(0); s_bp <- numeric(0)
+  for (i in seq_along(cs)) {
+    n <- length(s_cid)
+    if (n > 0 && s_cid[n] == cid[i]) {
+      s_bp[n] <- s_bp[n] + max(0, ce[i] - max(cs[i], s_qe[n]))
+      s_qe[n] <- max(s_qe[n], ce[i])
+    } else {
+      start <- if (n > 0) max(cs[i], s_qe[n]) else cs[i]
+      if (ce[i] <= start) next
+      s_qs <- c(s_qs, start); s_qe <- c(s_qe, ce[i]); s_cid <- c(s_cid, cid[i])
+      s_bp <- c(s_bp, ce[i] - start)
+    }
+  }
+  n <- length(s_cid)
+  if (n == 0) return(empty)
+  s_qs[1] <- q_start
+  if (n > 1) s_qe[-n] <- s_qs[-1]
+  s_qe[n] <- q_end
+  list(qstart = s_qs, qend = s_qe, cid = s_cid, total_bp = s_bp)
 }
