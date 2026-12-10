@@ -505,6 +505,18 @@ Multi-assembly runs only: one row per reference chromosome and assembly (`{prefi
 
 `comparison_summary.tsv` counts each assembly's chromosomes by state (`n_chr_t2t`, `n_chr_gapped`, `n_chr_single`, `n_chr_split`, `n_chr_fragments_only`, `n_chr_absent`), plus chromosomes in more than one copy (`n_chr_multi_copy`), chromosomes with a collapsed copy (`n_chr_collapsed`) and chromosomes with `chrom_fragment` contigs (`n_chr_with_fragments`). With `--reads` it also gives `single_copy_depth` (the depth `depth_ratio` divides by) and `collapsed_bp` (summed over `chrom_assigned` and `chrom_fragment` contigs); both are empty without reads, and `n_chr_collapsed` is empty when `collapsed_bp` is. Its contiguity columns cover the whole input: `n50`/`l50` over the input sequences, `contig_n50`/`contig_l50` over the pieces between scaffold gaps (equal to `n50`/`l50` when the input has no gaps), and `n_gaps`/`gap_bp` (scaffold gaps and their bp).
 
+## chromosome_depth_hist.tsv
+
+Multi-assembly runs with read depth only (`{prefix}_chromosome_depth_hist.tsv`): the read depth of every mosdepth window (`--depth-window-size`) on each assembly's `chrom_assigned` contigs, binned by depth and counted in bp, for the comparison report's Read Depth plot. Assemblies without read depth are left out, and the file is not written when none has any. Each assembly has 61 rows: 60 equal bins from 0 to 3× its median window depth, then one overflow bin above, which holds collapsed repeats (rDNA arrays, and organelle insertions that take the organelle reads when the assembly has no organelle contig).
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `assembly` | string | Assembly name |
+| `depth_lo` | float | Lower edge of the bin (read depth) |
+| `depth_hi` | float | Upper edge of the bin; `Inf` for the overflow bin |
+| `bp` | integer | Window bp of the chromosome contigs in the bin |
+| `median_depth` | float | bp-weighted median window depth of the assembly's chromosome contigs (the same on every row of the assembly); single-copy depth where most chromosomes are assembled once |
+
 ## reference.compleasm_summary.tsv
 
 With `--compleasm-lineage` (and not `--skip-compleasm`), compleasm also runs once per dnadis run on the whole reference FASTA, with the queries' lineage, `--compleasm-library` and `--compleasm-path`, in `{output_dir}/reference/compleasm/` (with `--cluster` as a SLURM job beside the assemblies' jobs). A rerun reuses its `summary.txt`. The species tree takes its reference leaf from the same run. Like a query's, the full table is split into two subsets, written in compleasm format to `reference/compleasm_chrs/` and `reference/compleasm_non_chrs/`:

@@ -5,6 +5,7 @@ params:
   comparison_tsv: "__COMPARISON_TSV__"
   completeness_tsv: "__COMPLETENESS_TSV__"
   ref_lengths_tsv: "__REF_LENGTHS_TSV__"
+  depth_hist_tsv: "__DEPTH_HIST_TSV__"
   per_assembly_summary_tsvs: "__PER_ASM_TSVS__"
   assembly_names: "__ASM_NAMES__"
   per_assembly_macro_blocks_tsvs: "__PER_ASM_MACRO_TSVS__"
@@ -25,7 +26,7 @@ params:
   # Version of the TSV columns and values this template reads.  Bump it when
   # the template starts to need columns or values that older dnadis runs did
   # not write; refresh_reports.py then refuses to re-render older outputs.
-  output_schema: 8
+  output_schema: 9
 output:
   html_document:
     self_contained: __SELF_CONTAINED__
@@ -241,10 +242,9 @@ if (params$assembly_sort_order == "identity" && has_per_asm) {
 
 has_any_chrom <- any(comp_df$n_chrom_assigned > 0, na.rm = TRUE)
 has_any_cobiont <- any(comp_df$n_cobionts > 0, na.rm = TRUE)
-# The Read Depth section plots chromosome contigs' depth_median.
-has_any_depth <- has_per_asm && "depth_median" %in% names(all_summary_df) &&
-  any(all_summary_df$classification == "chrom_assigned" &
-        !is.na(all_summary_df$depth_median) & all_summary_df$depth_median > 0)
+# The Read Depth section plots the chromosome contigs' window depths
+# (chromosome_depth_hist.tsv; written only when some assembly has read depth).
+has_any_depth <- nzchar(params$depth_hist_tsv) && file.exists(params$depth_hist_tsv)
 
 chr_like_minlen <- as.numeric(params$chr_like_minlen)
 
@@ -3572,44 +3572,73 @@ girafe_styled(ggobj = p_gc, height_svg = ridge_h)  # girafe for SVG device
 
 `r if (has_any_depth) "# 5. Read Depth" else ""`
 
+```{r depth_intro, eval=(has_any_depth && has_per_asm), results='asis'}
+cat('<p class="section-intro">Read depth of every 1 kb window on each assembly\'s chromosome contigs, as the share of their length at each depth. The dark line is the median window depth: single-copy depth where most chromosomes are assembled once. Ticks under each distribution are the median depths of its chromosome contigs, one per contig. The axis stops at 3&times; the median; the share of chromosome length above it (collapsed repeats such as rDNA arrays, or plastid and mitochondrial insertions that take the organelle reads when the assembly has no organelle contig) is given at the right end. Absolute depths: assemblies of one line share a read set, so their depths are directly comparable.</p>')
+```
+
 ```{r depth_section, eval=(has_any_depth && has_per_asm), fig.width=10, fig.height=ridge_h}
-# Median window depth per chromosome contig: a mean is pulled up by collapsed
-# repeats (rDNA, plastid insertions that take the plastome reads when the
-# assembly has no plastome contig), which favors assemblies that leave them out.
-depth_df <- all_summary_df %>%
-  filter(classification == "chrom_assigned", !is.na(depth_median))
+dh <- read_dnadis_tsv(params$depth_hist_tsv,
+  col_types = cols(.default = col_character(), depth_lo = col_double(),
+                   depth_hi = col_double(), bp = col_double(),
+                   median_depth = col_double()))
+require_columns(dh, c("assembly", "depth_lo", "depth_hi", "bp", "median_depth"),
+                "chromosome_depth_hist.tsv")
+dh <- dh %>% filter(assembly %in% asm_names)
 
-if (nrow(depth_df) > 0) {
-  # Add subgenome info
-  if (has_subgenomes && "assigned_subgenome" %in% names(depth_df)) {
-    depth_df <- depth_df %>%
-      mutate(sg = contig_sg_group(assigned_subgenome, assigned_ref_id))
-  } else {
-    depth_df$sg <- "All"
-  }
+size_kb_mb <- function(bp) ifelse(bp >= 1e6, sprintf("%.1f Mb", bp / 1e6),
+                                  sprintf("%.0f kb", bp / 1e3))
+if (nrow(dh) > 0) {
+  asm_levels <- rev(asm_names[asm_names %in% dh$assembly])
+  dh <- dh %>%
+    group_by(assembly) %>%
+    mutate(frac = bp / sum(bp)) %>%
+    ungroup() %>%
+    mutate(assembly = factor(assembly, levels = asm_levels))
+  bins <- dh %>% filter(is.finite(depth_hi)) %>%
+    group_by(assembly) %>%
+    mutate(height = if (max(frac) > 0) 0.9 * frac / max(frac) else 0) %>%
+    ungroup()
+  # Step outline: each bin contributes its two edges at the bin's height
+  steps <- bins %>%
+    tidyr::pivot_longer(c(depth_lo, depth_hi), values_to = "x") %>%
+    arrange(assembly, x, name == "depth_lo") %>%  # at a shared edge: bin end, then next start
+    select(assembly, x, height)
+  stats <- dh %>% group_by(assembly) %>%
+    summarise(median_depth = first(median_depth),
+              clip = max(depth_hi[is.finite(depth_hi)]),
+              over = sum(frac[!is.finite(depth_hi)]),
+              over_bp = sum(bp[!is.finite(depth_hi)]), .groups = "drop") %>%
+    mutate(y = as.numeric(assembly),
+           tooltip = sprintf("%s\nMedian window depth: %.1fx\nAbove %.0fx: %s (%.2f%% of chromosome length)",
+                             assembly, median_depth, clip, size_kb_mb(over_bp), 100 * over),
+           over_label = sprintf("> %.0fx: %s (%.2f%%)", clip, size_kb_mb(over_bp), 100 * over))
+  chrom_ticks <- all_summary_df %>%
+    filter(classification == "chrom_assigned", !is.na(depth_median),
+           assembly %in% levels(dh$assembly)) %>%
+    mutate(assembly = factor(assembly, levels = asm_levels),
+           y = as.numeric(assembly) - 0.08,
+           depth_plot = pmin(depth_median, max(stats$clip)),
+           tooltip = sprintf("%s\n%s (%s)\nMedian depth: %.1fx", assembly, contig,
+                             assigned_ref_id, depth_median))
+  x_max <- max(stats$clip)
 
-  depth_df <- depth_df %>%
-    mutate(assembly = factor(assembly, levels = rev(asm_names)))
-
-  n_depth_sg <- length(unique(depth_df$sg))
-
-  p_depth <- ggplot(depth_df, aes(x = depth_median, y = assembly, fill = sg, color = sg)) +
-    geom_density_ridges(alpha = 0.6, scale = 1.4, linewidth = 0.4,
-                        rel_min_height = 0.01,
-                        quantile_lines = TRUE, quantiles = 2) +
-    { if (has_subgenomes && n_depth_sg > 1) {
-      list(
-        facet_wrap(~ sg, ncol = n_depth_sg),
-        scale_fill_manual(values = sg_cols_light, guide = "none"),
-        scale_color_manual(values = sg_cols_dark, guide = "none")
-      )
-    } else {
-      list(
-        scale_fill_manual(values = c("All" = lighten(oi[5], 0.4)), guide = "none"),
-        scale_color_manual(values = c("All" = oi[5]), guide = "none")
-      )
-    }} +
-    labs(x = "Median read depth (chromosome contigs)", y = NULL) +
+  p_depth <- ggplot() +
+    geom_ridgeline(data = steps, aes(x = x, y = assembly, height = height),
+                   fill = lighten(oi[5], 0.4), color = oi[5], linewidth = 0.3,
+                   alpha = 0.7, min_height = -1) +
+    ggiraph::geom_segment_interactive(
+      data = stats,
+      aes(x = median_depth, xend = median_depth, y = y, yend = y + 0.9, tooltip = tooltip),
+      color = darken(oi[5], 0.3), linewidth = 0.6) +
+    ggiraph::geom_point_interactive(
+      data = chrom_ticks, aes(x = depth_plot, y = y, tooltip = tooltip),
+      shape = "|", size = 2.5, color = darken(oi[5], 0.3)) +
+    geom_text(data = stats, aes(x = x_max, y = y + 0.45, label = over_label),
+              hjust = 1, size = (base_font_pt - 1) / ggplot2::.pt,
+              family = base_family, color = "grey35") +
+    scale_x_continuous(limits = c(0, x_max), expand = expansion(mult = c(0, 0.01))) +
+    scale_y_discrete(expand = expansion(add = c(0.3, 1))) +
+    labs(x = "Read depth of 1 kb windows on chromosome contigs", y = NULL) +
     theme_minimal(base_size = base_font_pt, base_family = base_family) +
     axis_theme +
     theme(panel.grid.major.y = element_blank())

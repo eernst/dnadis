@@ -874,6 +874,9 @@ class AssemblyResult:
     # Rearrangement calls
     rearrangements: List['RearrangementCall'] = field(default_factory=list)
     rearrangements_tsv: Optional[Path] = None
+    # mosdepth window depths of the reads aligned to this assembly
+    # (read_depth/depth.regions.bed.gz); None without read depth.
+    depth_regions_bed: Optional[Path] = None
     # Scaffold gaps (N runs) in the input sequences, and N50/L50 of the
     # gap-free pieces (equal to n50/l50 when the input has no gaps).
     n_gaps: int = 0

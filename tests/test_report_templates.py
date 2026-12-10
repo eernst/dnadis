@@ -481,22 +481,29 @@ cat(organelle_ref_ids(rl[, "ref_id"]), "\\n")
     assert lines[1].split() == ["chrM"]
 
 
-_DEPTH_PLOTS = {
-    "assembly_report.tmpl.Rmd": ["p_class_depth", "p_chrom_depth"],
-    "comparison_report.tmpl.Rmd": ["p_depth"],
-}
+_MEDIAN_DEPTH_PLOTS = ["p_class_depth", "p_chrom_depth"]  # assembly report
 
 
-@pytest.mark.parametrize("name", sorted(_DEPTH_PLOTS))
-def test_depth_plots_use_median_depth(name):
-    """Depth plots map each contig's median window depth: a mean is pulled up by
-    collapsed repeats (a plastid insertion taking every plastome read, a collapsed
-    NOR), which makes assemblies that leave those sequences out look deeper."""
-    text = (REPORTS_DIR / name).read_text()
-    for plot in _DEPTH_PLOTS[name]:
+def test_assembly_depth_plots_use_median_depth():
+    """Per-contig depth plots map each contig's median window depth: a mean is
+    pulled up by collapsed repeats (a plastid insertion taking every plastome
+    read, a collapsed NOR), which makes assemblies that leave those sequences out
+    look deeper."""
+    text = (REPORTS_DIR / "assembly_report.tmpl.Rmd").read_text()
+    for plot in _MEDIAN_DEPTH_PLOTS:
         m = re.search(rf"^\s*{plot}\s*<-\s*ggplot\((?P<args>[^\n]*)", text, re.MULTILINE)
-        assert m, f"{plot} not found in {name}"
+        assert m, f"{plot} not found"
         assert re.search(r"\bx\s*=\s*depth_median\b", m.group("args")), (
-            f"{plot} in {name} does not map x = depth_median: {m.group('args')}")
-    assert not re.search(r"aes\(\s*x\s*=\s*depth_mean\b", text), (
-        f"{name} still plots depth_mean")
+            f"{plot} does not map x = depth_median: {m.group('args')}")
+
+
+def test_comparison_depth_plot_uses_window_depths():
+    """The comparison report's Read Depth plot draws the window-depth histogram
+    of the chromosome contigs, not a density of a few per-chromosome values."""
+    text = (REPORTS_DIR / "comparison_report.tmpl.Rmd").read_text()
+    chunk = next(body for header, body in _chunks(text) if header.startswith("depth_section"))
+    assert "params$depth_hist_tsv" in chunk
+    assert "geom_density_ridges" not in chunk
+    for name in ("assembly_report.tmpl.Rmd", "comparison_report.tmpl.Rmd"):
+        assert not re.search(r"aes\(\s*x\s*=\s*depth_mean\b",
+                             (REPORTS_DIR / name).read_text()), f"{name} plots depth_mean"

@@ -2169,6 +2169,9 @@ def _run_assembly_phases(
     )
     result.rearrangements = rearrangement_calls
     result.rearrangements_tsv = rearrangements_tsv
+    if depth_stats:
+        regions_bed = work_dir / "read_depth" / "depth.regions.bed.gz"
+        result.depth_regions_bed = regions_bed if regions_bed.exists() else None
 
     if not args.skip_plot:
         agp_tsv = result.agp_tsv
@@ -3889,6 +3892,7 @@ def main():
         from dnadis.output.comparison import (
             write_comparison_summary_tsv,
             write_chromosome_completeness_tsv,
+            write_chromosome_depth_hist_tsv,
         )
         from dnadis.utils.io_utils import sanitize_filename_component
 
@@ -3911,6 +3915,11 @@ def main():
                                           ref_ctx.ref_norm_to_orig)
         logger.done(f"Comparison summary: {comparison_tsv}")
         logger.done(f"Chromosome completeness: {completeness_tsv}")
+        depth_hist_tsv: Optional[Path] = output_dir / f"{cmp_name}_chromosome_depth_hist.tsv"
+        if write_chromosome_depth_hist_tsv(depth_hist_tsv, results):
+            logger.done(f"Chromosome window-depth histogram: {depth_hist_tsv}")
+        else:
+            depth_hist_tsv = None
 
         if not args.skip_plot:
             from dnadis.output.plotting import run_comparison_report
@@ -3918,6 +3927,7 @@ def main():
                 comparison_tsv=comparison_tsv,
                 completeness_tsv=completeness_tsv,
                 ref_lengths_tsv=ref_ctx.ref_lengths_tsv,
+                depth_hist_tsv=depth_hist_tsv,
                 assembly_results=results,
                 outprefix=output_dir / cmp_name,
                 chr_like_minlen=ref_ctx.chr_like_minlen,

@@ -402,6 +402,7 @@ All external tools are called via subprocess with proper error handling. Use `ut
     ...
   comparison_summary.tsv                # multi-assembly only (≥2 assemblies)
   chromosome_completeness.tsv           # multi-assembly only (≥2 assemblies)
+  chromosome_depth_hist.tsv             # multi-assembly with read depth: window depths of chromosome contigs
 ```
 
 See `docs/output_formats.md` for complete column documentation.

@@ -482,6 +482,7 @@ Produced in the top-level output directory when ≥2 assemblies complete. File n
 |------|-------------|
 | `{prefix}_summary.tsv` | Per-assembly classification counts, contiguity (N50, contig N50 between scaffold gaps, `n_gaps`), per-chromosome state tallies (`n_chr_t2t`, `n_chr_gapped`, …), chromosomes with a collapsed copy (`n_chr_collapsed`), single-copy depth and `collapsed_bp` (with `--reads`) and BUSCO completeness scores (S/D/F/I/M) for chromosome and non-chromosome contig sets |
 | `{prefix}_chromosome_completeness.tsv` | Per-reference-chromosome coverage, contiguity state (T2T, gapped, single, split, fragments only, absent), scaffold gaps and collapsed copies (`n_collapsed`) across all assemblies (nuclear chromosomes only; `ref_id` as spelled in the reference FASTA) |
+| `{prefix}_chromosome_depth_hist.tsv` | Read depth of every 1 kb window on each assembly's chromosome contigs, binned up to 3× the median window depth plus an overflow bin, for the comparison report's Read Depth plot (with read depth only; see [docs/output_formats.md](docs/output_formats.md#chromosome_depth_histtsv)) |
 | `{prefix}.comparison_report.html` | Interactive HTML comparison report with gt tables summarizing classification, scaffolding (with `--scaffold`) and BUSCO results across assemblies; with scaffolded inputs, it adds contig N50 and gap counts |
 | `sister_anchoring/sister_anchoring.tsv` | Per-contig decisions of the sister-assembly anchoring pass (`--sister-anchoring`); see [docs/output_formats.md](docs/output_formats.md#sister_anchoringtsv) |
 
