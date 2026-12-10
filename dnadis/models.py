@@ -145,6 +145,9 @@ class ChainEvidenceResult:
     second_score: Dict[str, float]
     second_bp: Dict[str, int]
     chain_segments_rows: List[Tuple]
+    # One tuple per kept chain: the 19 macro_blocks.tsv columns, then the
+    # merged reference intervals of the chain's blocks and its merged query
+    # intervals (both tuples of (start, end); not written to the TSV)
     macro_block_rows: List[Tuple]
     chain_summary_rows: List[Tuple]
     # Reference span coverage (extent-based, robust to divergence)

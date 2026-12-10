@@ -839,10 +839,15 @@ def _chains_to_evidence_and_segments(
             nseg = len(merged)
             gene_count_chain = len(ch.gene_ids) if ch.gene_ids else 0
 
-            # Reference coordinate range for this chain
+            # Reference coordinate range for this chain, and the merged
+            # reference intervals of its blocks: a chain of repeat copies
+            # can join hits megabases apart on the reference, so the range
+            # overstates how much reference sequence the chain covers.
             ch_blocks_for_ref = chain_blocks[chain_idx]
             ref_start = min(blk.rs for blk in ch_blocks_for_ref)
             ref_end = max(blk.re for blk in ch_blocks_for_ref)
+            ref_merged, _ = merge_intervals(
+                [(blk.rs, blk.re) for blk in ch_blocks_for_ref])
 
             macro_block_rows.append(
                 (
@@ -865,6 +870,8 @@ def _chains_to_evidence_and_segments(
                     gene_count_chain,
                     ref_start,
                     ref_end,
+                    tuple(ref_merged),
+                    tuple(merged),
                 )
             )
 
