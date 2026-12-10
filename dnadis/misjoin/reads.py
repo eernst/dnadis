@@ -9,9 +9,25 @@ examined around each break:
   break position.  It is evidence of a break only when its reads are at least
   ``min_split_share`` of the reads there (those ending in it plus those
   running through its position): in repeats, reads from other copies end
-  where their copy differs while most reads run through.
-* spanning reads: primary alignments (MAPQ >= ``min_mapq``) through the
-  break with ``flank`` bp of sequence on each side.  For a single break the
+  where their copy differs while most reads run through.  What the clipped
+  part of the read does (from the ``SA`` tag, ``clip_kind()``) decides
+  whether an end counts.  One that rejoins the contig collinearly (same
+  strand, in read order) within ``rejoin_max_gap`` bp of where it left is an
+  insertion in the read relative to the assembly (a transposon copy the
+  assembly lacks), or a deletion of up to that many bp (a copy the assembly
+  has and the read lacks), and the read runs through: the sequence on both
+  sides is adjacent in the sample.  ``rejoin_max_gap`` stays below the
+  shortest junction side, so a read skipping a whole side (a misjoined
+  insert) is still split.  One whose clipped part aligns only to repeat
+  copies (all pieces below ``min_mapq``, less than ``min_clip`` unaligned)
+  ends inside such an insertion as well as it would at a join through that
+  repeat, so it does not show where the sequence continues.  Neither counts
+  as split.
+* spanning reads: alignments (MAPQ >= ``min_mapq``) through the break with
+  ``flank`` bp of sequence on each side: primary alignments, and pieces of
+  a read joined across an insertion or deletion in the read
+  (``joined_span()``, which may be supplementary when the read's primary
+  alignment is the inserted repeat elsewhere).  For a single break the
   count is the fewest reads through any point of its interval, since a
   junction can lie anywhere in it; a repeat break needs reads that cover
   the whole shared segment.  Uniquely placed reads through a point show that
@@ -31,10 +47,13 @@ edges) are not counted.
 """
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
+
+from dnadis.utils.io_utils import merge_intervals
 
 
 @dataclass
@@ -53,6 +72,7 @@ class ReadParams:
     tandem_min_frac: float = 0.5
     tandem_min_bp: int = 5_000
     tandem_max_bp: int = 500_000
+    rejoin_max_gap: int = 20_000
 
 
 @dataclass
@@ -62,6 +82,10 @@ class ReadEvidence:
     split_through: int = 0          # reads running through split_pos
     spanning: int = 0
     edge_through: Optional[int] = None   # repeat edge: reads running through the edge
+    # reads clipped at the split position (or, without split reads, at the
+    # largest cluster of other clipped ends) that are not split reads:
+    split_insert: int = 0           # rejoin the contig (insertion or deletion in the read)
+    split_repeat: int = 0           # clipped part only in repeat copies
 
     def split_supported(self, p: "ReadParams") -> bool:
         """Whether the clipped-end cluster is evidence of a break."""
@@ -77,6 +101,112 @@ def _clip_ends(aln) -> List[Tuple[int, int]]:
     left = c[0][1] if c[0][0] in (4, 5) else 0
     right = c[-1][1] if c[-1][0] in (4, 5) else 0
     return [(aln.reference_start, left), (aln.reference_end, right)]
+
+
+@dataclass(frozen=True)
+class Piece:
+    """One alignment of a read: reference interval (0-based, half-open) and
+    the aligned part of the read as sequenced (forward read coordinates)."""
+
+    contig: str
+    start: int
+    end: int
+    reverse: bool
+    qstart: int
+    qend: int
+    mapq: int
+
+
+_CIGAR = re.compile(r"(\d+)([MIDNSHP=X])")
+_QUERY_OPS = {0, 1, 7, 8}         # M I = X
+_REF_OPS = {0, 2, 3, 7, 8}        # M D N = X
+_OP = {c: i for i, c in enumerate("MIDNSHP=X")}
+
+
+def _piece(contig: str, start: int, reverse: bool, ops: Sequence[Tuple[int, int]],
+           mapq: int) -> Piece:
+    lead = ops[0][1] if ops and ops[0][0] in (4, 5) else 0
+    tail = ops[-1][1] if len(ops) > 1 and ops[-1][0] in (4, 5) else 0
+    qlen = sum(n for op, n in ops if op in _QUERY_OPS)
+    rlen = sum(n for op, n in ops if op in _REF_OPS)
+    # CIGARs run along the reference; a reverse-strand alignment's trailing
+    # clip is the start of the read as sequenced
+    q0 = tail if reverse else lead
+    return Piece(contig, start, start + rlen, reverse, q0, q0 + qlen, mapq)
+
+
+def read_pieces(aln) -> Tuple[Piece, List[Piece], int]:
+    """The alignment itself, the read's other alignments (``SA`` tag) and the
+    read length."""
+    ops = aln.cigartuples or []
+    own = _piece(aln.reference_name, aln.reference_start, aln.is_reverse, ops,
+                 aln.mapping_quality)
+    length = sum(n for op, n in ops if op in _QUERY_OPS or op in (4, 5))
+    others = []
+    if aln.has_tag("SA"):
+        for entry in str(aln.get_tag("SA")).rstrip(";").split(";"):
+            f = entry.split(",")
+            if len(f) < 5:
+                continue
+            sa_ops = [(_OP[o], int(n)) for n, o in _CIGAR.findall(f[3])]
+            others.append(_piece(f[0], int(f[1]) - 1, f[2] == "-", sa_ops, int(f[4])))
+    return own, others, length
+
+
+def _rejoins(own: Piece, other: Piece, right: bool, p: ReadParams) -> bool:
+    """*other* continues *own* on the contig past its *right* (else left)
+    end, same strand, within ``rejoin_max_gap`` bp."""
+    if other.contig != own.contig or other.reverse != own.reverse or other.mapq < p.min_mapq:
+        return False
+    gap = other.start - own.end if right else own.start - other.end
+    return abs(gap) <= p.rejoin_max_gap
+
+
+def clip_kind(aln, right: bool, p: ReadParams) -> str:
+    """What the clipped part beyond the alignment's *right* (else left) end
+    on the reference does: ``insert`` (it rejoins the contig collinearly
+    within ``rejoin_max_gap``: an insertion or deletion in the read relative
+    to the assembly), ``repeat`` (it
+    aligns only below ``min_mapq``, with less than ``min_clip`` unaligned) or
+    ``split`` (it aligns uniquely elsewhere, or not at all)."""
+    own, others, length = read_pieces(aln)
+    # the clipped part as sequenced: after the alignment, or before it on
+    # the reverse strand
+    lo, hi = (own.qend, length) if right != own.reverse else (0, own.qstart)
+    beyond = [o for o in others if lo <= (o.qstart + o.qend) / 2 <= hi]
+    if any(_rejoins(own, o, right, p) for o in beyond):
+        return "insert"
+    if beyond and all(o.mapq < p.min_mapq for o in beyond):
+        _, aligned = merge_intervals([(max(lo, o.qstart), min(hi, o.qend)) for o in beyond])
+        if hi - lo - aligned < p.min_clip:
+            return "repeat"
+    return "split"
+
+
+def joined_span(aln, p: ReadParams) -> Tuple[int, int, int]:
+    """(start, end, pieces): the alignment extended over the read's other
+    pieces (MAPQ >= ``min_mapq``) that continue it collinearly on the same
+    contig and strand within ``rejoin_max_gap`` bp, in read order: a read
+    with an insertion or deletion relative to the assembly, aligned in
+    pieces."""
+    own, others, _ = read_pieces(aln)
+    same = sorted([own] + [o for o in others if o.contig == own.contig
+                           and o.reverse == own.reverse and o.mapq >= p.min_mapq],
+                  key=lambda x: (x.qstart, x.qend))
+    i = same.index(own)
+
+    def joint(a: Piece, b: Piece) -> bool:     # b follows a on the read
+        if b.qstart < a.qend - p.rejoin_max_gap:
+            return False
+        return _rejoins(b, a, True, p) if own.reverse else _rejoins(a, b, True, p)
+
+    lo = hi = i
+    while lo > 0 and joint(same[lo - 1], same[lo]):
+        lo -= 1
+    while hi + 1 < len(same) and joint(same[hi], same[hi + 1]):
+        hi += 1
+    run = same[lo:hi + 1]
+    return min(x.start for x in run), max(x.end for x in run), len(run)
 
 
 def _tandem_bin(seq: str, start: int, p: ReadParams) -> bool:
@@ -119,18 +249,17 @@ def tandem_run(seq: str, pos: int, p: ReadParams) -> Optional[Tuple[int, int]]:
     return (start, end) if end - start >= p.tandem_min_bp else None
 
 
-def split_clusters(
+def clipped_ends(
     bam, contig: str, lo: int, hi: int, p: ReadParams,
     repeat: Optional[Tuple[int, int]] = None,
     bounds: Optional[Tuple[Optional[int], Optional[int]]] = None,
-) -> List[Tuple[int, List[Tuple[int, str]]]]:
-    """Clusters of clipped read ends in [lo - pad, hi + pad], largest first.
+) -> List[Tuple[int, str, str]]:
+    """Clipped read ends in [lo - pad, hi + pad]: [(pos, read name, kind)],
+    sorted, with the kind from ``clip_kind()``.
 
     Ends inside *repeat* (a tandem array), more than ``flank`` from its
     edges, are left out; with *bounds* (either end None: open), so are
-    ends outside them.  Returns
-    [(position, [(pos, read name), ...]), ...]; position is the low median
-    of the cluster.
+    ends outside them.
     """
     a, b = max(0, lo - p.pad), hi + p.pad
     if bounds is not None:
@@ -139,18 +268,25 @@ def split_clusters(
         if bounds[1] is not None:
             b = min(b, bounds[1])
     inner = (repeat[0] + p.flank, repeat[1] - p.flank) if repeat else None
-    ends: List[Tuple[int, str]] = []
+    ends: List[Tuple[int, str, str]] = []
     for r in bam.fetch(contig, a, b):
         if r.is_secondary or r.is_unmapped or r.mapping_quality < p.min_mapq:
             continue
-        for pos, clip in _clip_ends(r):
+        for right, (pos, clip) in zip((False, True), _clip_ends(r)):
             if inner and inner[0] < pos < inner[1]:
                 continue
             if a <= pos <= b and clip >= p.min_clip:
-                ends.append((pos, r.query_name))
+                ends.append((pos, r.query_name, clip_kind(r, right, p)))
     ends.sort()
+    return ends
+
+
+def _clusters(ends: Sequence[Tuple[int, str]], p: ReadParams
+              ) -> List[Tuple[int, List[Tuple[int, str]]]]:
+    """Ends grouped by position (consecutive ends within ``bin_bp``), most
+    reads first: [(low median position, [(pos, read name), ...]), ...]."""
     groups: List[List[Tuple[int, str]]] = []
-    for e in ends:
+    for e in sorted(ends):
         if groups and e[0] - groups[-1][-1][0] <= p.bin_bp:
             groups[-1].append(e)
         else:
@@ -163,23 +299,48 @@ def split_clusters(
     return out
 
 
+def split_clusters(
+    bam, contig: str, lo: int, hi: int, p: ReadParams,
+    repeat: Optional[Tuple[int, int]] = None,
+    bounds: Optional[Tuple[Optional[int], Optional[int]]] = None,
+) -> List[Tuple[int, List[Tuple[int, str]]]]:
+    """Clusters of split read ends (``clipped_ends()`` of kind ``split``),
+    largest first: [(position, [(pos, read name), ...]), ...]; position is
+    the low median of the cluster."""
+    ends = clipped_ends(bam, contig, lo, hi, p, repeat, bounds)
+    return _clusters([(x, n) for x, n, k in ends if k == "split"], p)
+
+
 def _through(bam, contig: str, lo: int, hi: int, p: ReadParams) -> List[Tuple[int, int]]:
-    """For primary reads overlapping [lo, hi]: the positions each runs
-    through with *flank* bp on both sides, as closed intervals."""
+    """For reads overlapping [lo, hi]: the positions each runs through with
+    *flank* bp on both sides, as closed intervals.
+
+    A read is its primary alignment, extended across insertions and
+    deletions in the read (``joined_span()``); pieces joined that way count also when the primary
+    alignment is elsewhere (the inserted repeat).  Each read counts once per
+    joined span.
+    """
     out = []
-    for r in bam.fetch(contig, max(0, lo - 1), hi + 1):
-        if r.is_secondary or r.is_supplementary or r.is_unmapped:
+    seen = set()
+    pad = p.rejoin_max_gap + 1
+    for r in bam.fetch(contig, max(0, lo - pad), hi + pad):
+        if r.is_secondary or r.is_unmapped or r.mapping_quality < p.min_mapq:
             continue
-        if r.mapping_quality < p.min_mapq:
+        start, end, n = joined_span(r, p)
+        if r.is_supplementary and n < 2:
             continue
-        a, b = r.reference_start + p.flank, r.reference_end - p.flank
+        key = (r.query_name, start, end)
+        if key in seen:
+            continue
+        seen.add(key)
+        a, b = start + p.flank, end - p.flank
         if a <= b:
             out.append((a, b))
     return out
 
 
 def spanning_reads(bam, contig: str, lo: int, hi: int, p: ReadParams) -> int:
-    """Primary reads covering [lo, hi] with *flank* bp on each side."""
+    """Reads (``_through()``) covering [lo, hi] with *flank* bp on each side."""
     return sum(1 for a, b in _through(bam, contig, lo, hi, p) if a <= lo and b >= hi)
 
 
@@ -231,12 +392,23 @@ def read_evidence(
     if contig not in bam.references:
         return None
     ev = ReadEvidence()
-    clusters = split_clusters(bam, contig, lo, hi, p, repeat, bounds)
+    ends = clipped_ends(bam, contig, lo, hi, p, repeat, bounds)
+    clusters = _clusters([(x, n) for x, n, k in ends if k == "split"], p)
     if clusters:
         pos, group = clusters[0]
         ev.split_reads = len({n for _, n in group})
         ev.split_pos = pos
         ev.split_through = spanning_reads(bam, contig, pos, pos, p)
+    else:
+        other = _clusters([(x, n) for x, n, k in ends if k != "split"], p)
+        group = other[0][1] if other else []
+    if group:
+        # reads clipped at the same place that are not split reads
+        a, b = group[0][0] - p.bin_bp, group[-1][0] + p.bin_bp
+        near = [(n, k) for x, n, k in ends if k != "split" and a <= x <= b]
+        inserts = {n for n, k in near if k == "insert"}
+        ev.split_insert = len(inserts)
+        ev.split_repeat = len({n for n, k in near if k == "repeat"} - inserts)
     if edge is not None:
         if repeat:
             edge = (min(edge[0], repeat[0]), max(edge[1], repeat[1]))

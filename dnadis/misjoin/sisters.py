@@ -15,7 +15,13 @@ flank is followed along the junction contig as a chain of collinear hits
 
 ``carries``
     One sister contig continues from the left flank into the right flank,
-    in order and orientation: the sister has the same join.
+    in order and orientation: the sister has the same join.  Besides the
+    chains, a looser walk (``_walk``) follows hits in order on both the
+    contig and the sister, each within ``carry_tol`` of the previous one's
+    diagonal: a sister with insertions of up to ``carry_tol`` relative to
+    the contig (transposon-rich stretches between the two sides) carries the
+    join when that walk from one side's anchor reaches the other side's
+    anchor or ``min_flank_bp`` of the other flank.
 ``nearby``
     Both flanks lie on one sister contig within ``near_dist`` of each other,
     but not collinear (an inversion or rearrangement near the join): the two
@@ -61,6 +67,9 @@ homeolog's contigs (same chromosome number, another subgenome) are not
 counted, and a block sparser than the sister's blocks overall counts only
 the span its aligned bp would cover at their density, so scattered repeat
 hits do not fill a chromosome.
+In an assembly with groups, the contigs without a group (chromosomes it
+assembled one copy of) form their own unit; a junction between such a
+chromosome and one split into groups is tested on the first only.
 
 Units of assemblies derived from one another (``derived``: the primary and
 haplotype contigs of one hifiasm run, or ``--derived`` pairs) are one
@@ -229,15 +238,28 @@ class SisterAssembly:
 
         *sides* are (reference id, subgenome) pairs.  A side whose subgenome
         the unit does not hold, or whose reference length is unknown (an
-        older run, another reference), is not tested.
+        older run, another reference), is not tested.  The contigs without a
+        ``query_subgenome`` group (*label* is the assembly name) in an
+        assembly whose other chromosomes of that subgenome are split into
+        groups are the chromosomes it holds one copy of; a side whose
+        chromosome is in the groups instead is not tested for them, as long
+        as they hold another side.
         """
         held = {c.subgenome for c in self.contigs.values() if self._label(c) == label}
+        passed = split = 0
         for ref, sg in sides:
             if sg not in held or ref not in self.ref_lengths:
                 continue
-            if self.held_bp(label, ref, sg) < min_frac * self.ref_lengths[ref]:
+            need = min_frac * self.ref_lengths[ref]
+            if self.held_bp(label, ref, sg) >= need:
+                passed += 1
+            elif label == self.name and any(
+                    self.held_bp(other, ref, sg) >= need for other in self.units([sg])
+                    if other != label):
+                split += 1
+            else:
                 return False
-        return True
+        return passed > 0 or not split
 
 
 def load_sister(a: AssemblyOutputs, min_block_bp: int = 10_000) -> Optional[SisterAssembly]:
@@ -726,6 +748,48 @@ def _chain(hits: List[Hit], anchor: Hit, rightward: bool, tol: int) -> List[Hit]
     return chain
 
 
+def _follows(h: Hit, last: Hit, rightward: bool, slack: int) -> bool:
+    """*h* comes after *last* walking one way along the contig, and after it
+    on the sister in the alignment's direction (overlaps up to *slack*)."""
+    if rightward:
+        on_contig = h.rstart >= last.rend - slack
+        on_sister = (h.sstart >= last.send - slack if h.strand == "+"
+                     else h.send <= last.sstart + slack)
+    else:
+        on_contig = h.rend <= last.rstart + slack
+        on_sister = (h.send <= last.sstart + slack if h.strand == "+"
+                     else h.sstart >= last.send - slack)
+    return on_contig and on_sister
+
+
+def _walk(hits: List[Hit], anchor: Hit, rightward: bool, tol: int, slack: int) -> List[Hit]:
+    """Hits on the anchor's sister contig and strand in order with it, one
+    way along the contig: each follows the previous one on both the contig
+    and the sister (``_follows``) within *tol* of its diagonal.  Unlike
+    ``_chain``, the diagonal may drift by *tol* at every step, so the walk
+    crosses insertions in the sister (or the contig) of up to *tol* each."""
+    same = [h for h in hits if h.sister == anchor.sister and h.strand == anchor.strand
+            and h is not anchor]
+    if rightward:
+        seq = sorted((h for h in same if h.rstart >= anchor.rstart),
+                     key=lambda h: (h.rstart, h.rend, h.sstart))
+    else:
+        seq = sorted((h for h in same if h.rend <= anchor.rend),
+                     key=lambda h: (-h.rend, -h.rstart, h.sstart))
+    walk = [anchor]
+    for h in seq:
+        if _follows(h, walk[-1], rightward, slack) and abs(h.diag() - walk[-1].diag()) <= tol:
+            walk.append(h)
+    return walk
+
+
+def _flank_bp(hits: Sequence[Hit], lo: int, hi: int) -> int:
+    """Contig bp of [lo, hi) the hits cover."""
+    _, bp = merge_intervals([(max(h.rstart, lo), min(h.rend, hi)) for h in hits
+                             if _overlap(h.rstart, h.rend, lo, hi)])
+    return bp
+
+
 def _resumes(hits: List[Hit], chain: List[Hit], beyond: int, rightward: bool, tol: int) -> bool:
     """A hit of the chain's sister contig past *beyond*, in line with the chain end."""
     if not chain:
@@ -743,6 +807,19 @@ def _resumes(hits: List[Hit], chain: List[Hit], beyond: int, rightward: bool, to
 def _chain_identity(chain: List[Hit]) -> float:
     w = sum(h.rend - h.rstart for h in chain)
     return sum(h.identity * (h.rend - h.rstart) for h in chain) / w if w else 0.0
+
+
+def _walks_across(
+    hits: List[Hit], lanchor: Hit, ranchor: Hit,
+    left: Tuple[int, int], right: Tuple[int, int], p: SisterParams,
+) -> bool:
+    """A walk (``_walk``) from one side's anchor reaches the other side's
+    anchor or ``min_flank_bp`` of the other side's flank."""
+    lwalk = _walk(hits, lanchor, True, p.carry_tol, p.span_slack)
+    if ranchor in lwalk or _flank_bp(lwalk, *right) >= p.min_flank_bp:
+        return True
+    rwalk = _walk(hits, ranchor, False, p.carry_tol, p.span_slack)
+    return lanchor in rwalk or _flank_bp(rwalk, *left) >= p.min_flank_bp
 
 
 def evaluate_unit(
@@ -781,7 +858,8 @@ def evaluate_unit(
         same_geno = ev.same_genotype
         connected = ranchor in lchain or lanchor in rchain
         collinear = lanchor.strand == ranchor.strand and (
-            connected or abs(lend.diag() - rstart.diag()) <= p.carry_tol)
+            connected or abs(lend.diag() - rstart.diag()) <= p.carry_tol
+            or _walks_across(use, lanchor, ranchor, (l0, l1), (r0, r1), p))
         near = abs(lend.sister_at_right() - rstart.sister_at_left()) <= p.near_dist
         if same_geno and (collinear or near):
             ev.status = "carries_same_genotype"

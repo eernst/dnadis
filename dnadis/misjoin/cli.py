@@ -150,6 +150,10 @@ def _identify_parser(sub) -> None:
                         "(the rest run through its position)")
     g.add_argument("--min-spanning", type=int, default=r.min_spanning,
                    help="spanning reads that refute a break")
+    g.add_argument("--rejoin-max-gap", type=int, default=r.rejoin_max_gap,
+                   help="a clipped read that rejoins the contig collinearly within this many "
+                        "bp (an insertion or deletion in the read) runs through; kept below "
+                        "--min-side-bp")
     p.add_argument("-v", "--verbose", action="store_true")
 
 
@@ -239,6 +243,7 @@ def run_identify(args) -> int:
     params.reads.min_split = args.min_split
     params.reads.min_spanning = args.min_spanning
     params.reads.min_split_share = args.min_split_share
+    params.reads.rejoin_max_gap = args.rejoin_max_gap
 
     work = args.work_dir or (args.results_dir / "misjoin_work")
     calls = idf.identify(inputs, work, params, threads=args.threads, jobs=args.jobs,

@@ -93,7 +93,7 @@ from __future__ import annotations
 import csv
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -525,6 +525,13 @@ def mark_telomere(jc: JunctionCall, seq: Optional[str], p: IdentifyParams) -> No
         jc.confidence = "high"
 
 
+def junction_read_params(p: IdentifyParams) -> rd.ReadParams:
+    """Read parameters with ``rejoin_max_gap`` below ``min_side_bp``: a read
+    that skips part of the contig and rejoins it runs through, so it must
+    not skip a whole junction side (a misjoined insert)."""
+    return replace(p.reads, rejoin_max_gap=min(p.reads.rejoin_max_gap, p.min_side_bp - 1))
+
+
 def _split_bounds(breaks: Sequence[Break]) -> List[Optional[Tuple[Optional[int], Optional[int]]]]:
     """Where each break may take its split-read cluster from: the two edges
     of a segment each keep to their half, so a cluster at one edge cannot
@@ -656,6 +663,9 @@ def _evidence_text(jc: JunctionCall) -> str:
             f"{e.split_reads} split ({e.split_through} through), {e.spanning} spanning"
             + (f", {e.edge_through} through the edge"
                if e.edge_through is not None and jc.kept_edge is None else "")
+            + (f" (clipped there but not split: {e.split_insert} rejoin the contig, "
+               f"{e.split_repeat} end in repeat copies)"
+               if e.split_insert or e.split_repeat else "")
             for e in seen))
     if jc.kept_edge:
         pos, n = jc.kept_edge
@@ -1100,6 +1110,7 @@ def identify(
                                             by_name, seqs, work_dir, params))
 
     gaps = {name: read_gaps(inputs.targets[name].path("gaps.bed")) for name in junctions}
+    read_params = junction_read_params(params)
     out: Dict[str, List[JunctionCall]] = {}
     for name, js in junctions.items():
         bam = None
@@ -1144,12 +1155,12 @@ def identify(
                         edge = edge_window(b, repeats.get((name, j.junction_id), []),
                                            params.reads.flank)
                         evs.append(rd.read_evidence(bam, j.contig, b.lo, b.hi, span[0], span[1],
-                                                    params.reads, b.tandem, whole, bounds,
+                                                    read_params, b.tandem, whole, bounds,
                                                     edge))
                 except Exception as e:  # e.g. a contig missing from the alignment
                     logger.warning(f"{name} {j.junction_id}: reads not used: {e}")
                     continue
-                apply_reads(jc, evs, params.reads)
+                apply_reads(jc, evs, read_params)
         if bam is not None:
             bam.close()
         out[name] = calls
