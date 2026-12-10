@@ -78,7 +78,7 @@ in a knob, satellite or transposon-rich region, not chromosome segments),
 a ``break`` becomes ``review`` (flag ``sparse_sides``), as it does when a
 side is piled onto a short stretch of reference (flag ``piled_side``,
 ``junctions.py``: a repeat array, or a region the reference holds
-collapsed); reads can still confirm the break.
+collapsed), except at a scaffold gap; reads can still confirm the break.
 
 Reads override the action when they are clear (``reads.py``).  A clipped-end
 cluster of ``min_split`` or more reads that are at least ``min_split_share``
@@ -423,9 +423,10 @@ def decide(
             jc.action, jc.confidence = "review", "low"
     if j.left.piled or j.right.piled:
         # copies of a short reference repeat, or a region the reference
-        # holds collapsed: the side's chromosome is not placed
+        # holds collapsed: the side's chromosome is not placed.  At a
+        # scaffold gap the join is a scaffolding join whatever the side holds
         jc.flags.append("piled_side")
-        if action == "break":
+        if action == "break" and "scaffold_gap" not in jc.flags:
             jc.action, jc.confidence = "review", "low"
     return jc
 

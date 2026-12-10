@@ -131,6 +131,11 @@ def test_repeat_array_piled_onto_one_reference_locus_is_flagged():
     jc = idf.decide("asm", j, _units(["contradicts"] * 4), idf.IdentifyParams(), [])
     assert (jc.call, jc.action, jc.confidence) == ("misjoin", "review", "low")
     assert "piled_side" in jc.flags
+    # a scaffold gap at the junction keeps the break
+    jc = idf.decide("asm", j, _units(["contradicts"] * 4), idf.IdentifyParams(),
+                    gaps=[(2_950_100, 2_950_200)])
+    assert (jc.call, jc.action) == ("misjoin", "break") and jc.confidence != "low"
+    assert {"piled_side", "scaffold_gap"} <= set(jc.flags)
 
 
 def test_insertion_gives_two_junctions():

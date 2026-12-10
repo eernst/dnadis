@@ -132,7 +132,7 @@ def _identify_parser(sub) -> None:
                    help="do not flag junction sides whose reference footprint is less than "
                         "half their contig span or aligned bp (repeat copies piled onto one "
                         "locus); by default they are flagged piled_side and not broken "
-                        "without reads")
+                        "without reads, except at a scaffold gap")
     g.add_argument("--max-insert-bp", type=int, default=d.max_insert_bp,
                    help="a shorter run between two runs of one chromosome is an insertion, "
                         "not a misjoin")
