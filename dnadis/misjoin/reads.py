@@ -12,11 +12,11 @@ examined around each break:
   where their copy differs while most reads run through.  What the clipped
   part of the read does (from the ``SA`` tag, ``clip_kind()``) decides
   whether an end counts.  One that rejoins the contig collinearly (same
-  strand, in read order) within ``rejoin_max_gap`` bp of where it left is an
-  insertion in the read relative to the assembly (a transposon copy the
-  assembly lacks), or a deletion of up to that many bp (a copy the assembly
-  has and the read lacks), and the read runs through: the sequence on both
-  sides is adjacent in the sample.  ``rejoin_max_gap`` stays below the
+  strand, in read order, running on past where it left) within
+  ``rejoin_max_gap`` bp of that point is an insertion in the read relative
+  to the assembly (a transposon copy the assembly lacks), or a deletion of
+  up to that many bp (a copy the assembly has and the read lacks), and the
+  read runs through: the sequence on both sides is adjacent in the sample.  ``rejoin_max_gap`` stays below the
   shortest junction side, so a read skipping a whole side (a misjoined
   insert) is still split.  One whose clipped part aligns only to repeat
   copies (all pieces below ``min_mapq``, less than ``min_clip`` unaligned)
@@ -73,6 +73,7 @@ class ReadParams:
     tandem_min_bp: int = 5_000
     tandem_max_bp: int = 500_000
     rejoin_max_gap: int = 20_000
+    rejoin_max_overlap: int = 1_000
 
 
 @dataclass
@@ -82,8 +83,9 @@ class ReadEvidence:
     split_through: int = 0          # reads running through split_pos
     spanning: int = 0
     edge_through: Optional[int] = None   # repeat edge: reads running through the edge
-    # reads clipped at the split position (or, without split reads, at the
+    # reads clipped at clipped_pos (split_pos, or without split reads the
     # largest cluster of other clipped ends) that are not split reads:
+    clipped_pos: Optional[int] = None
     split_insert: int = 0           # rejoin the contig (insertion or deletion in the read)
     split_repeat: int = 0           # clipped part only in repeat copies
 
@@ -123,10 +125,20 @@ _REF_OPS = {0, 2, 3, 7, 8}        # M D N = X
 _OP = {c: i for i, c in enumerate("MIDNSHP=X")}
 
 
+def _clipped(ops: Sequence[Tuple[int, int]]) -> int:
+    """Clipped bases (hard and soft) at the start of *ops*."""
+    n = 0
+    for op, length in ops:
+        if op not in (4, 5):
+            break
+        n += length
+    return n
+
+
 def _piece(contig: str, start: int, reverse: bool, ops: Sequence[Tuple[int, int]],
            mapq: int) -> Piece:
-    lead = ops[0][1] if ops and ops[0][0] in (4, 5) else 0
-    tail = ops[-1][1] if len(ops) > 1 and ops[-1][0] in (4, 5) else 0
+    lead = _clipped(ops)
+    tail = _clipped(ops[::-1]) if lead < sum(n for _, n in ops) else 0
     qlen = sum(n for op, n in ops if op in _QUERY_OPS)
     rlen = sum(n for op, n in ops if op in _REF_OPS)
     # CIGARs run along the reference; a reverse-strand alignment's trailing
@@ -155,11 +167,17 @@ def read_pieces(aln) -> Tuple[Piece, List[Piece], int]:
 
 def _rejoins(own: Piece, other: Piece, right: bool, p: ReadParams) -> bool:
     """*other* continues *own* on the contig past its *right* (else left)
-    end, same strand, within ``rejoin_max_gap`` bp."""
+    end, same strand: it starts within ``rejoin_max_gap`` bp after that end
+    (or overlaps it by up to ``rejoin_max_overlap``) and reaches beyond it.
+    A piece further back is a duplication in the read, which does not
+    show what follows the end."""
     if other.contig != own.contig or other.reverse != own.reverse or other.mapq < p.min_mapq:
         return False
-    gap = other.start - own.end if right else own.start - other.end
-    return abs(gap) <= p.rejoin_max_gap
+    if right:
+        gap, beyond = other.start - own.end, other.end > own.end
+    else:
+        gap, beyond = own.start - other.end, other.start < own.start
+    return beyond and -p.rejoin_max_overlap <= gap <= p.rejoin_max_gap
 
 
 def clip_kind(aln, right: bool, p: ReadParams) -> str:
@@ -196,7 +214,7 @@ def joined_span(aln, p: ReadParams) -> Tuple[int, int, int]:
     i = same.index(own)
 
     def joint(a: Piece, b: Piece) -> bool:     # b follows a on the read
-        if b.qstart < a.qend - p.rejoin_max_gap:
+        if b.qstart < a.qend - p.rejoin_max_overlap:
             return False
         return _rejoins(b, a, True, p) if own.reverse else _rejoins(a, b, True, p)
 
@@ -322,7 +340,7 @@ def _through(bam, contig: str, lo: int, hi: int, p: ReadParams) -> List[Tuple[in
     """
     out = []
     seen = set()
-    pad = p.rejoin_max_gap + 1
+    pad = max(0, p.rejoin_max_gap) + 1
     for r in bam.fetch(contig, max(0, lo - pad), hi + pad):
         if r.is_secondary or r.is_unmapped or r.mapping_quality < p.min_mapq:
             continue
@@ -401,8 +419,9 @@ def read_evidence(
         ev.split_through = spanning_reads(bam, contig, pos, pos, p)
     else:
         other = _clusters([(x, n) for x, n, k in ends if k != "split"], p)
-        group = other[0][1] if other else []
+        pos, group = other[0] if other else (None, [])
     if group:
+        ev.clipped_pos = pos
         # reads clipped at the same place that are not split reads
         a, b = group[0][0] - p.bin_bp, group[-1][0] + p.bin_bp
         near = [(n, k) for x, n, k in ends if k != "split" and a <= x <= b]

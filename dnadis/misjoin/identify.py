@@ -529,7 +529,8 @@ def junction_read_params(p: IdentifyParams) -> rd.ReadParams:
     """Read parameters with ``rejoin_max_gap`` below ``min_side_bp``: a read
     that skips part of the contig and rejoins it runs through, so it must
     not skip a whole junction side (a misjoined insert)."""
-    return replace(p.reads, rejoin_max_gap=min(p.reads.rejoin_max_gap, p.min_side_bp - 1))
+    gap = max(0, min(p.reads.rejoin_max_gap, p.min_side_bp - 1))
+    return replace(p.reads, rejoin_max_gap=gap)
 
 
 def _split_bounds(breaks: Sequence[Break]) -> List[Optional[Tuple[Optional[int], Optional[int]]]]:
@@ -663,8 +664,8 @@ def _evidence_text(jc: JunctionCall) -> str:
             f"{e.split_reads} split ({e.split_through} through), {e.spanning} spanning"
             + (f", {e.edge_through} through the edge"
                if e.edge_through is not None and jc.kept_edge is None else "")
-            + (f" (clipped there but not split: {e.split_insert} rejoin the contig, "
-               f"{e.split_repeat} end in repeat copies)"
+            + (f" (clipped at {e.clipped_pos:,} but not split: {e.split_insert} rejoin "
+               f"the contig, {e.split_repeat} end in repeat copies)"
                if e.split_insert or e.split_repeat else "")
             for e in seen))
     if jc.kept_edge:

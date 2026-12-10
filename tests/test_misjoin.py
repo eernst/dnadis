@@ -1582,7 +1582,33 @@ def test_reads_across_an_insertion_are_not_split(tmp_path):
     jc = idf.decide("asm", _junction(), _units(["carries"]), idf.IdentifyParams(), [])
     idf.apply_reads(jc, [ev], p)
     assert "reads_mixed" not in jc.flags and "reads_span" in jc.flags
-    assert "7 rejoin the contig, 10 end in repeat copies" in idf._evidence_text(jc)
+    assert ("clipped at 100,000 but not split: 7 rejoin the contig, 10 end in repeat copies"
+            in idf._evidence_text(jc))
+
+
+def test_duplication_in_the_read_does_not_rejoin(tmp_path):
+    # the read returns 15 kb behind where it left (a tandem duplication in the
+    # read): it does not show what follows 100,000, so the end stays split
+    recs = [("dup", "ctg", 92_000, "8000M20000S", 0, 60, "ctg,85001,+,8000S15000M5000S,60,0;"),
+            ("dup", "ctg", 85_000, "8000H15000M5000H", 2048, 60, "ctg,92001,+,8000M20000S,60,0;"),
+            # a small overlap where the pieces meet still rejoins
+            ("tsd", "ctg", 92_000, "8000M18000S", 0, 60, "ctg,99991,+,18000S8000M,60,0;")]
+    bam = _write_sa_bam(tmp_path / "u.bam", recs)
+    p = rd.ReadParams()
+    kinds = {r.query_name: rd.clip_kind(r, True, p) for r in bam.fetch("ctg", 99_000, 100_100)
+             if r.reference_end == 100_000}
+    assert kinds == {"dup": "split", "tsd": "insert"}
+
+
+def test_pieces_count_hard_and_soft_clips_together():
+    pysam = pytest.importorskip("pysam")
+    header = pysam.AlignmentHeader.from_dict({"SQ": [{"SN": "ctg", "LN": 100_000}]})
+    a = pysam.AlignedSegment(header)
+    a.reference_id, a.reference_start, a.cigarstring = 0, 1_000, "200H300S5000M100S50H"
+    a.flag = 16
+    own, _, length = rd.read_pieces(a)
+    assert length == 5_650
+    assert (own.qstart, own.qend) == (150, 5_150)      # reverse: trailing clips come first
 
 
 def test_reads_lacking_a_stretch_of_the_contig_rejoin_it(tmp_path):
@@ -1605,6 +1631,8 @@ def test_reads_lacking_a_stretch_of_the_contig_rejoin_it(tmp_path):
     params = idf.IdentifyParams(min_side_bp=15_000)
     assert idf.junction_read_params(params).rejoin_max_gap == 14_999
     assert idf.junction_read_params(idf.IdentifyParams()).rejoin_max_gap == p.rejoin_max_gap
+    params.reads.rejoin_max_gap = -5
+    assert idf.junction_read_params(params).rejoin_max_gap == 0
 
 
 # ---------------------------------------------------------------------------
