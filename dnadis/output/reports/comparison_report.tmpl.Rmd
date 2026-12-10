@@ -241,7 +241,10 @@ if (params$assembly_sort_order == "identity" && has_per_asm) {
 
 has_any_chrom <- any(comp_df$n_chrom_assigned > 0, na.rm = TRUE)
 has_any_cobiont <- any(comp_df$n_cobionts > 0, na.rm = TRUE)
-has_any_depth <- any(!is.na(comp_df$mean_chrom_depth) & comp_df$mean_chrom_depth > 0)
+# The Read Depth section plots chromosome contigs' depth_median.
+has_any_depth <- has_per_asm && "depth_median" %in% names(all_summary_df) &&
+  any(all_summary_df$classification == "chrom_assigned" &
+        !is.na(all_summary_df$depth_median) & all_summary_df$depth_median > 0)
 
 chr_like_minlen <- as.numeric(params$chr_like_minlen)
 

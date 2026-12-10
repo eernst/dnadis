@@ -479,3 +479,24 @@ cat(organelle_ref_ids(rl[, "ref_id"]), "\\n")
     lines = proc.stdout.splitlines()
     assert lines[0].split() == ["chrC_P", "chrM_P", "chrM"]
     assert lines[1].split() == ["chrM"]
+
+
+_DEPTH_PLOTS = {
+    "assembly_report.tmpl.Rmd": ["p_class_depth", "p_chrom_depth"],
+    "comparison_report.tmpl.Rmd": ["p_depth"],
+}
+
+
+@pytest.mark.parametrize("name", sorted(_DEPTH_PLOTS))
+def test_depth_plots_use_median_depth(name):
+    """Depth plots map each contig's median window depth: a mean is pulled up by
+    collapsed repeats (a plastid insertion taking every plastome read, a collapsed
+    NOR), which makes assemblies that leave those sequences out look deeper."""
+    text = (REPORTS_DIR / name).read_text()
+    for plot in _DEPTH_PLOTS[name]:
+        m = re.search(rf"^\s*{plot}\s*<-\s*ggplot\((?P<args>[^\n]*)", text, re.MULTILINE)
+        assert m, f"{plot} not found in {name}"
+        assert re.search(r"\bx\s*=\s*depth_median\b", m.group("args")), (
+            f"{plot} in {name} does not map x = depth_median: {m.group('args')}")
+    assert not re.search(r"aes\(\s*x\s*=\s*depth_mean\b", text), (
+        f"{name} still plots depth_mean")
