@@ -14,7 +14,7 @@ intervals) are copies of a short reference repeat piled onto one locus (a
 satellite or transposon array), or a region the reference holds collapsed:
 the reference does not place that chromosome there.  Their junctions are
 kept with ``Side.piled`` set (the call is flagged ``piled_side`` and not
-broken without reads): dropping the run would also drop a misjoin at the
+broken without reads, except at a scaffold gap): dropping the run would also drop a misjoin at the
 array's edge, such as a scaffold gap joining it to the rest of the
 chromosome.  Runs with less than ``min_side_bp`` of aligned sequence are
 dropped, smallest first, and their neighbours re-merged, so short
