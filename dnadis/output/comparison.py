@@ -670,6 +670,9 @@ def write_chromosome_completeness_tsv(
             ref_len = ref_lengths_norm[ref_id]
             for r in results:
                 crs = r.chrom_ref_coverage.get(ref_id)
+                # Empty when collapse was not assessed (no window depths),
+                # as n_chr_collapsed in comparison_summary.tsv
+                assessed = r.collapsed_bp is not None
                 if crs:
                     row = [
                         norm_to_orig.get(ref_id, ref_id),
@@ -685,7 +688,7 @@ def write_chromosome_completeness_tsv(
                         str(crs.n_copies),
                         crs.state,
                         str(crs.n_gaps),
-                        str(crs.n_collapsed),
+                        str(crs.n_collapsed) if assessed else "",
                     ]
                 else:
                     row = [
@@ -702,6 +705,6 @@ def write_chromosome_completeness_tsv(
                         "0",
                         "absent",
                         "0",
-                        "0",
+                        "0" if assessed else "",
                     ]
                 fh.write("\t".join(row) + "\n")

@@ -169,7 +169,10 @@ def is_own_assembly_copy(
     matched chromosome contig's ``depth_ratio``: where the assembler kept one
     of two copies of a chromosome, that contig is at ~2x, and where it did
     assemble the two apart, both sit at ~1x, half its depth.  Below 1 or
-    unknown, single-copy depth is used.
+    unknown, single-copy depth is used.  The limit follows the whole
+    contig's median: where a contig is collapsed over only part of its
+    length, a full-depth extra copy of one of its single-copy regions also
+    passes.
     """
     if cov is None or identity is None or cov < REDUNDANT_MIN_COV:
         return False

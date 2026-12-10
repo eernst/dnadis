@@ -1494,6 +1494,8 @@ organelle_ids <- organelle_ref_ids(ref_lengths)
 
 ctdf <- compl_df %>%
   filter(!ref_id %in% organelle_ids) %>%
+  # Empty (not assessed) without read depth
+  mutate(n_collapsed = coalesce(as.integer(n_collapsed), 0L)) %>%
   left_join(ref_lengths %>% select(ref_id, chrom_id, subgenome, sg_group), by = "ref_id") %>%
   mutate(
     sg = factor(sg_group, levels = sg_group_levels),
