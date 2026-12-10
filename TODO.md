@@ -152,3 +152,49 @@ shows only when it passes both. The confidence labels show call counts per
 level; with both filters, those counts should reflect the current span
 threshold. Check whether the comparison report's rearrangement summaries
 (the `Rearr` count per assembly) need the same control.
+
+## Other ways to call rearrangements
+
+dnadis calls rearrangements from macro blocks of each assembly against one
+reference (`detection/rearrangements.py`: runs along the query, gated by
+span, aligned content and reference-span ratio), and checks
+reference-chromosome switches along contigs against sister assemblies
+(`dnadis misjoin`: every switch, or the fusion calls in the multi-assembly
+pass). Compare this with:
+
+- **SyRI**: synteny and rearrangements (inversions, translocations,
+  duplications, plus SNPs and indels inside syntenic regions) from a
+  whole-genome alignment of two chromosome-level assemblies. It compares
+  homologous chromosomes as single sequences with matching names and the
+  same orientation, so it would need one sequence per chromosome copy (the
+  scaffolds, or chromosome-scale contigs) renamed to the reference names,
+  not `chrs` with its split-copy pieces and fragments.
+- **Pangenome graphs** built from every assembly of a multi-assembly run:
+  Minigraph (structural variants ≥ 50 bp on a reference backbone, fast),
+  Minigraph-Cactus (base-level, anchored on one or more references) and
+  PGGB (all-to-all alignment, no reference). Inversions appear as bubbles
+  across the assemblies rather than per assembly against one reference,
+  which could replace pairwise synteny and part of sister anchoring. Both
+  Minigraph-Cactus and PGGB build one graph component per chromosome, so a
+  segment moved between chromosomes is not a bubble: it lands in the other
+  chromosome's component or is left out.
+
+Background: Kopalli et al. 2025, *GigaScience* 14, giaf121
+([doi:10.1093/gigascience/giaf121](https://doi.org/10.1093/gigascience/giaf121)),
+compare Minigraph, PGGB and Minigraph-Cactus on sorghum assemblies with
+metrics for completeness, duplication and structural-variant fidelity, and
+apply them to soybean, barley and oilseed rape (an allopolyploid).
+
+To find out, on the Arabidopsis and human benchmarks and an allopolyploid
+multi-assembly set:
+
+- Which expected inversions and translocations each method finds that
+  `rearrangements.tsv` misses, and the reverse; how each handles repeat-copy
+  runs (what the reference-span gate removes) and centromeres.
+- How each represents translocations between chromosomes.
+- Whether homeologs stay apart in a graph or collapse, and whether
+  homeologous exchanges can be told from best-hit switches.
+- Run time and memory at multi-assembly scale (PGGB's all-to-all alignment
+  grows with the square of the assembly count).
+- Whether to use one as an optional backend, as a check on dnadis calls, or
+  only as a benchmark comparison.
