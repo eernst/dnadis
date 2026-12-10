@@ -27,7 +27,7 @@ params:
   # Version of the TSV columns and values this template reads.  Bump it when
   # the template starts to need columns or values that older dnadis runs did
   # not write; refresh_reports.py then refuses to re-render older outputs.
-  output_schema: 7
+  output_schema: 8
 output:
   html_document:
     self_contained: __SELF_CONTAINED__
@@ -734,7 +734,7 @@ tbl_df %>%
 
 `r if (has_compleasm) "## BUSCO Completeness" else ""`
 
-`r if (has_compleasm) paste0('<p class="section-intro"><b>Chromosome-length</b>: contigs at least ', if (is.finite(chr_like_minlen)) paste0(fmt_mb(chr_like_minlen), ' Mb') else 'chromosome length', ' long (<code>&#45;&#45;chr-like-minlen</code>), with or without a reference assignment (<code>chrom_assigned</code>, <code>chrom_unassigned</code>). <b>Other</b>: every other contig, including chromosome fragments, copies, unplaced contigs and organelles. BUSCOs found in both count in each set.</p>') else ""`
+`r if (has_compleasm) paste0('<p class="section-intro"><b>Chromosome-length</b>: ', if (is.finite(chr_like_minlen)) paste0('contigs at least ', fmt_length(chr_like_minlen), ' long') else 'contigs of chromosome length', ' (<code>&#45;&#45;chr-like-minlen</code>), with or without a reference assignment (<code>chrom_assigned</code>, <code>chrom_unassigned</code>). <b>Other</b>: every other contig, including chromosome fragments, copies, unplaced contigs and organelles. BUSCOs found in both count in each set.</p>') else ""`
 
 ```{r compleasm_table_overview, eval=has_compleasm, results='asis'}
 busco_colors <- c(
