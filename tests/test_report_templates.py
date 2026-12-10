@@ -717,6 +717,36 @@ show(merge_collinear_blocks(copy, 50e3))
 
 
 @pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_ribbon_runs_keep_dense_runs_of_short_blocks():
+    """Ribbons are drawn for merged runs with at least min_bp aligned at a
+    density of at least min_density: a collinear run of 30 kb blocks is kept,
+    a lone 30 kb block and short hits scattered over 1 Mb (a repeat array)
+    are not, and each run counts its blocks."""
+    script = f"""
+suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
+blk <- function(ref, qs, qe, rs, re)
+  data.frame(ref_id = ref, contig = "c1", qstart = qs, qend = qe,
+             ref_start = rs, ref_end = re, strand = "+", union_bp = qe - qs,
+             identity = 0.9, qspan_bp = qe - qs)
+q <- c(0, 40e3, 80e3)
+dense <- blk("r1", q, q + 30e3, q, q + 30e3)
+lone <- blk("r2", 2e6, 2.03e6, 0, 30e3)
+q <- seq(3e6, 4e6, by = 100e3)
+sparse <- blk("r3", q, q + 5e3, q, q + 5e3)
+r <- ribbon_runs(rbind(dense, lone, sparse), max_gap_bp = 200e3, min_bp = 50e3)
+cat(r$ref_id, "\\n"); cat(sprintf("%.0f", c(r$qstart, r$qend, r$union_bp)), "\\n")
+cat(r$n_blocks, "\\n")
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    lines = [line.split() for line in proc.stdout.splitlines()]
+    assert lines[0] == ["r1"]
+    assert lines[1] == ["0", "110000", "90000"]
+    assert lines[2] == ["3"]
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
 def test_top_range_maps_through_merged_blocks():
     """A piece boundary inside a merged run lands on the top where its block
     puts it: here the bottom carries a 400 kb insertion between two blocks,

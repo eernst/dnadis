@@ -2547,7 +2547,7 @@ build_synteny_plot <- function(sg) {
   # Per-ribbon metadata for tooltip merging (indexed by group_id)
   # Consecutive ribbons with the same (top_row, top_contig, bot_row, bot_contig, chrom_id)
   # will share a merged tooltip showing the aggregate span.
-  ribbon_meta <- list()  # ribbon_meta[[group_id]] = list(top_row, top_ctg, bot_row, bot_ctg, cid, l_start, l_end, r_start, r_end, union_bp, ident, strand)
+  ribbon_meta <- list()  # ribbon_meta[[group_id]] = list(top_row, top_ctg, bot_row, bot_ctg, cid, l_start, l_end, r_start, r_end, union_bp, n_blocks, ident, strand)
 
   # Pre-allocated ribbon buffers (grown in chunks if needed)
   buf_cap <- 50000L  # initial capacity in points
@@ -2637,18 +2637,13 @@ build_synteny_plot <- function(sg) {
     # are drawn, as for reference rows.
     lapply(split(pw_filtered, paste(pw_filtered$left_assembly, pw_filtered$right_assembly,
                                     sep = "\x01")),
-           function(df) {
-             df <- merge_collinear_blocks(df, max_gap_bp = ribbon_max_gap_bp,
-                                          min_break_bp = min_span)
-             df[which(as.numeric(df$qspan_bp) >= min_span), , drop = FALSE]
-           })
+           ribbon_runs, max_gap_bp = ribbon_max_gap_bp, min_bp = min_span)
   } else { NULL }
 
   # Pre-split per-assembly macro_blocks by assembly for O(1) lookup
   per_asm_by_asm <- if (!is.null(per_asm_macro_df)) {
     lapply(split(per_asm_macro_df, per_asm_macro_df$assembly),
-           merge_collinear_blocks, max_gap_bp = ribbon_max_gap_bp,
-           min_break_bp = min_span)
+           ribbon_runs, max_gap_bp = ribbon_max_gap_bp, min_bp = min_span)
   } else { NULL }
 
   # --- Build ribbon polygons ---
@@ -2693,6 +2688,8 @@ build_synteny_plot <- function(sg) {
     ms_strand    <- as.character(macro_src$strand)
     ms_identity  <- as.numeric(macro_src$identity)
     ms_union_bp  <- as.numeric(macro_src$union_bp)
+    ms_n_blocks  <- if ("n_blocks" %in% names(macro_src))
+      as.numeric(macro_src$n_blocks) else rep(1, nrow(macro_src))
     # Anchors of merged pairwise runs (merge_collinear_blocks()); reference
     # rows have one piece per block and need none.
     ms_q_anchors <- if (!gm$top_is_ref && "q_anchors" %in% names(macro_src))
@@ -2815,6 +2812,7 @@ build_synteny_plot <- function(sg) {
           r_start = seg_r_start, r_end = seg_r_end,
           # The piece's share of the block's aligned bp.
           union_bp = ms_union_bp[b] * (frac_e - frac_s),
+          n_blocks = ms_n_blocks[b],
           ident = ident_val, strand = strand_val)
       }
     }
@@ -2872,6 +2870,8 @@ build_synteny_plot <- function(sg) {
       pd_strand   <- as.character(pair_df$strand)
       pd_identity <- as.numeric(pair_df$identity)
       pd_union_bp <- as.numeric(pair_df$union_bp)
+      pd_n_blocks <- if ("n_blocks" %in% names(pair_df))
+        as.numeric(pair_df$n_blocks) else rep(1, nrow(pair_df))
       pd_q_anchors <- if ("q_anchors" %in% names(pair_df)) pair_df$q_anchors else NULL
       pd_r_anchors <- if ("r_anchors" %in% names(pair_df)) pair_df$r_anchors else NULL
 
@@ -2955,6 +2955,7 @@ build_synteny_plot <- function(sg) {
             cid = cid, l_start = seg_l_start, l_end = seg_l_end,
             r_start = seg_r_start, r_end = seg_r_end,
             union_bp = pd_union_bp[b] * (frac_e - frac_s),
+            n_blocks = pd_n_blocks[b],
             ident = ident_val, strand = strand_val)
         }
       }
@@ -2989,7 +2990,9 @@ build_synteny_plot <- function(sg) {
         agg_r_max <- max(vapply(grp, function(g) g$r_end, numeric(1)))
         agg_bp <- sum(vapply(grp, function(g) g$union_bp, numeric(1)))
         med_ident <- median(vapply(grp, function(g) g$ident, numeric(1)))
-        n_blocks <- length(grp)
+        # Alignment blocks behind the group's ribbons (merged runs count
+        # their blocks).
+        n_blocks <- sum(vapply(grp, function(g) g$n_blocks, numeric(1)))
         cid <- m$cid
         # Show "original (dnadis)" when the renamed pill name differs from
         # the original input name (always true for assembly contigs after

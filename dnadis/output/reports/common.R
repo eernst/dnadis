@@ -663,9 +663,10 @@ hide_strong_supports <- function(labels, kinds) {
 # continues no open run starts one beside them (a repeat copy or duplicated
 # stretch elsewhere on the reference), leaving them open.  Coordinates
 # become the run's extent, union_bp the sum and identity the union_bp-weighted
-# mean; other columns come from the run's first block.  A run of several
-# blocks gets q_anchors and r_anchors (list columns): the query and reference
-# positions of its blocks' ends, which top_range() maps positions through.
+# mean, n_blocks the number of blocks; other columns come from the run's
+# first block.  A run of several blocks gets q_anchors and r_anchors (list
+# columns): the query and reference positions of its blocks' ends, which
+# top_range() maps positions through.
 merge_collinear_blocks <- function(df, max_gap_bp, min_break_bp = 0) {
   if (is.null(df) || nrow(df) < 2) return(df)
   df <- df[order(df$contig, df$qstart, df$qend), , drop = FALSE]
@@ -677,6 +678,7 @@ merge_collinear_blocks <- function(df, max_gap_bp, min_break_bp = 0) {
   key <- paste(ref, strand, sep = "\x01")
   run <- integer(n)
   n_run <- 0L
+  df$n_blocks <- 1L
   # Open runs of the current contig: run id, reference and strand, query end,
   # and the reference end the next block continues from.  One reference and
   # strand can have several open runs, so a block aligned elsewhere on the
@@ -737,6 +739,7 @@ merge_collinear_blocks <- function(df, max_gap_bp, min_break_bp = 0) {
                            NA_real_)
   }
   if ("qspan_bp" %in% names(df)) out$qspan_bp <- out$qend - out$qstart
+  out$n_blocks <- as.vector(tabulate(run, nbins = n_run))
   members <- split(seq_len(n), run)
   out$q_anchors <- I(lapply(members, function(ix)
     if (length(ix) < 2) NULL else as.vector(rbind(qs[ix], qe[ix]))))
@@ -745,6 +748,19 @@ merge_collinear_blocks <- function(df, max_gap_bp, min_break_bp = 0) {
     else if (strand[ix[1]] == "-") as.vector(rbind(re[ix], rs[ix]))
     else as.vector(rbind(rs[ix], re[ix]))))
   out
+}
+
+# The runs of merge_collinear_blocks() drawn as ribbons: those with at least
+# min_bp aligned, at least min_density of their query extent.  Runs join
+# across gaps of up to max_gap_bp, so short hits scattered over a repeat array
+# or satellite region can make a run megabases wide with little aligned; the
+# density floor leaves those out, while collinear runs of short blocks stay.
+ribbon_runs <- function(df, max_gap_bp, min_bp, min_density = 0.2) {
+  if (is.null(df) || nrow(df) == 0) return(df)
+  df <- merge_collinear_blocks(df, max_gap_bp, min_break_bp = min_bp)
+  bp <- as.numeric(df$union_bp)
+  span <- as.numeric(df$qend) - as.numeric(df$qstart)
+  df[which(bp >= min_bp & bp >= min_density * span), , drop = FALSE]
 }
 
 # Reference (top) range of the piece of a ribbon between fractions frac_s and
