@@ -3576,13 +3576,18 @@ girafe_styled(ggobj = p_gc, height_svg = ridge_h)  # girafe for SVG device
 dh <- read_dnadis_tsv(params$depth_hist_tsv,
   col_types = cols(.default = col_character(), depth_lo = col_double(),
                    depth_hi = col_double(), bp = col_double(),
-                   median_depth = col_double()))
-require_columns(dh, c("assembly", "depth_lo", "depth_hi", "bp", "median_depth"),
+                   median_depth = col_double(), window_bp = col_double()))
+require_columns(dh, c("assembly", "depth_lo", "depth_hi", "bp", "median_depth", "window_bp"),
                 "chromosome_depth_hist.tsv")
 dh <- dh %>% filter(assembly %in% asm_names)
 
 size_kb_mb <- function(bp) ifelse(bp >= 1e6, sprintf("%.1f Mb", bp / 1e6),
                                   sprintf("%.0f kb", bp / 1e3))
+# "1 kb", "500 bp": the mosdepth window size (--depth-window-size)
+window_label <- function(bp) ifelse(bp >= 1000 & bp %% 1000 == 0, sprintf("%g kb", bp / 1000),
+                                    sprintf("%g bp", bp))
+depth_windows <- paste(window_label(sort(unique(dh$window_bp))), collapse = " / ")
+depth_plotted <- FALSE
 if (nrow(dh) > 0) {
   asm_levels <- rev(asm_names[asm_names %in% dh$assembly])
   dh <- dh %>%
@@ -3594,13 +3599,18 @@ if (nrow(dh) > 0) {
     group_by(assembly) %>%
     mutate(height = if (max(frac) > 0) 0.9 * frac / max(frac) else 0) %>%
     ungroup()
-  # Curve through the bin midpoints (bins are fine enough to read as smooth;
-  # no kernel, so a drop near zero or a peak at 2x stays sharp), closed at 0
+  # Curve through the bin centers (whole depths; bins are fine enough to read
+  # as smooth, and with no kernel a drop near zero or a peak at 2x stays
+  # sharp), closed at the right end.  Bins are centered on 0, w, 2w, ...; the
+  # first is cut at 0, as depths are, so it is plotted at 0 like a full bin.
   steps <- bins %>%
-    mutate(x = (depth_lo + depth_hi) / 2) %>%
-    select(assembly, x, height) %>%
-    bind_rows(bins %>% group_by(assembly) %>%
-                reframe(x = c(0, max(depth_hi)), height = 0)) %>%
+    group_by(assembly) %>%
+    mutate(x = depth_hi - max(depth_hi - depth_lo) / 2) %>%
+    ungroup() %>%
+    select(assembly, x, height)
+  steps <- bind_rows(steps,
+                     bins %>% group_by(assembly) %>%
+                       summarise(x = max(depth_hi), height = 0, .groups = "drop")) %>%
     arrange(assembly, x)
   stats <- dh %>% group_by(assembly) %>%
     summarise(median_depth = first(median_depth),
@@ -3608,9 +3618,9 @@ if (nrow(dh) > 0) {
               over = sum(frac[!is.finite(depth_hi)]),
               over_bp = sum(bp[!is.finite(depth_hi)]), .groups = "drop") %>%
     mutate(y = as.numeric(assembly),
-           tooltip = sprintf("%s\nMedian window depth: %.1fx\nAbove %.0fx: %s (%.2f%% of chromosome length)",
+           tooltip = sprintf("%s\nMedian window depth: %.1fx\nAbove %.1fx: %s (%.2f%% of chromosome length)",
                              assembly, median_depth, clip, size_kb_mb(over_bp), 100 * over),
-           over_label = sprintf("> %.0fx: %s (%.2f%%)", clip, size_kb_mb(over_bp), 100 * over))
+           over_label = sprintf("> %.1fx: %s (%.2f%%)", clip, size_kb_mb(over_bp), 100 * over))
   chrom_ticks <- all_summary_df %>%
     filter(classification == "chrom_assigned", !is.na(depth_median),
            assembly %in% levels(dh$assembly)) %>%
@@ -3637,11 +3647,12 @@ if (nrow(dh) > 0) {
               family = base_family, color = "grey35") +
     scale_x_continuous(limits = c(0, x_max), expand = expansion(mult = c(0, 0.01))) +
     scale_y_discrete(expand = expansion(add = c(0.3, 1))) +
-    labs(x = "Read depth of 1 kb windows on chromosome contigs", y = NULL) +
+    labs(x = sprintf("Read depth of %s windows on chromosome contigs", depth_windows), y = NULL) +
     theme_minimal(base_size = base_font_pt, base_family = base_family) +
     axis_theme +
     theme(panel.grid.major.y = element_blank())
 
+  depth_plotted <- TRUE
   girafe_styled(ggobj = p_depth, height_svg = ridge_h)  # girafe for SVG device
 } else {
   cat("No depth data available for chromosome-assigned contigs.")
@@ -3649,7 +3660,7 @@ if (nrow(dh) > 0) {
 ```
 
 ```{r depth_legend, eval=(has_any_depth && has_per_asm), results='asis'}
-cat('<p class="section-intro">Read depth of every 1 kb window on each assembly\'s chromosome contigs, as the share of their length at each depth. The dark line is the median window depth: single-copy depth where most chromosomes are assembled once. Ticks under each distribution are the median depths of its chromosome contigs, one per contig. The axis stops at 3&times; the median; the share of chromosome length above it (collapsed repeats such as rDNA arrays, or plastid and mitochondrial insertions that take the organelle reads when the assembly has no organelle contig) is given at the right end. Absolute depths: assemblies of one line share a read set, so their depths are directly comparable.</p>')
+if (depth_plotted) cat('<p class="section-intro">Read depth of every ', depth_windows, ' window on each assembly\'s chromosome contigs, as the share of their length at each depth. The dark line is the median window depth: single-copy depth where most chromosomes are assembled once. Ticks under each distribution are the median depths of its chromosome contigs, one per contig. The axis stops at 3&times; the median; the share of chromosome length above it (collapsed repeats such as rDNA arrays, or plastid and mitochondrial insertions that take the organelle reads when the assembly has no organelle contig) is given at the right end. Depths are absolute: they compare directly only between assemblies given the same reads.</p>', sep = '')
 ```
 
 

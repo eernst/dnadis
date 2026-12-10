@@ -507,7 +507,7 @@ Multi-assembly runs only: one row per reference chromosome and assembly (`{prefi
 
 ## chromosome_depth_hist.tsv
 
-Multi-assembly runs with read depth only (`{prefix}_chromosome_depth_hist.tsv`): the read depth of every mosdepth window (`--depth-window-size`) on each assembly's `chrom_assigned` contigs, binned by depth and counted in bp, for the comparison report's Read Depth plot. Assemblies without read depth are left out, and the file is not written when none has any. Bins are centered on whole depths and a whole number of depth units wide (1, or wider when that would take more than 300 bins to reach 3× the median window depth): a long read usually spans a whole 1 kb window, so window depths cluster near whole numbers, and bins of other widths would alternately catch one cluster or none. They run up to 3× the median window depth, then one overflow bin above which holds collapsed repeats (rDNA arrays, and organelle insertions that take the organelle reads when the assembly has no organelle contig).
+Multi-assembly runs with read depth only (`{prefix}_chromosome_depth_hist.tsv`): the read depth of every mosdepth window (`--depth-window-size`) on each assembly's `chrom_assigned` contigs, binned by depth and counted in bp, for the comparison report's Read Depth plot. Assemblies without read depth are left out (those with read depth but no chromosome contigs, or a median depth of 0, with a warning in the log), and the file is not written, or removed if an earlier run left one, when none has any. Bins are centered on whole depths and a whole number of depth units wide (1, or wider when that would take more than 300 bins to reach 3× the median window depth): a long read usually spans a whole window, so window depths cluster near whole numbers, and bins of other widths would alternately catch one cluster or none. They run up to 3× the median window depth, then one overflow bin above which holds collapsed repeats (rDNA arrays, and organelle insertions that take the organelle reads when the assembly has no organelle contig).
 
 | Column | Type | Description |
 |--------|------|-------------|
@@ -516,6 +516,7 @@ Multi-assembly runs with read depth only (`{prefix}_chromosome_depth_hist.tsv`):
 | `depth_hi` | float | Upper edge of the bin; `Inf` for the overflow bin |
 | `bp` | integer | Window bp of the chromosome contigs in the bin |
 | `median_depth` | float | bp-weighted median window depth of the assembly's chromosome contigs (the same on every row of the assembly); single-copy depth where most chromosomes are assembled once |
+| `window_bp` | integer | mosdepth window size (`--depth-window-size`; the most common window length), for the plot's labels |
 
 ## reference.compleasm_summary.tsv
 

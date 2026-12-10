@@ -1040,6 +1040,31 @@ def test_depth_hist_skips_assemblies_without_depth(tmp_path):
 
 def test_weighted_median_uses_window_lengths():
     from dnadis.output.comparison import _weighted_median
-    assert _weighted_median([(10.0, 100), (36.0, 1000)]) == 36.0
-    assert _weighted_median([(5.0, 3), (1.0, 1), (9.0, 1)]) == 5.0
-    assert _weighted_median([]) == 0.0
+    assert _weighted_median({10.0: 100, 36.0: 1000}) == 36.0
+    assert _weighted_median({5.0: 3, 1.0: 1, 9.0: 1}) == 5.0
+    assert _weighted_median({}) == 0.0
+
+
+def test_depth_hist_records_window_size(tmp_path):
+    from dnadis.output.comparison import write_chromosome_depth_hist_tsv
+    windows = [("chr1", i * 500, (i + 1) * 500, 20.0) for i in range(5)] + [("chr1", 2500, 2600, 20.0)]
+    r = _depth_result(tmp_path, "asm", windows, {"chr1": "chrom_assigned"})
+    out = tmp_path / "hist.tsv"
+    assert write_chromosome_depth_hist_tsv(out, [r])
+    assert {x["window_bp"] for x in _read_hist(out)} == {"500"}   # the short end window aside
+
+
+def test_depth_hist_removes_stale_file_and_warns(tmp_path, caplog):
+    import logging
+    from types import SimpleNamespace
+    from dnadis.output.comparison import write_chromosome_depth_hist_tsv
+    out = tmp_path / "hist.tsv"
+    out.write_text("left by an earlier run\n")
+    no_chroms = _depth_result(tmp_path, "nochr", [("ctg1", 0, 1000, 20.0)], {"ctg1": "chrom_debris"})
+    zero = _depth_result(tmp_path, "zero", [("chr1", 0, 1000, 0.0)], {"chr1": "chrom_assigned"})
+    no_reads = SimpleNamespace(assembly_name="noreads", depth_regions_bed=None, classifications=[])
+    with caplog.at_level(logging.WARNING):
+        assert not write_chromosome_depth_hist_tsv(out, [no_chroms, zero, no_reads])
+    assert not out.exists()
+    text = caplog.text
+    assert "nochr" in text and "zero" in text and "noreads" not in text

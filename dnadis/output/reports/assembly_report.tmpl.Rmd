@@ -126,8 +126,9 @@ rearr_df <- if (has_rearrangements) {
 has_rearrangements <- !is.null(rearr_df)
 
 # The depth plots read depth_median; tables and tooltips also show depth_mean.
-has_depth <- all(c("depth_mean", "depth_median") %in% names(summary_df)) &&
-  !all(is.na(summary_df$depth_median))
+# Both columns are always written (empty without reads).
+require_columns(summary_df, c("depth_mean", "depth_median"), "contig_summary.tsv")
+has_depth <- !all(is.na(summary_df$depth_median))
 # Amplification view: available when relative depth (depth_ratio) was computed.
 if ("depth_ratio" %in% names(summary_df)) {
   summary_df$depth_ratio <- suppressWarnings(as.numeric(summary_df$depth_ratio))
