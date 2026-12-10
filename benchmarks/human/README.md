@@ -133,7 +133,7 @@ chromosome, and are compared on it.
 ## Baseline
 
 dnadis with the reference-span gate measured on chain ranges and alignment
-blocks (#PRNUM, 2026-12-09), `run_dnadis.sh --cluster`, all five queries in
+blocks (#108, 2026-12-09), `run_dnadis.sh --cluster`, all five queries in
 one run (1 h 56 min from scratch on 1e14c9e; the reruns reused its
 alignments):
 
@@ -149,7 +149,7 @@ Before rearrangement runs needed a reference span of at least half their
 contig span (1e14c9e), the unmatched calls were 75, 202 and 456, with the
 same hard and scored results: the gate (#106) removed 170 calls, mostly
 medium reciprocal translocations and low translocations, none of them an
-expected inversion. Measuring it on alignment blocks as well (#PRNUM)
+expected inversion. Measuring it on alignment blocks as well (#108)
 removed 7 more, all unmatched: inversions of 0.2-3.8 Mb in segmental
 duplications and around the GRCh38 chr15 and chrX centromeres, whose chains
 join hits far apart on the reference, and one reciprocal translocation.
