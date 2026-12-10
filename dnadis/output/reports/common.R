@@ -92,7 +92,8 @@ showtext_auto()
 # HTML plots are drawn report_content_px wide (the content column's maximum
 # width, common.css) at 96 px per inch, so a point in a plot is a CSS point
 # when the column is at full width.  Plot text is then the size of the table
-# text (table_font_px, gt_theme()): 11 px = 8.25 pt.
+# text (table_font_px: gt_theme() and the .gt_table rule in common.css):
+# 11 px = 8.25 pt.
 report_content_px <- 1024
 html_plot_width_in <- report_content_px / 96
 table_font_px <- 11

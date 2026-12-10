@@ -368,7 +368,7 @@ rib_y     <- (cb_y_max - 0.01) + rib_t * (bar1_ymax - (cb_y_max - 0.01))
 cb_ribbon <- data.frame(x = c(rib_left, rev(rib_right)), y = c(rib_y, rev(rib_y)))
 
 # Build the plot (interactive version -- works for both PDF and girafe), with
-# bar labels of label_pt points.
+# bottom-bar labels of label_pt points.
 classbar_plot <- function(label_pt) {
   # Shared ggrepel params for bottom bar labels
   cb_repel <- list(
@@ -395,12 +395,12 @@ classbar_plot <- function(label_pt) {
     { if (nrow(cb_chr_label) > 0)
         geom_text(data = cb_chr_label,
                   aes(x = x_center, y = (bar1_ymin + bar1_ymax) / 2, label = label_text),
-                  size = label_pt / .pt, family = base_family,
+                  size = base_font_pt / .pt, family = base_family,
                   lineheight = 0.95, color = "white") } +
     { if (nrow(cb_bar2) > 0)
         annotate("text", x = 0, y = bar2_ymax + 0.08,
                  label = paste0("Remaining ", sprintf("%.1f%%", cb_other_pct), " of assembly:"),
-                 size = label_pt / .pt, family = base_family, fontface = "italic",
+                 size = base_font_pt / .pt, family = base_family, fontface = "italic",
                  color = "grey30", hjust = 0) } +
     { if (nrow(cb_bar2) > 0)
         ggiraph::geom_rect_interactive(
@@ -426,8 +426,8 @@ classbar_plot <- function(label_pt) {
 }
 
 p_classbar <- classbar_plot(base_font_pt)
-# Bar labels in the 7.2-in PDF are scaled with its width, so they are laid
-# out as in the HTML plot; at full size the bottom-bar labels overlap there.
+# Bottom-bar labels in the 7.2-in PDF are scaled with its width, so they are
+# laid out as in the HTML plot; at full size they overlap there.
 save_pdf(pdf_classbar, classbar_plot(base_font_pt * 7.2 / html_plot_width_in),
          width = 7.2, height = 3.0)
 ```
@@ -678,7 +678,7 @@ p_ct_bar <- ggplot(bar_df, aes(y = chrom_y)) +
             size = base_font_pt / .pt, color = "grey30") +
   scale_fill_manual(values = chrom_state_colors, labels = chrom_state_labels,
                     drop = FALSE, name = "State") +
-  scale_x_continuous(expand = expansion(mult = c(0, 0.12))) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.2))) +
   { if (!is.null(facet_var)) facet_wrap(vars(.data[[facet_var]]), scales = "free_y", nrow = 1) } +
   theme_classic(base_family = base_family, base_size = base_font_pt) +
   report_text_theme +
