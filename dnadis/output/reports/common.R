@@ -267,6 +267,13 @@ gt_theme <- function(gt_obj) {
 
 fmt_mb <- function(x) sprintf("%.1f", x / 1e6)
 
+# A length in report text: "37.5 Mb", "57 kb", "800 bp".
+fmt_length <- function(bp) {
+  # Switch units where rounding would reach the next one ("1000 kb").
+  ifelse(bp >= 999500, sprintf("%.1f Mb", bp / 1e6),
+         ifelse(bp >= 999.5, sprintf("%.0f kb", bp / 1e3), sprintf("%.0f bp", bp)))
+}
+
 # ---------------------------------------------------------------------------
 # Reference chromosome order and labels
 # ---------------------------------------------------------------------------

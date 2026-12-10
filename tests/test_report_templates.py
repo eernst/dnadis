@@ -291,6 +291,24 @@ def test_templates_declare_output_schema():
         assert refresh_reports.output_schema(template.read_text()) >= 1, template.name
 
 
+@pytest.mark.parametrize("template", TEMPLATES, ids=lambda p: p.name)
+def test_cli_flags_in_html_text_escape_their_dashes(template):
+    """Pandoc's smart punctuation turns ``--flag`` in report text into an en
+    dash, even inside ``<code>``; flags have to be written ``&#45;&#45;``."""
+    assert "<code>--" not in template.read_text()
+
+
+def test_busco_tables_split_chromosome_length_from_other():
+    """The BUSCO tables name the compleasm subsets after what they hold:
+    chromosome-length contigs and all other contigs."""
+    for name in ("assembly_report.tmpl.Rmd", "comparison_report.tmpl.Rmd"):
+        text = (REPORTS_DIR / name).read_text()
+        assert "Non-chromosomes" not in text
+        assert "<b>Chromosome-length</b>" in text
+    assert 'Dataset = "Chromosome-length"' in (REPORTS_DIR / "assembly_report.tmpl.Rmd").read_text()
+    assert 'tab_spanner(label = "Chromosome-length"' in (REPORTS_DIR / "comparison_report.tmpl.Rmd").read_text()
+
+
 def test_refresh_skips_reports_with_older_outputs(tmp_path, capsys):
     """A report generated before the template's output schema is left alone."""
     import refresh_reports

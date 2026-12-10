@@ -26,7 +26,7 @@ params:
   # Version of the TSV columns and values this template reads.  Bump it when
   # the template starts to need columns or values that older dnadis runs did
   # not write; refresh_reports.py then refuses to re-render older outputs.
-  output_schema: 9
+  output_schema: 10
 output:
   html_document:
     self_contained: __SELF_CONTAINED__
@@ -799,6 +799,8 @@ scaf_gt_df %>%
 
 `r if (has_compleasm) "## BUSCO Completeness" else ""`
 
+`r if (has_compleasm) paste0('<p class="section-intro"><b>Chromosome-length</b>: ', if (is.finite(chr_like_minlen)) paste0('contigs at least ', fmt_length(chr_like_minlen), ' long') else 'contigs of chromosome length', ' (<code>&#45;&#45;chr-like-minlen</code>), with or without a reference assignment (<code>chrom_assigned</code>, <code>chrom_unassigned</code>). <b>Other</b>: every other contig, including chromosome fragments, copies, unplaced contigs and organelles. BUSCOs found in both count in each set. The reference row splits its nuclear chromosomes from its other sequences.</p>') else ""`
+
 ```{r compleasm_table, eval=has_compleasm, results='asis'}
 busco_colors <- c(
   "Single-copy"  = "#33a2c4",
@@ -826,7 +828,8 @@ make_busco_bar <- function(s, d, f, i, m) {
           bar_w, bar_h, rects)
 }
 
-# Build wide-format table: one row per assembly, paired columns for chrs / non-chrs
+# Build wide-format table: one row per assembly, paired columns for
+# chromosome-length (chrs) / other (non-chrs) contigs
 busco_df <- comp_df %>%
   transmute(
     Assembly = assembly,
@@ -894,9 +897,9 @@ busco_df %>%
     non_bar = "", non_S = "% S", non_D = "D", non_F = "F",
     non_I = "I", non_M = "M"
   ) %>%
-  tab_spanner(label = "Chromosomes",
+  tab_spanner(label = "Chromosome-length",
               columns = c(chrs_bar, chrs_S, chrs_D, chrs_F, chrs_I, chrs_M)) %>%
-  tab_spanner(label = "Non-chromosomes",
+  tab_spanner(label = "Other",
               columns = c(non_bar, non_S, non_D, non_F, non_I, non_M)) %>%
   cols_width(c(chrs_bar, non_bar) ~ px(160)) %>%
   cols_width(c(chrs_S, chrs_D, chrs_F, chrs_I, chrs_M,
