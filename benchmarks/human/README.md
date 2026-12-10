@@ -132,23 +132,27 @@ chromosome, and are compared on it.
 
 ## Baseline
 
-dnadis with the reference-span gate (#106, 2026-12-09), `run_dnadis.sh --cluster`, all five queries in
-one run (1 h 56 min from scratch on 1e14c9e; the #106 rerun reused its
+dnadis with the reference-span gate measured on chain ranges and alignment
+blocks (#PRNUM, 2026-12-09), `run_dnadis.sh --cluster`, all five queries in
+one run (1 h 56 min from scratch on 1e14c9e; the reruns reused its
 alignments):
 
 | Query | hard | scored | unmatched calls |
 |---|---|---|---|
 | `chm13v1.0` | 7/7 | | 0 |
 | `chm13v2.0_noY` | 6/6 | | 0 |
-| `grch38` | 7/7 | class 2/2, copies 1/1, inversion 15/23 | 67 |
-| `hg002v1.1` | 8/8 | inversion 18/24 | 178 |
-| `hsa_ptr_hybrid` | 8/8 | | 392 |
+| `grch38` | 7/7 | class 2/2, copies 1/1, inversion 15/23 | 65 |
+| `hg002v1.1` | 8/8 | inversion 18/24 | 176 |
+| `hsa_ptr_hybrid` | 8/8 | | 389 |
 
 Before rearrangement runs needed a reference span of at least half their
 contig span (1e14c9e), the unmatched calls were 75, 202 and 456, with the
-same hard and scored results: the gate removed 170 calls, mostly medium
-reciprocal translocations and low translocations, none of them an expected
-inversion.
+same hard and scored results: the gate (#106) removed 170 calls, mostly
+medium reciprocal translocations and low translocations, none of them an
+expected inversion. Measuring it on alignment blocks as well (#PRNUM)
+removed 7 more, all unmatched: inversions of 0.2-3.8 Mb in segmental
+duplications and around the GRCh38 chr15 and chrX centromeres, whose chains
+join hits far apart on the reference, and one reciprocal translocation.
 
 ## Known blind spots
 
