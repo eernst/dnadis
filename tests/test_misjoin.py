@@ -1598,13 +1598,18 @@ def test_duplication_in_the_read_does_not_rejoin(tmp_path):
             ("tsd", "ctg", 92_000, "8000M18000S", 0, 60, "ctg,99991,+,18000S8000M,60,0;"),
             # a 5 kb tandem copy the assembly collapsed: the read returns 5 kb
             # behind and runs on 15 kb past 100,000
-            ("tandem", "ctg", 92_000, "8000M20000S", 0, 60, "ctg,95001,+,8000S20000M,60,0;")]
+            ("tandem", "ctg", 92_000, "8000M20000S", 0, 60, "ctg,95001,+,8000S20000M,60,0;"),
+            # the same, with the read ending 500 bp past 100,000
+            ("short", "ctg", 92_000, "8000M5500S", 0, 60, "ctg,95001,+,8000S5500M,60,0;"),
+            # returns 25 kb behind, more than rejoin_max_gap
+            ("far", "ctg", 92_000, "8000M30000S", 0, 60, "ctg,75001,+,8000S30000M,60,0;")]
     bam = _write_sa_bam(tmp_path / "u.bam", recs)
     p = rd.ReadParams()
     reads = {r.query_name: r for r in bam.fetch("ctg", 99_000, 100_100)
              if r.reference_end == 100_000}
     kinds = {n: rd.clip_kind(r, True, p) for n, r in reads.items()}
-    assert kinds == {"dup": "split", "slop": "split", "tsd": "insert", "tandem": "insert"}
+    assert kinds == {"dup": "split", "slop": "split", "tsd": "insert", "tandem": "insert",
+                     "short": "insert", "far": "split"}
     assert rd.joined_span(reads["tandem"], p) == (92_000, 115_000, 2)
     assert rd.joined_span(reads["dup"], p) == (92_000, 100_000, 1)
     # through 100,000 with 2 kb on each side: the tandem and tsd reads
@@ -1631,6 +1636,7 @@ def test_pieces_count_hard_and_soft_clips_together():
     own, _, length = rd.read_pieces(a)
     assert length == 5_650
     assert (own.qstart, own.qend) == (150, 5_150)      # reverse: trailing clips come first
+    assert rd._clip_ends(a) == [(1_000, 500), (6_000, 150)]
 
 
 def test_reads_lacking_a_stretch_of_the_contig_rejoin_it(tmp_path):

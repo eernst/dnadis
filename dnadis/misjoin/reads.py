@@ -18,9 +18,10 @@ examined around each break:
   assembly lacks), a deletion of up to ``rejoin_max_gap`` bp (a copy the
   assembly has and the read lacks) or a tandem duplication of up to that
   size (a copy the assembly collapsed), and the read runs through: the
-  sequence on both sides is adjacent in the sample.  ``rejoin_max_gap``
-  stays below the shortest junction side, so a read skipping a whole side
-  (a misjoined insert) is still split.  One whose clipped part aligns only to repeat
+  sequence on both sides is adjacent in the sample (a read that ends
+  sooner only has to run on past it).  ``rejoin_max_gap`` stays below the
+  shortest junction side, so a read skipping a whole side (a misjoined
+  insert) is still split.  One whose clipped part aligns only to repeat
   copies (all pieces below ``min_mapq``, less than ``min_clip`` unaligned)
   ends inside such an insertion as well as it would at a join through that
   repeat, so it does not show where the sequence continues.  Neither counts
@@ -166,20 +167,22 @@ def read_pieces(aln) -> Tuple[Piece, List[Piece], int]:
     return own, others, length
 
 
-def _rejoins(own: Piece, other: Piece, right: bool, p: ReadParams) -> bool:
+def _rejoins(own: Piece, other: Piece, right: bool, p: ReadParams,
+             min_past: Optional[int] = None) -> bool:
     """*other* continues *own* on the contig past its *right* (else left)
     end, same strand: it starts within ``rejoin_max_gap`` bp of that end,
     after it or before it (a tandem duplication in the read), and runs on at
-    least ``rejoin_min_past`` bp past it.  A piece that stops at the end
-    (a duplication in the read followed by other sequence) does not show
-    what follows the end."""
+    least *min_past* (default ``rejoin_min_past``) bp past it.  A piece that
+    stops at the end (a duplication in the read followed by other sequence)
+    does not show what follows the end."""
     if other.contig != own.contig or other.reverse != own.reverse or other.mapq < p.min_mapq:
         return False
     if right:
         gap, past = other.start - own.end, other.end - own.end
     else:
         gap, past = own.start - other.end, own.start - other.start
-    return past >= p.rejoin_min_past and abs(gap) <= p.rejoin_max_gap
+    need = p.rejoin_min_past if min_past is None else min_past
+    return past >= need and abs(gap) <= p.rejoin_max_gap
 
 
 def clip_kind(aln, right: bool, p: ReadParams) -> str:
@@ -187,15 +190,22 @@ def clip_kind(aln, right: bool, p: ReadParams) -> str:
     on the reference does: ``insert`` (it rejoins the contig collinearly
     within ``rejoin_max_gap`` and runs on past the end, ``_rejoins()``: an
     insertion, deletion or tandem duplication in the read relative to the
-    assembly), ``repeat`` (it
-    aligns only below ``min_mapq``, with less than ``min_clip`` unaligned) or
-    ``split`` (it aligns uniquely elsewhere, or not at all)."""
+    assembly; a piece that ends less than ``min_clip`` from the read's end
+    only has to reach past it), ``repeat`` (it aligns only below
+    ``min_mapq``, with less than ``min_clip`` unaligned) or ``split`` (it
+    aligns uniquely elsewhere, or not at all)."""
     own, others, length = read_pieces(aln)
     # the clipped part as sequenced: after the alignment, or before it on
     # the reverse strand
-    lo, hi = (own.qend, length) if right != own.reverse else (0, own.qstart)
+    after = right != own.reverse
+    lo, hi = (own.qend, length) if after else (0, own.qstart)
     beyond = [o for o in others if lo <= (o.qstart + o.qend) / 2 <= hi]
-    if any(_rejoins(own, o, right, p) for o in beyond):
+
+    def min_past(o: Piece) -> Optional[int]:
+        rest = length - o.qend if after else o.qstart
+        return 1 if rest < p.min_clip else None
+
+    if any(_rejoins(own, o, right, p, min_past(o)) for o in beyond):
         return "insert"
     if beyond and all(o.mapq < p.min_mapq for o in beyond):
         _, aligned = merge_intervals([(max(lo, o.qstart), min(hi, o.qend)) for o in beyond])
