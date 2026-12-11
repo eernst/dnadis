@@ -90,6 +90,10 @@ When reads leave a shared segment at one edge only, while ``min_spanning``
 run through the other edge and fewer than two cover the segment, the
 segment belongs to the side the reads run into: only the split edge is
 broken, at the cluster (a ``misjoin``, flag ``reads_one_edge``).
+A junction without uniquely placed reads (sequence two contigs share) is
+kept when its reads at any MAPQ run through it and a junction on another
+contig, the same join or its reciprocal product, is kept by its own reads
+(``borrow_partner_reads()``, flag ``reads_from_partner``).
 """
 from __future__ import annotations
 
@@ -108,6 +112,7 @@ from dnadis.misjoin.junctions import (
     find_junctions,
     find_partners,
     is_homeolog_switch,
+    matching_joins,
     read_macro_blocks,
     read_reference_lengths,
 )
@@ -132,7 +137,7 @@ COLUMNS = [
     "n_ends", "n_absent",
     "carriers", "nearby", "same_genotype_carriers", "contradictors",
     "reads_split", "reads_split_pos", "reads_split_through", "reads_spanning",
-    "partner_junction", "flags", "evidence",
+    "partner_junction", "read_partner", "flags", "evidence",
 ]
 
 
@@ -154,6 +159,8 @@ class IdentifyParams:
     max_insert_bp: int = 300_000
     min_side_density: float = 0.1
     ref_span_gate: bool = True
+    read_partners: bool = True
+    read_partner_max_ref_dist: int = 200_000
     sisters: sis.SisterParams = field(default_factory=sis.SisterParams)
     reads: rd.ReadParams = field(default_factory=rd.ReadParams)
 
@@ -183,6 +190,10 @@ class JunctionCall:
     flags: List[str] = field(default_factory=list)
     telomere: Optional[Tuple[str, int, int, int]] = None   # (side, start, end, run bp)
     kept_edge: Optional[Tuple[int, int]] = None   # reads_one_edge: (position, reads through)
+    # reads_from_partner: (junction, same | reciprocal, reference distance,
+    # its reads per break) and this junction's reads at any MAPQ
+    read_partner: Optional[Tuple[str, str, int, List[Optional[rd.ReadEvidence]]]] = None
+    any_mapq_reads: List[rd.ReadEvidence] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -626,6 +637,106 @@ def apply_reads(jc: JunctionCall, evs: List[Optional[rd.ReadEvidence]], p: rd.Re
         jc.flags.append("reads_span")
 
 
+_READ_FLAGS = ("reads_split", "reads_span", "reads_mixed", "reads_one_edge")
+# a piled or sparse side is a repeat, not a placed chromosome segment, and
+# reads do not test a scaffold gap
+_NO_READ_PARTNER = ("scaffold_gap", "piled_side", "sparse_sides")
+
+
+def lends_reads(jc: JunctionCall, p: rd.ReadParams) -> bool:
+    """Whether reads uniquely placed at *jc* keep the join (``reads_span``)
+    with no split cluster that counts at any of its breaks."""
+    return ("reads_span" in jc.flags and not any(f in jc.flags for f in _NO_READ_PARTNER)
+            and not any(e is not None and e.split_supported(p) for e in jc.reads))
+
+
+def lacks_reads(jc: JunctionCall, p: rd.ReadParams) -> bool:
+    """Whether reads were examined at every break of *jc* and decided
+    nothing, while the join is still to be broken or reviewed: fewer than
+    ``min_spanning`` spanning and fewer than ``min_split`` split reads at
+    each break.  A telomere array at the break (a chromosome end inside the
+    contig) is evidence of its own and keeps the call."""
+    return (jc.action != "keep" and bool(jc.reads) and len(jc.reads) == len(jc.breaks)
+            and all(e is not None and e.spanning < p.min_spanning and e.split_reads < p.min_split
+                    for e in jc.reads)
+            and not any(f in jc.flags
+                        for f in _READ_FLAGS + _NO_READ_PARTNER + ("interstitial_telomere",)))
+
+
+def reads_show_join(evs: Sequence[Optional[rd.ReadEvidence]], p: rd.ReadParams) -> bool:
+    """Reads run through every break (``min_spanning``) and no break has a
+    split-read cluster that counts (``ReadEvidence.split_supported``)."""
+    return bool(evs) and all(e is not None and e.spanning >= p.min_spanning
+                             and not e.split_supported(p) for e in evs)
+
+
+def copy_segment(jc: JunctionCall, matches: Dict[str, List[Tuple[int, str, str]]],
+                 repeat_min_copies: int) -> bool:
+    """Whether *jc*'s two breaks are the edges of a segment it shares with
+    another contig's copy of the same join (``partner_shared`` with a
+    partner that is the same join, fewer than *repeat_min_copies* copies per
+    sister): the two contigs are copies of one sequence (haplotypes), not
+    the two products of a swap through a repeat."""
+    if not jc.core or jc.core[0] != "partner_shared" or not jc.partner:
+        return False
+    if jc.core_copies is not None and jc.core_copies >= repeat_min_copies:
+        return False
+    return any(k == jc.partner and kind == "same"
+               for _, k, kind in matches.get(jc.junction.junction_id, []))
+
+
+def borrow_partner_reads(
+    calls: Sequence[JunctionCall],
+    matches: Dict[str, List[Tuple[int, str, str]]],
+    any_mapq_evidence,
+    p: rd.ReadParams,
+    repeat_min_copies: int = IdentifyParams.repeat_min_copies,
+) -> None:
+    """Keep a join without uniquely placed reads when reads keep the same
+    join, or its reciprocal product, elsewhere in the assembly.
+
+    In sequence two contigs share (the haplotypes of a homozygous region,
+    say), reads align at MAPQ 0 and leave the junction without read
+    evidence (``lacks_reads()``).  Such a junction takes the verdict of a
+    junction on another contig of the same two reference chromosomes that
+    is the same join or the other product of the same exchange, with
+    junction positions within a tolerance on the reference (*matches*,
+    ``junctions.matching_joins()``), and that its own uniquely placed reads
+    keep (``lends_reads()``), when its own reads, at any MAPQ and counting
+    secondary alignments (a read whose primary alignment is on the other
+    copy aligns as well here), run through the join with no split cluster
+    (``reads_show_join()`` on *any_mapq_evidence(jc, tiled)*): the joined
+    sequence is in the reads, and the copy the reads can place shows that
+    the exchange is part of the genome.  Across a segment shared with
+    another copy of the same join (``copy_segment()``), reads must run
+    through every point of it (*tiled*) rather than across all of it: that
+    segment is the copies' common sequence, not a repeat a swap could run
+    through.
+    It is kept (``medium``, flag ``reads_from_partner``, ``read_partner``
+    naming the junction; a same join before a reciprocal product, then the
+    closest).  Only a kept join is borrowed, from a junction with reads of
+    its own: a split cluster at another copy says nothing about whether
+    this contig is joined wrongly, and a borrowed verdict is not passed on.
+    """
+    by_id = {jc.junction.junction_id: jc for jc in calls}
+    for jc in calls:
+        if not lacks_reads(jc, p):
+            continue
+        lenders = sorted((kind != "same", d, k, kind)
+                         for d, k, kind in matches.get(jc.junction.junction_id, [])
+                         if k in by_id and lends_reads(by_id[k], p))
+        if not lenders:
+            continue
+        evs = any_mapq_evidence(jc, copy_segment(jc, matches, repeat_min_copies))
+        jc.any_mapq_reads = [e for e in evs if e is not None]
+        if not reads_show_join(evs, p):
+            continue
+        _, d, k, kind = lenders[0]
+        jc.read_partner = (k, kind, d, by_id[k].reads)
+        jc.action, jc.confidence = "keep", "medium"
+        jc.flags.append("reads_from_partner")
+
+
 # ---------------------------------------------------------------------------
 # Rows
 # ---------------------------------------------------------------------------
@@ -683,6 +794,14 @@ def _evidence_text(jc: JunctionCall) -> str:
     if jc.kept_edge:
         pos, n = jc.kept_edge
         parts.append(f"other edge of the segment ({pos:,}) not broken: {n} reads run through it")
+    if jc.read_partner:
+        pid, kind, d, evs = jc.read_partner
+        any_mapq = "; ".join(f"{e.split_reads} split, {e.spanning} spanning"
+                             for e in jc.any_mapq_reads)
+        span = max((e.spanning for e in evs if e is not None), default=0)
+        what = "the same join" if kind == "same" else "the reciprocal product"
+        parts.append(f"reads at any MAPQ, secondary alignments included: {any_mapq}; {what} at {pid} (junction positions within "
+                     f"{d:,} bp on the reference) is kept by {span} uniquely placed spanning reads")
     return "; ".join(parts)
 
 
@@ -748,6 +867,7 @@ def call_rows(jc: JunctionCall) -> List[Dict[str, str]]:
             "reads_split_through": ev.split_through if ev and ev.split_pos is not None else None,
             "reads_spanning": ev.spanning if ev else None,
             "partner_junction": jc.partner,
+            "read_partner": jc.read_partner[0] if jc.read_partner else None,
             "flags": ",".join(jc.flags),
             "evidence": _evidence_text(jc),
         }
@@ -1010,6 +1130,33 @@ def _sister_units(
     return units
 
 
+def _call_read_evidence(
+    bam, jc: JunctionCall, repeats: Sequence[Tuple[int, int, int]], p: rd.ReadParams, name: str,
+    tiled: bool = False,
+) -> Optional[List[Optional[rd.ReadEvidence]]]:
+    """Read evidence at each break of *jc*; None when the reads cannot be used.
+
+    With *tiled*, the breaks of a shared segment count the fewest reads
+    through any point of it rather than reads across all of it."""
+    j = jc.junction
+    evs = []
+    try:
+        for b, bounds in zip(jc.breaks, _split_bounds(jc.breaks)):
+            # a single break: reads through every point of its interval;
+            # a repeat break: reads across the whole shared segment (with
+            # *tiled*, through every point of it)
+            segment = b.kind != "single" and jc.core is not None
+            whole = segment and not tiled
+            span = (jc.core[1], jc.core[2]) if segment else (b.lo, b.hi)
+            edge = edge_window(b, repeats, p.flank)
+            evs.append(rd.read_evidence(bam, j.contig, b.lo, b.hi, span[0], span[1],
+                                        p, b.tandem, whole, bounds, edge))
+    except Exception as e:  # e.g. a contig missing from the alignment
+        logger.warning(f"{name} {j.junction_id}: reads not used: {e}")
+        return None
+    return evs
+
+
 def identify(
     inputs: IdentifyInputs,
     work_dir: Path,
@@ -1033,19 +1180,27 @@ def identify(
     """
     junctions: Dict[str, List[Junction]] = {}
     partners: Dict[str, Dict[str, str]] = {}
+    matches: Dict[str, Dict[str, List[Tuple[int, str, str]]]] = {}
     for name in sorted(inputs.targets):
         a = inputs.targets[name]
         _, chromosomes = read_reference_lengths(a.directory.parent)
         js = find_junctions(read_macro_blocks(a.macro_blocks, chromosomes),
                             params.min_block_bp, params.min_side_bp, params.ref_span_gate)
+        joins = (matching_joins(js, params.read_partner_max_ref_dist)
+                if params.read_partners and name in inputs.bams else {})
         if contigs is not None:
             keep = set(contigs.get(name, set()))
             by_id = {j.junction_id: j for j in js}
+            # junctions that can lend their read verdict to a listed one,
+            # then the partners of all of them (a shared segment sets breaks)
+            keep |= {by_id[k].contig for jid, near in joins.items()
+                     if by_id[jid].contig in keep for _, k, _ in near}
             keep |= {by_id[pid].contig for jid, pid in find_partners(
                 js, params.partner_max_ref_dist).items() if by_id[jid].contig in keep}
             js = [j for j in js if j.contig in keep]
         junctions[name] = js
         partners[name] = find_partners(js, params.partner_max_ref_dist)
+        matches[name] = joins
         logger.info(f"{name}: {len(js)} reference-chromosome junctions in "
                     f"{len({j.contig for j in js})} contigs")
 
@@ -1155,26 +1310,20 @@ def identify(
             calls.append(jc)
         mark_short_inserts(calls, params.max_insert_bp)
         mark_nested_edges(calls)
-        for jc in calls:
-            j = jc.junction
-            if bam is not None:
-                evs = []
-                try:
-                    for b, bounds in zip(jc.breaks, _split_bounds(jc.breaks)):
-                        # a single break: reads through every point of its interval;
-                        # a repeat break: reads across the whole shared segment
-                        whole = b.kind != "single" and jc.core is not None
-                        span = (jc.core[1], jc.core[2]) if whole else (b.lo, b.hi)
-                        edge = edge_window(b, repeats.get((name, j.junction_id), []),
-                                           params.reads.flank)
-                        evs.append(rd.read_evidence(bam, j.contig, b.lo, b.hi, span[0], span[1],
-                                                    read_params, b.tandem, whole, bounds,
-                                                    edge))
-                except Exception as e:  # e.g. a contig missing from the alignment
-                    logger.warning(f"{name} {j.junction_id}: reads not used: {e}")
-                    continue
-                apply_reads(jc, evs, read_params)
         if bam is not None:
+            for jc in calls:
+                evs = _call_read_evidence(bam, jc, repeats.get((name, jc.junction.junction_id), []),
+                                          read_params, name)
+                if evs is not None:
+                    apply_reads(jc, evs, read_params)
+            if params.read_partners:
+                any_mapq = replace(read_params, min_mapq=0, secondary=True)
+                borrow_partner_reads(
+                    calls, matches[name],
+                    lambda jc, tiled: _call_read_evidence(
+                        bam, jc, repeats.get((name, jc.junction.junction_id), []),
+                        any_mapq, name, tiled) or [],
+                    read_params, params.repeat_min_copies)
             bam.close()
         out[name] = calls
     return out
