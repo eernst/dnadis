@@ -721,7 +721,8 @@ def test_ribbon_runs_keep_dense_runs_of_short_blocks():
     """Ribbons are drawn for merged runs with at least min_bp aligned at a
     density of at least min_density: a collinear run of 30 kb blocks is kept,
     a lone 30 kb block and short hits scattered over 1 Mb (a repeat array)
-    are not, and each run counts its blocks."""
+    are not, and each run counts its blocks.  In protein mode the blocks'
+    query extents take the place of aligned bp."""
     script = f"""
 suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
 blk <- function(ref, qs, qe, rs, re)
@@ -736,12 +737,14 @@ sparse <- blk("r3", q, q + 5e3, q, q + 5e3)
 r <- ribbon_runs(rbind(dense, lone, sparse), max_gap_bp = 200e3, min_bp = 50e3)
 cat(r$ref_id, "\\n"); cat(sprintf("%.0f", c(r$qstart, r$qend, r$union_bp)), "\\n")
 cat(r$n_blocks, "\\n")
-# Protein mode: blocks need query extent before merging, so neither the run
-# of 30 kb blocks nor the scattered hits are drawn; a 60 kb chain is.
+# Protein mode: union_bp is exon bp (a tenth of each block here) and is not
+# read; block extents keep the run of 30 kb blocks and a 60 kb chain, not
+# the scattered hits or the lone block.
 big <- blk("r4", 5e6, 5.06e6, 0, 60e3)
-r <- ribbon_runs(rbind(dense, lone, sparse, big), max_gap_bp = 200e3, min_bp = 50e3,
-                 aligned = FALSE)
-cat(r$ref_id, "\\n")
+pm <- rbind(dense, lone, sparse, big)
+pm$union_bp <- pm$union_bp / 10
+r <- ribbon_runs(pm, max_gap_bp = 200e3, min_bp = 50e3, aligned = FALSE)
+cat(r$ref_id, "\\n"); cat(sprintf("%.0f", c(r$union_bp, r$block_bp)), "\\n")
 """
     proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
                           timeout=300)
@@ -750,7 +753,8 @@ cat(r$ref_id, "\\n")
     assert lines[0] == ["r1"]
     assert lines[1] == ["0", "110000", "90000"]
     assert lines[2] == ["3"]
-    assert lines[3] == ["r4"]
+    assert lines[3] == ["r1", "r4"]
+    assert lines[4] == ["9000", "6000", "90000", "60000"]
 
 
 @pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
