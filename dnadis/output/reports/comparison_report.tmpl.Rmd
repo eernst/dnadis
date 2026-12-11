@@ -26,7 +26,7 @@ params:
   # Version of the TSV columns and values this template reads.  Bump it when
   # the template starts to need columns or values that older dnadis runs did
   # not write; refresh_reports.py then refuses to re-render older outputs.
-  output_schema: 10
+  output_schema: 11
 output:
   html_document:
     self_contained: __SELF_CONTAINED__
@@ -113,7 +113,8 @@ contig_sg_group <- function(assigned_subgenome, assigned_ref_id) {
 comp_df <- read_dnadis_tsv(params$comparison_tsv)
 compl_df <- read_dnadis_tsv(params$completeness_tsv)
 require_columns(comp_df, c("n_chr_t2t", "n_chr_gapped", "n_chr_split", "n_chr_multi_copy",
-                           "n_chromosome_scale", "contig_n50", "n_gaps"),
+                           "n_chromosome_scale", "contig_n50", "n_gaps",
+                           "mean_identity", "ref_coverage_identity"),
                 "comparison_summary.tsv")
 require_columns(ref_lengths, c("has_5p_telomere", "has_3p_telomere"), "ref_lengths.tsv")
 require_columns(compl_df, c("n_contigs", "is_chromosome_scale", "has_both_telomeres",
@@ -194,28 +195,16 @@ gap_free_pieces <- function(ctg_df) {
 # the riparian plot, and per-assembly tag-by-index loops below all follow
 # the same order as the bar plots.
 if (params$assembly_sort_order == "identity" && has_per_asm) {
-  # Mirrors comparison.py:build_assembly_result() so the R ordering matches
-  # the Python ordering used for FOFN-adjacent pairwise jobs:
-  #   sum(seq_identity_vs_ref * best_ref_union_bp) / sum(length)
-  # In protein mode best_ref_union_bp is coding-exon bp, so that ratio
-  # collapses to gene density; fall back to mean seq identity to match the
-  # Python None-handling in cli.py.
-  ident_sort <- all_summary_df %>%
-    filter(classification == "chrom_assigned", !is.na(seq_identity_vs_ref)) %>%
-    group_by(assembly) %>%
-    summarise(
-      weighted_ident = if (params$synteny_mode == "protein") {
-        mean(seq_identity_vs_ref, na.rm = TRUE)
-      } else {
-        sum(seq_identity_vs_ref *
-              ifelse(is.na(best_ref_union_bp), 0,
-                     as.numeric(best_ref_union_bp)),
-            na.rm = TRUE) /
-          sum(as.numeric(length), na.rm = TRUE)
-      },
-      .groups = "drop"
-    ) %>%
-    arrange(desc(weighted_ident))
+  # Same key as the Python sort in cli.py (FOFN-adjacent pairwise jobs):
+  # comparison_summary.tsv's ref_coverage_identity (identity-weighted
+  # reference coverage; missing chromosomes count 0), or mean_identity where
+  # it is empty (protein mode).  Assemblies with neither go last.
+  ident_sort <- comp_df %>%
+    transmute(assembly,
+              sort_key = coalesce(as.numeric(ref_coverage_identity),
+                                  as.numeric(mean_identity))) %>%
+    filter(!is.na(sort_key)) %>%
+    arrange(desc(sort_key))
   asm_names <- c(intersect(ident_sort$assembly, asm_names),
                  setdiff(asm_names, ident_sort$assembly))
   asm_colors <- setNames(rep_len(asm_pal, n_asm), asm_names)
@@ -3451,9 +3440,9 @@ cat("## Weighted Identity\n\n")
 ```{r quality_weighted_identity_plot, eval=(has_any_chrom && has_per_asm && exists("has_weighted_ident") && has_weighted_ident), fig.width=10, fig.height=ridge_h}
 # Per-contig aligned-bp-weighted identity:
 #   seq_identity_vs_ref * (best_ref_union_bp / length)
-# Per-contig analog of the assembly-level weighted_identity used for sort
-# ordering; the bp-weighted mean across an assembly's chrom_assigned contigs
-# matches `weighted_identity` in comparison_summary.tsv.
+# Per-contig analog of the assembly-level weighted_identity; the bp-weighted
+# mean across an assembly's chrom_assigned contigs matches `weighted_identity`
+# in comparison_summary.tsv.
 wident_df <- chrom_df %>%
   filter(!is.na(seq_identity_vs_ref),
          !is.na(best_ref_union_bp), !is.na(length), length > 0) %>%

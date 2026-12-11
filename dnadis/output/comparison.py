@@ -15,7 +15,7 @@ from typing import Dict, List, Optional, Tuple
 from dnadis.analysis.copy_number import copy_groups as _copy_groups
 from dnadis.analysis.copy_number import n_collapsed_copies as _n_collapsed_copies
 from dnadis.utils.logging_config import get_logger
-from dnadis.utils.reference_utils import is_nuclear_chromosome
+from dnadis.utils.reference_utils import is_nuclear_chromosome, is_sex_chromosome
 from dnadis.models import (
     AssemblyResult,
     ChromRefSummary,
@@ -250,6 +250,8 @@ def build_assembly_result(
     #   sum(seq_identity_vs_ref * best_ref_union_bp) / sum(contig_len)
     # Unmapped query bp contribute 0, so the metric reflects both alignment
     # breadth and identity rather than identity within aligned regions only.
+    # It describes the chrom_assigned contigs only (missing chromosomes do not
+    # lower it), so the comparison sorts by ref_coverage_identity instead.
     #
     # Only defined in nucleotide mode.  In protein mode, best_ref_union_bp is
     # the bp under protein hits (coding exons), so best_bp/contig_len collapses
@@ -386,6 +388,50 @@ def build_assembly_result(
             n_collapsed=_n_collapsed_copies(contigs_for_ref) if contigs_for_ref else 0,
         )
 
+    # Identity-weighted reference coverage, the comparison sort key:
+    #   sum over nuclear ref chromosomes of ref_len * best copy's score
+    #   / sum(nuclear ref_len)
+    # where a copy's score is min(1, summed ref_coverage of its pieces) times
+    # their coverage-weighted identity (copies by ref_copy, copy_groups(): the
+    # pieces of one copy tile the reference, different copies overlap on it,
+    # so a second copy adds nothing).  A missing chromosome counts 0, so an
+    # assembly with only a few chromosome-length contigs ranks below one that
+    # represents the whole reference, however well those few align
+    # (weighted_identity divides by the chrom_assigned contigs' own length and
+    # cannot see what is missing).  A sex chromosome with no contig is left
+    # out when the assembly holds another sex chromosome, since an assembly of
+    # the other sex cannot hold it.  None in protein
+    # mode, like weighted_identity: the sort falls back to mean_identity there.
+    ref_coverage_identity: Optional[float] = None
+    if synteny_mode != "protein":
+        chrom_scores: Dict[str, Tuple[int, float]] = {}
+        for ref_id, ref_len in ref_lengths_norm.items():
+            if not is_nuclear_chromosome(ref_id) or ref_len <= 0:
+                continue
+            best = 0.0
+            for members in _copy_groups(ref_groups.get(ref_id, [])).values():
+                covs = [(c.ref_coverage, c.seq_identity_vs_ref) for c in members
+                        if c.ref_coverage and c.seq_identity_vs_ref is not None]
+                cov_sum = sum(cv for cv, _ in covs)
+                if cov_sum > 0:
+                    ident = sum(cv * i for cv, i in covs) / cov_sum
+                    best = max(best, min(1.0, cov_sum) * ident)
+            chrom_scores[ref_id] = (ref_len, best)
+        # An absent sex chromosome is left out only when the assembly holds
+        # another one (X without Y: an XX individual); with none at all, every
+        # sex chromosome counts 0 like an autosome, so failing to assemble X
+        # does not raise the score.
+        has_sex_chrom = any(score > 0 for rid, (_, score) in chrom_scores.items()
+                            if is_sex_chromosome(rid))
+        rci_num = 0.0
+        rci_den = 0
+        for ref_id, (ref_len, best) in chrom_scores.items():
+            if best == 0.0 and has_sex_chrom and is_sex_chromosome(ref_id):
+                continue
+            rci_num += ref_len * best
+            rci_den += ref_len
+        ref_coverage_identity = rci_num / rci_den if rci_den > 0 else None
+
     return AssemblyResult(
         assembly_name=assembly_name,
         assembly_path=assembly_path,
@@ -406,6 +452,7 @@ def build_assembly_result(
         n_chimeric=n_chimeric,
         mean_identity=mean_identity,
         weighted_identity=weighted_identity,
+        ref_coverage_identity=ref_coverage_identity,
         mean_collinearity=mean_collinearity,
         mean_gc_deviation=mean_gc_deviation,
         n_cobionts=n_cobionts,
@@ -494,6 +541,7 @@ def write_comparison_summary_tsv(
         "n_chimeric",
         "mean_identity",
         "weighted_identity",
+        "ref_coverage_identity",
         "mean_collinearity",
         "mean_gc_deviation",
         "n_cobionts",
@@ -599,6 +647,7 @@ def write_comparison_summary_tsv(
                 str(r.n_chimeric),
                 _fmt(r.mean_identity),
                 _fmt(r.weighted_identity),
+                _fmt(r.ref_coverage_identity),
                 _fmt(r.mean_collinearity),
                 _fmt(r.mean_gc_deviation),
                 str(r.n_cobionts),

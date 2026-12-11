@@ -811,12 +811,19 @@ class AssemblyResult:
 
     # Quality (chrom_assigned contigs)
     mean_identity: Optional[float]
-    # Aligned-bp-weighted identity used for sort ordering:
+    # Aligned-bp-weighted identity of the chrom_assigned contigs:
     #   sum(seq_identity_vs_ref * best_ref_union_bp) / sum(contig_len)
     # Unmapped query bp contribute 0 to the numerator.  None in protein mode,
     # where best_ref_union_bp is coding-exon bp and the ratio collapses to gene
-    # density rather than alignment quality; the sort falls back to mean_identity.
+    # density rather than alignment quality.
     weighted_identity: Optional[float]
+    # Identity-weighted reference coverage, the --assembly-sort-order identity
+    # key: per nuclear reference chromosome, the best copy's min(1, summed
+    # ref_coverage of its pieces) x their coverage-weighted identity, averaged
+    # over chromosomes weighted by length (missing chromosomes count 0; a sex
+    # chromosome with no contig is left out when the assembly holds another).  None in protein mode; the sort
+    # falls back to mean_identity.
+    ref_coverage_identity: Optional[float]
     mean_collinearity: Optional[float]
     mean_gc_deviation: Optional[float]
 
