@@ -371,19 +371,49 @@ class TestBuildAssemblyResult:
         assert full.ref_coverage_identity > sparse.ref_coverage_identity
         assert sparse.weighted_identity > full.weighted_identity
 
-    def test_ref_coverage_identity_caps_extra_copies(self, tmp_path):
-        """Two copies of a chromosome cover at most all of it; identity is
-        their ref_coverage-weighted mean.  Organelles are not chromosomes."""
+    def test_ref_coverage_identity_takes_best_copy(self, tmp_path):
+        """Copies of a chromosome overlap on the reference, so a second copy
+        adds nothing; pieces of one copy tile it and add up (capped at 1).
+        Organelles are not chromosomes."""
+        def asm(name, specs):
+            clfs = []
+            for i, (copy, cov, ident) in enumerate(specs):
+                c = _make_classification(f"{name}{i}", "chrom_assigned",
+                                         50_000_000, "chr1",
+                                         ref_coverage=cov, seq_identity=ident)
+                c.ref_copy = copy
+                clfs.append(c)
+            return _make_assembly_result(
+                name=name, tmp_path=tmp_path, classifications=clfs,
+                ref_lengths_norm={"chr1": 100_000_000, "chrC": 150_000})
+
+        single = asm("single", [(1, 0.55, 0.99)])
+        dup = asm("dup", [(1, 0.55, 0.99), (2, 0.55, 0.99)])
+        assert dup.ref_coverage_identity == pytest.approx(0.5445)
+        assert dup.ref_coverage_identity == pytest.approx(single.ref_coverage_identity)
+        # better copy wins: 0.8 x 0.97 over 0.55 x 0.99
+        assert asm("two", [(1, 0.55, 0.99), (2, 0.8, 0.97)]
+                   ).ref_coverage_identity == pytest.approx(0.776)
+        # pieces of one copy: min(1, 0.6 + 0.5) x (0.6*0.99 + 0.5*0.97) / 1.1
+        assert asm("pieces", [(1, 0.6, 0.99), (1, 0.5, 0.97)]
+                   ).ref_coverage_identity == pytest.approx(1.079 / 1.1)
+
+    def test_ref_coverage_identity_skips_absent_sex_chromosome(self, tmp_path):
+        """A sex chromosome the assembly has no contig on leaves the
+        denominator (an assembly of the other sex cannot hold it); a missing
+        autosome still counts 0."""
+        refs = {"chr1": 100_000_000, "chr2": 100_000_000,
+                "chrX": 100_000_000, "chrY": 50_000_000}
         r = _make_assembly_result(
-            tmp_path=tmp_path,
-            ref_lengths_norm={"chr1": 100_000_000, "chrC": 150_000},
+            tmp_path=tmp_path, ref_lengths_norm=refs,
             classifications=[
                 _make_classification("a", "chrom_assigned", 100_000_000, "chr1",
-                                     ref_coverage=0.8, seq_identity=0.99),
-                _make_classification("b", "chrom_assigned", 100_000_000, "chr1",
-                                     ref_coverage=0.8, seq_identity=0.97),
+                                     ref_coverage=0.9, seq_identity=0.99),
+                _make_classification("x", "chrom_assigned", 100_000_000, "chrX",
+                                     ref_coverage=0.9, seq_identity=0.99),
             ])
-        assert r.ref_coverage_identity == pytest.approx(0.98)
+        # chr1 + chrX scored, chr2 counts 0, chrY left out: 2 x 0.891 / 3
+        assert r.ref_coverage_identity == pytest.approx(0.594)
 
     def test_no_chrom_assigned(self, tmp_path):
         """Assembly with no chrom_assigned contigs."""

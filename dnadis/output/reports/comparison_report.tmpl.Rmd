@@ -113,7 +113,8 @@ contig_sg_group <- function(assigned_subgenome, assigned_ref_id) {
 comp_df <- read_dnadis_tsv(params$comparison_tsv)
 compl_df <- read_dnadis_tsv(params$completeness_tsv)
 require_columns(comp_df, c("n_chr_t2t", "n_chr_gapped", "n_chr_split", "n_chr_multi_copy",
-                           "n_chromosome_scale", "contig_n50", "n_gaps"),
+                           "n_chromosome_scale", "contig_n50", "n_gaps",
+                           "mean_identity", "ref_coverage_identity"),
                 "comparison_summary.tsv")
 require_columns(ref_lengths, c("has_5p_telomere", "has_3p_telomere"), "ref_lengths.tsv")
 require_columns(compl_df, c("n_contigs", "is_chromosome_scale", "has_both_telomeres",

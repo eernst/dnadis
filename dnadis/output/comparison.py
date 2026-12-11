@@ -15,7 +15,7 @@ from typing import Dict, List, Optional, Tuple
 from dnadis.analysis.copy_number import copy_groups as _copy_groups
 from dnadis.analysis.copy_number import n_collapsed_copies as _n_collapsed_copies
 from dnadis.utils.logging_config import get_logger
-from dnadis.utils.reference_utils import is_nuclear_chromosome
+from dnadis.utils.reference_utils import is_nuclear_chromosome, is_sex_chromosome
 from dnadis.models import (
     AssemblyResult,
     ChromRefSummary,
@@ -389,16 +389,18 @@ def build_assembly_result(
         )
 
     # Identity-weighted reference coverage, the comparison sort key:
-    #   sum over nuclear ref chromosomes of
-    #     ref_len * min(1, sum(ref_coverage)) * coverage-weighted identity
+    #   sum over nuclear ref chromosomes of ref_len * best copy's score
     #   / sum(nuclear ref_len)
-    # over each chromosome's chrom_assigned contigs.  A missing chromosome
-    # counts 0, so an assembly with only a few chromosome-length contigs ranks
-    # below one that represents the whole reference, however well those few
-    # align (weighted_identity divides by the chrom_assigned contigs' own
-    # length and cannot see what is missing).  Capped per chromosome so extra
-    # copies do not add to it.  None in protein mode, like weighted_identity:
-    # the sort falls back to mean_identity there.
+    # where a copy's score is min(1, summed ref_coverage of its pieces) times
+    # their coverage-weighted identity (copies by ref_copy, copy_groups(): the
+    # pieces of one copy tile the reference, different copies overlap on it,
+    # so a second copy adds nothing).  A missing chromosome counts 0, so an
+    # assembly with only a few chromosome-length contigs ranks below one that
+    # represents the whole reference, however well those few align
+    # (weighted_identity divides by the chrom_assigned contigs' own length and
+    # cannot see what is missing).  A sex chromosome with no contig is left
+    # out, since an assembly of the other sex cannot hold it.  None in protein
+    # mode, like weighted_identity: the sort falls back to mean_identity there.
     ref_coverage_identity: Optional[float] = None
     if synteny_mode != "protein":
         rci_num = 0.0
@@ -406,14 +408,18 @@ def build_assembly_result(
         for ref_id, ref_len in ref_lengths_norm.items():
             if not is_nuclear_chromosome(ref_id) or ref_len <= 0:
                 continue
+            best = 0.0
+            for members in _copy_groups(ref_groups.get(ref_id, [])).values():
+                covs = [(c.ref_coverage, c.seq_identity_vs_ref) for c in members
+                        if c.ref_coverage and c.seq_identity_vs_ref is not None]
+                cov_sum = sum(cv for cv, _ in covs)
+                if cov_sum > 0:
+                    ident = sum(cv * i for cv, i in covs) / cov_sum
+                    best = max(best, min(1.0, cov_sum) * ident)
+            if best == 0.0 and is_sex_chromosome(ref_id):
+                continue
+            rci_num += ref_len * best
             rci_den += ref_len
-            covs = [(c.ref_coverage, c.seq_identity_vs_ref)
-                    for c in ref_groups.get(ref_id, [])
-                    if c.ref_coverage and c.seq_identity_vs_ref is not None]
-            cov_sum = sum(cv for cv, _ in covs)
-            if cov_sum > 0:
-                ident = sum(cv * i for cv, i in covs) / cov_sum
-                rci_num += ref_len * min(1.0, cov_sum) * ident
         ref_coverage_identity = rci_num / rci_den if rci_den > 0 else None
 
     return AssemblyResult(

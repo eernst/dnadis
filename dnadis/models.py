@@ -818,10 +818,11 @@ class AssemblyResult:
     # density rather than alignment quality.
     weighted_identity: Optional[float]
     # Identity-weighted reference coverage, the --assembly-sort-order identity
-    # key: per nuclear reference chromosome, min(1, summed ref_coverage of its
-    # chrom_assigned contigs) x their coverage-weighted identity, averaged over
-    # chromosomes weighted by length (missing chromosomes count 0).  None in
-    # protein mode; the sort falls back to mean_identity.
+    # key: per nuclear reference chromosome, the best copy's min(1, summed
+    # ref_coverage of its pieces) x their coverage-weighted identity, averaged
+    # over chromosomes weighted by length (missing chromosomes count 0; a sex
+    # chromosome with no contig is left out).  None in protein mode; the sort
+    # falls back to mean_identity.
     ref_coverage_identity: Optional[float]
     mean_collinearity: Optional[float]
     mean_gc_deviation: Optional[float]
