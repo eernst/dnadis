@@ -72,7 +72,7 @@ plots. Most other report sections still describe contigs:
   RagTag location/orientation confidence, and the contigs left on their own
   with the reason: `scaffold_exclusion` (`own_assembly_copy`,
   `out_of_reference_order`, `chimeric_fragment`, `gap_ambiguous`,
-  `no_gap_bracket`) or, without one, rDNA, sister-placed, `extra_copy` and
+  `no_gap_bracket`, `telomere_inward`, `beyond_telomere`) or, without one, rDNA, sister-placed, `extra_copy` and
   RagTag-unplaced contigs.
 - `comparison_summary.tsv` has no scaffolding columns (joined Mb, joins,
   scaffold N50, chromosomes in one scaffold).
