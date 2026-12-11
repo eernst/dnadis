@@ -415,6 +415,30 @@ class TestBuildAssemblyResult:
         # chr1 + chrX scored, chr2 counts 0, chrY left out: 2 x 0.891 / 3
         assert r.ref_coverage_identity == pytest.approx(0.594)
 
+    def test_ref_coverage_identity_counts_sex_chromosomes_when_none_held(self, tmp_path):
+        """Without any sex chromosome the exception does not apply: a missing
+        chrX counts 0, so an assembly lacking it cannot outrank one with a
+        partial chrX."""
+        refs = {"chr1": 100_000_000, "chrX": 100_000_000, "chrY": 50_000_000}
+        no_x = _make_assembly_result(
+            name="no_x", tmp_path=tmp_path, ref_lengths_norm=refs,
+            classifications=[_make_classification(
+                "a", "chrom_assigned", 100_000_000, "chr1",
+                ref_coverage=0.9, seq_identity=1.0)])
+        part_x = _make_assembly_result(
+            name="part_x", tmp_path=tmp_path, ref_lengths_norm=refs,
+            classifications=[
+                _make_classification("a", "chrom_assigned", 100_000_000, "chr1",
+                                     ref_coverage=0.9, seq_identity=1.0),
+                _make_classification("x", "chrom_assigned", 100_000_000, "chrX",
+                                     ref_coverage=0.5, seq_identity=1.0),
+            ])
+        # no_x: 0.9 x 100 / 250 (chrX and chrY count 0)
+        assert no_x.ref_coverage_identity == pytest.approx(0.36)
+        # part_x: (0.9 + 0.5) x 100 / 200 (chrY left out)
+        assert part_x.ref_coverage_identity == pytest.approx(0.7)
+        assert part_x.ref_coverage_identity > no_x.ref_coverage_identity
+
     def test_no_chrom_assigned(self, tmp_path):
         """Assembly with no chrom_assigned contigs."""
         clfs = [

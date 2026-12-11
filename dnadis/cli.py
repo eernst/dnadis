@@ -2563,7 +2563,7 @@ def main():
         "--assembly-sort-order",
         choices=["input", "identity"],
         default="identity",
-        help="Assembly ordering in comparison report: 'identity' (default) sorts by descending identity-weighted reference coverage (per nuclear reference chromosome, the share of it covered by its best copy among the chrom_assigned contigs, capped at 1, times their identity; averaged over chromosomes weighted by length, so missing chromosomes count 0, except a sex chromosome the assembly lacks; in protein mode this metric is undefined and the sort falls back to mean identity); 'input' preserves FOFN/directory order",
+        help="Assembly ordering in comparison report: 'identity' (default) sorts by descending identity-weighted reference coverage (per nuclear reference chromosome, the share of it covered by its best copy among the chrom_assigned contigs, capped at 1, times their identity; averaged over chromosomes weighted by length, so missing chromosomes count 0, except a sex chromosome the assembly lacks while holding another; in protein mode this metric is undefined and the sort falls back to mean identity); 'input' preserves FOFN/directory order",
     )
     common.add_argument("-v", "--verbose", action="store_true", help="Enable verbose (DEBUG level) logging")
     common.add_argument("--quiet", action="store_true", help="Suppress INFO messages (only show warnings and errors)")

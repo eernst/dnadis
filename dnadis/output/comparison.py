@@ -399,12 +399,12 @@ def build_assembly_result(
     # represents the whole reference, however well those few align
     # (weighted_identity divides by the chrom_assigned contigs' own length and
     # cannot see what is missing).  A sex chromosome with no contig is left
-    # out, since an assembly of the other sex cannot hold it.  None in protein
+    # out when the assembly holds another sex chromosome, since an assembly of
+    # the other sex cannot hold it.  None in protein
     # mode, like weighted_identity: the sort falls back to mean_identity there.
     ref_coverage_identity: Optional[float] = None
     if synteny_mode != "protein":
-        rci_num = 0.0
-        rci_den = 0
+        chrom_scores: Dict[str, Tuple[int, float]] = {}
         for ref_id, ref_len in ref_lengths_norm.items():
             if not is_nuclear_chromosome(ref_id) or ref_len <= 0:
                 continue
@@ -416,7 +416,17 @@ def build_assembly_result(
                 if cov_sum > 0:
                     ident = sum(cv * i for cv, i in covs) / cov_sum
                     best = max(best, min(1.0, cov_sum) * ident)
-            if best == 0.0 and is_sex_chromosome(ref_id):
+            chrom_scores[ref_id] = (ref_len, best)
+        # An absent sex chromosome is left out only when the assembly holds
+        # another one (X without Y: an XX individual); with none at all, every
+        # sex chromosome counts 0 like an autosome, so failing to assemble X
+        # does not raise the score.
+        has_sex_chrom = any(score > 0 for rid, (_, score) in chrom_scores.items()
+                            if is_sex_chromosome(rid))
+        rci_num = 0.0
+        rci_den = 0
+        for ref_id, (ref_len, best) in chrom_scores.items():
+            if best == 0.0 and has_sex_chrom and is_sex_chromosome(ref_id):
                 continue
             rci_num += ref_len * best
             rci_den += ref_len
