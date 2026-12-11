@@ -51,21 +51,21 @@ def test_end_component_is_reversed_to_put_its_telomere_outward():
     telo = {"a": T5, "z": T3}
     # Telomeres already outward: 5' end leading at the start, 3' end
     # trailing at the end, or either reversed at the other end.
-    assert _telomere_conflicts([("a", "+"), ("m", "+"), ("z", "+")], telo) == (set(), set())
-    assert _telomere_conflicts([("z", "-"), ("m", "+"), ("a", "-")], telo) == (set(), set())
+    assert _telomere_conflicts([("a", "+"), ("m", "+"), ("z", "+")], telo) == (set(), {})
+    assert _telomere_conflicts([("z", "-"), ("m", "+"), ("a", "-")], telo) == (set(), {})
     # Facing inward at either end: reversed.
-    assert _telomere_conflicts([("a", "-"), ("m", "+"), ("z", "-")], telo) == (set(), {"a", "z"})
-    assert _telomere_conflicts([("m", "+"), ("a", "+")], telo) == (set(), {"a"})
-    assert _telomere_conflicts([("z", "+"), ("m", "-")], telo) == (set(), {"z"})
+    assert _telomere_conflicts([("a", "-"), ("m", "+"), ("z", "-")], telo) == (set(), {"a": True, "z": False})
+    assert _telomere_conflicts([("m", "+"), ("a", "+")], telo) == (set(), {"a": False})
+    assert _telomere_conflicts([("z", "+"), ("m", "-")], telo) == (set(), {"z": True})
 
 
 def test_middle_or_two_telomere_component_is_left_out():
     telo = {"a": T5, "t": BOTH}
-    assert _telomere_conflicts([("m", "+"), ("a", "+"), ("n", "+")], telo) == ({"a"}, set())
-    assert _telomere_conflicts([("t", "+"), ("m", "+")], telo) == ({"t"}, set())
+    assert _telomere_conflicts([("m", "+"), ("a", "+"), ("n", "+")], telo) == ({"a"}, {})
+    assert _telomere_conflicts([("t", "+"), ("m", "+")], telo) == ({"t"}, {})
     # A component on its own is not joined to anything.
-    assert _telomere_conflicts([("t", "+")], telo) == (set(), set())
-    assert _telomere_conflicts([("a", "-")], telo) == (set(), set())
+    assert _telomere_conflicts([("t", "+")], telo) == (set(), {})
+    assert _telomere_conflicts([("a", "-")], telo) == (set(), {})
 
 
 def test_fragment_left_out_first_brings_telomere_component_to_the_end():
@@ -76,19 +76,33 @@ def test_fragment_left_out_first_brings_telomere_component_to_the_end():
     flip, ooo, inward = _guard_layout(
         [("f", "+"), ("a", "-"), ("b", "+")], {"f"}, fps, {"a": T5},
     )
-    assert (flip, ooo, inward) == ({"a"}, {"f": "a"}, set())
+    assert (flip, ooo, inward) == ({"a": True}, {"f": "a"}, set())
 
 
-def test_neighbours_of_a_telomere_component_left_out_are_compared():
+def test_neighbors_of_a_telomere_component_left_out_are_compared():
     """Leaving out a telomere-capped contig between two others makes its
-    neighbours adjacent; a fragment lying within the next one is then left
-    out of reference order."""
-    fps = {"a": (0, 6_000_000), "c": (8_000_000, 20_000_000), "f": (9_000_000, 9_100_000)}
+    neighbors adjacent; a fragment lying within its new neighbor is then
+    left out of reference order."""
+    fps = {"a": (0, 6_000_000), "c": (8_000_000, 20_000_000), "f": (2_000_000, 2_100_000)}
     flip, ooo, inward = _guard_layout(
         [("a", "+"), ("t", "+"), ("f", "+"), ("c", "+")], {"f"}, fps, {"t": T3},
     )
-    assert (flip, ooo, inward) == (set(), {"f": "c"}, {"t"})
+    assert (flip, ooo, inward) == ({}, {"f": "a"}, {"t"})
 
+
+
+def test_fragment_beside_a_telomere_component_left_out_is_compared_again():
+    """A fragment lying within a telomere-capped contig that is then left out
+    for its telomere is compared with its new neighbors, and joined when it
+    lies within neither."""
+    fps = {
+        "x": (0, 4_000_000), "f": (5_000_000, 5_200_000),
+        "t": (4_500_000, 6_000_000), "b": (7_000_000, 20_000_000),
+    }
+    flip, ooo, inward = _guard_layout(
+        [("x", "+"), ("f", "+"), ("t", "+"), ("b", "+")], {"f"}, fps, {"t": T3},
+    )
+    assert (flip, ooo, inward) == ({}, {}, {"t"})
 
 # --- RagTag AGP translation --------------------------------------------------
 
@@ -109,7 +123,7 @@ def test_ragtag_agp_reverses_terminal_piece_and_leaves_out_middle_piece(tmp_path
     seq, lines, unplaced, ooo, inward, flipped = _scaffold_from_ragtag_agp(
         agp, seqs, "chr1A", 5, "chr1A", telomeres={"a": T5, "t": T3},
     )
-    assert (unplaced, ooo, inward, flipped) == ([], {}, {"t"}, {"a"})
+    assert (unplaced, ooo, inward, flipped) == ([], {}, {"t"}, {"a": True})
     assert seq == seqs["a"] + "N" * 5 + seqs["b"] + "N" * 5 + seqs["c"]
     assert [(f[5], f[8]) for f in (l.split("\t") for l in lines) if f[4] == "W"] == [
         ("a", "+"), ("b", "+"), ("c", "+"),
@@ -133,7 +147,7 @@ def test_ragtag_agp_reverses_composite_with_its_telomere(tmp_path):
     seq, lines, _, _, inward, flipped = _scaffold_from_ragtag_agp(
         agp, seqs, "chr1A", 5, "chr1A", composites=composites, telomeres={"a": T5},
     )
-    assert (inward, flipped) == (set(), {"a"})
+    assert (inward, flipped) == (set(), {"a": False})
     assert seq == (seqs["b"] + "N" * 5 + reverse_complement(seqs["a"][60:]) + "N" * 5
                    + seqs["f"] + "N" * 5 + reverse_complement(seqs["a"][:50]))
     assert orientations_from_agp(lines) == {"b": False, "a": True, "f": False}
@@ -248,3 +262,42 @@ def test_t2t_contig_is_unaffected(tmp_path, monkeypatch):
     assert scaffolded == {"chr1A": seqs["b"], "chr1A_f1": reverse_complement(seqs["a"])}
     assert all(c.scaffold_exclusion is None for c in clfs)
 
+
+def test_builtin_scaffold_leaves_out_middle_telomere_piece(tmp_path, monkeypatch):
+    """Without RagTag, a fragment with one telomere that the reference order
+    puts between two pieces is written on its own."""
+    monkeypatch.setattr(scaffolding, "have_exe", lambda exe: False)
+    seqs, clfs, kwargs = _split_chromosome(tmp_path)
+    seqs["m"] = _seq(200, 14)
+    kwargs["query_fasta"].write_text("".join(f">{k}\n{v}\n" for k, v in seqs.items()))
+    clfs.append(_clf("m", "chr1A_f3", "chrom_fragment", telo=T3))
+    kwargs["best_ref"]["m"] = REF
+    kwargs["contig_refs"]["m"] = {REF}
+    kwargs["qr_ref_ranges"][("m", REF)] = (5_000_000, 7_000_000)
+    kwargs["macro_block_rows"].append(_row("m", "+", 0, 200, 5_000_000, 7_000_000))
+    scaffolded, agp, _ = scaffold_chromosomes(
+        contig_orientations={"a": True, "b": False, "m": False},
+        work_dir=tmp_path / "s", **kwargs,
+    )
+    assert scaffolded == {"chr1A": seqs["a"] + "N" * 5 + seqs["b"], "chr1A_f3": seqs["m"]}
+    assert {c.original_name: c.scaffold_exclusion for c in clfs} == {
+        "a": None, "b": None, "m": "telomere_inward",
+    }
+
+
+def test_two_telomere_rdna_contig_is_written_on_its_own(tmp_path, monkeypatch):
+    """An rDNA contig scaffolded with include_rdna that has telomeres at both
+    ends is not joined, and stays in the scaffold set."""
+    monkeypatch.setattr(scaffolding, "have_exe", lambda exe: False)
+    seqs, clfs, kwargs = _split_chromosome(tmp_path)
+    clfs.append(_clf("t", "contig_7", "rDNA", telo=BOTH))
+    kwargs["best_ref"]["t"] = REF
+    kwargs["contig_refs"]["t"] = {REF}
+    kwargs["qr_ref_ranges"][("t", REF)] = (20_000_000, 23_000_000)
+    kwargs["macro_block_rows"].append(_row("t", "+", 0, 300, 20_000_000, 23_000_000))
+    scaffolded, _, _ = scaffold_chromosomes(
+        contig_orientations={"a": True, "b": False, "t": False},
+        work_dir=tmp_path / "s", include_rdna=True, **kwargs,
+    )
+    assert scaffolded == {"chr1A": seqs["a"] + "N" * 5 + seqs["b"], "contig_7": seqs["t"]}
+    assert clfs[-1].scaffold_exclusion == "telomere_inward"
