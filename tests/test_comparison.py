@@ -347,7 +347,43 @@ class TestBuildAssemblyResult:
             synteny_mode="protein",
         )
         assert r.weighted_identity is None
+        assert r.ref_coverage_identity is None
         assert r.mean_identity == pytest.approx(0.99)
+
+    def test_ref_coverage_identity_counts_missing_chromosomes(self, tmp_path):
+        """An assembly with one well-aligned chromosome-length contig must rank
+        below one that covers every chromosome, although its weighted_identity
+        (which sees only its own chrom_assigned contigs) is higher."""
+        refs = {f"chr{i}": 100_000_000 for i in range(1, 5)}
+        sparse = _make_assembly_result(
+            name="sparse", tmp_path=tmp_path, ref_lengths_norm=refs,
+            classifications=[_make_classification(
+                "ctg1", "chrom_assigned", 100_000_000, "chr1",
+                ref_coverage=0.9, seq_identity=0.99)])
+        full = _make_assembly_result(
+            name="full", tmp_path=tmp_path, ref_lengths_norm=refs,
+            classifications=[_make_classification(
+                f"ctg{i}", "chrom_assigned", 100_000_000, f"chr{i}",
+                ref_coverage=0.6, seq_identity=0.98) for i in range(1, 5)])
+        # 0.9 * 0.99 * 100 Mb / 400 Mb; chr2-chr4 count 0
+        assert sparse.ref_coverage_identity == pytest.approx(0.22275)
+        assert full.ref_coverage_identity == pytest.approx(0.588)
+        assert full.ref_coverage_identity > sparse.ref_coverage_identity
+        assert sparse.weighted_identity > full.weighted_identity
+
+    def test_ref_coverage_identity_caps_extra_copies(self, tmp_path):
+        """Two copies of a chromosome cover at most all of it; identity is
+        their ref_coverage-weighted mean.  Organelles are not chromosomes."""
+        r = _make_assembly_result(
+            tmp_path=tmp_path,
+            ref_lengths_norm={"chr1": 100_000_000, "chrC": 150_000},
+            classifications=[
+                _make_classification("a", "chrom_assigned", 100_000_000, "chr1",
+                                     ref_coverage=0.8, seq_identity=0.99),
+                _make_classification("b", "chrom_assigned", 100_000_000, "chr1",
+                                     ref_coverage=0.8, seq_identity=0.97),
+            ])
+        assert r.ref_coverage_identity == pytest.approx(0.98)
 
     def test_no_chrom_assigned(self, tmp_path):
         """Assembly with no chrom_assigned contigs."""
@@ -502,6 +538,7 @@ class TestWriteComparisonSummaryTsv:
         assert header[0] == "assembly"
         assert "n50" in header
         assert "mean_identity" in header
+        assert "ref_coverage_identity" in header
         assert len(lines) == 2  # header + 1 data row
 
     def test_multiple_assemblies(self, tmp_path):

@@ -858,3 +858,15 @@ cat(s$cid, "\\n"); cat(s$qstart, "\\n"); cat(s$qend, "\\n")
     assert lines[6] == ["chr3"]
     assert lines[7] == ["0"]
     assert lines[8] == ["1000"]
+
+
+def test_comparison_sorts_by_ref_coverage_identity():
+    """The identity sort reads comparison_summary.tsv's ref_coverage_identity
+    (the same key as cli.py), falling back to mean_identity, instead of
+    recomputing a chrom_assigned-only identity from the contig summaries."""
+    text = (REPORTS_DIR / "comparison_report.tmpl.Rmd").read_text()
+    start = text.index('if (params$assembly_sort_order == "identity"')
+    block = text[start:text.index("asm_names <- c(intersect(", start)]
+    assert "coalesce(as.numeric(ref_coverage_identity)" in block
+    assert "as.numeric(mean_identity)" in block
+    assert "all_summary_df" not in block

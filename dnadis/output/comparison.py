@@ -250,6 +250,8 @@ def build_assembly_result(
     #   sum(seq_identity_vs_ref * best_ref_union_bp) / sum(contig_len)
     # Unmapped query bp contribute 0, so the metric reflects both alignment
     # breadth and identity rather than identity within aligned regions only.
+    # It describes the chrom_assigned contigs only (missing chromosomes do not
+    # lower it), so the comparison sorts by ref_coverage_identity instead.
     #
     # Only defined in nucleotide mode.  In protein mode, best_ref_union_bp is
     # the bp under protein hits (coding exons), so best_bp/contig_len collapses
@@ -386,6 +388,34 @@ def build_assembly_result(
             n_collapsed=_n_collapsed_copies(contigs_for_ref) if contigs_for_ref else 0,
         )
 
+    # Identity-weighted reference coverage, the comparison sort key:
+    #   sum over nuclear ref chromosomes of
+    #     ref_len * min(1, sum(ref_coverage)) * coverage-weighted identity
+    #   / sum(nuclear ref_len)
+    # over each chromosome's chrom_assigned contigs.  A missing chromosome
+    # counts 0, so an assembly with only a few chromosome-length contigs ranks
+    # below one that represents the whole reference, however well those few
+    # align (weighted_identity divides by the chrom_assigned contigs' own
+    # length and cannot see what is missing).  Capped per chromosome so extra
+    # copies do not add to it.  None in protein mode, like weighted_identity:
+    # the sort falls back to mean_identity there.
+    ref_coverage_identity: Optional[float] = None
+    if synteny_mode != "protein":
+        rci_num = 0.0
+        rci_den = 0
+        for ref_id, ref_len in ref_lengths_norm.items():
+            if not is_nuclear_chromosome(ref_id) or ref_len <= 0:
+                continue
+            rci_den += ref_len
+            covs = [(c.ref_coverage, c.seq_identity_vs_ref)
+                    for c in ref_groups.get(ref_id, [])
+                    if c.ref_coverage and c.seq_identity_vs_ref is not None]
+            cov_sum = sum(cv for cv, _ in covs)
+            if cov_sum > 0:
+                ident = sum(cv * i for cv, i in covs) / cov_sum
+                rci_num += ref_len * min(1.0, cov_sum) * ident
+        ref_coverage_identity = rci_num / rci_den if rci_den > 0 else None
+
     return AssemblyResult(
         assembly_name=assembly_name,
         assembly_path=assembly_path,
@@ -406,6 +436,7 @@ def build_assembly_result(
         n_chimeric=n_chimeric,
         mean_identity=mean_identity,
         weighted_identity=weighted_identity,
+        ref_coverage_identity=ref_coverage_identity,
         mean_collinearity=mean_collinearity,
         mean_gc_deviation=mean_gc_deviation,
         n_cobionts=n_cobionts,
@@ -494,6 +525,7 @@ def write_comparison_summary_tsv(
         "n_chimeric",
         "mean_identity",
         "weighted_identity",
+        "ref_coverage_identity",
         "mean_collinearity",
         "mean_gc_deviation",
         "n_cobionts",
@@ -599,6 +631,7 @@ def write_comparison_summary_tsv(
                 str(r.n_chimeric),
                 _fmt(r.mean_identity),
                 _fmt(r.weighted_identity),
+                _fmt(r.ref_coverage_identity),
                 _fmt(r.mean_collinearity),
                 _fmt(r.mean_gc_deviation),
                 str(r.n_cobionts),
