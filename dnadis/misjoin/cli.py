@@ -159,6 +159,15 @@ def _identify_parser(sub) -> None:
                    help="a clipped read that rejoins the contig collinearly within this many "
                         "bp (an insertion or deletion in the read) runs through; kept below "
                         "--min-side-bp")
+    g.add_argument("--read-partner-max-ref-dist", type=int, default=d.read_partner_max_ref_dist,
+                   help="a junction without uniquely placed reads (sequence shared by two "
+                        "contigs) is kept when its reads at any MAPQ run through it and another "
+                        "contig's junction, the same join or its reciprocal product with "
+                        "junction positions within this distance on the reference, is kept by "
+                        "its own reads")
+    g.add_argument("--no-read-partners", dest="read_partners", action="store_false",
+                   help="do not take read verdicts from the same join or its reciprocal "
+                        "product on other contigs")
     p.add_argument("-v", "--verbose", action="store_true")
 
 
@@ -236,6 +245,7 @@ def run_identify(args) -> int:
         telomere_window=args.telomere_window,
         min_genotype_carriers=args.min_genotype_carriers, max_insert_bp=args.max_insert_bp,
         min_side_density=args.min_side_density, ref_span_gate=args.ref_span_gate,
+        read_partners=args.read_partners, read_partner_max_ref_dist=args.read_partner_max_ref_dist,
     )
     params.sisters.min_chrom_frac = args.min_chrom_frac
     params.sisters.flank = args.flank

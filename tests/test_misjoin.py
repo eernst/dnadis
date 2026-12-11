@@ -22,6 +22,8 @@ from dnadis.misjoin.junctions import (
     find_junctions,
     find_partners,
     read_macro_blocks,
+    join_match,
+    matching_joins,
 )
 
 MB_COLS = [
@@ -1811,3 +1813,318 @@ def test_ungrouped_unit_of_a_grouped_assembly(tmp_path):
     assert not u.covers("one", sides, 0.5)
     units = idf._sister_units("asm", _junction(), {"grp": s}, {}, sis.SisterParams())
     assert [u.unit for u in units] == ["grp"]
+
+
+# ---------------------------------------------------------------------------
+# Read verdicts from a junction joining the same sides
+# ---------------------------------------------------------------------------
+def _join(contig, left, right, length=400_000):
+    """One junction on *contig*: (ref, strand, ref_start, ref_end) per side,
+    each side 200 kb along the contig."""
+    blocks = [blk(contig, left[0], left[1], 0, 200_000, left[2], left[3], length=length),
+              blk(contig, right[0], right[1], 200_000, 400_000, right[2], right[3], length=length)]
+    (j,) = find_junctions({contig: blocks})
+    return j
+
+
+def test_join_match_same_join_and_reciprocal_product():
+    # chr1A up to 1.2 Mb joined to chr2A from 5.0 Mb on
+    a = _join("a", ("chr1A", "+", 1_000_000, 1_200_000), ("chr2A", "+", 5_000_000, 5_200_000))
+    # the same join a few kb apart on the reference
+    b = _join("b", ("chr1A", "+", 1_000_000, 1_203_000), ("chr2A", "+", 5_002_000, 5_200_000))
+    assert join_match(a, b) == ("same", 3_000)
+    # the same join on a contig in the other orientation: chr2A (-) then chr1A (-)
+    c = _join("c", ("chr2A", "-", 5_000_000, 5_200_000), ("chr1A", "-", 1_000_000, 1_200_000))
+    assert (c.left.ref_pos, c.right.ref_pos) == (5_000_000, 1_200_000)
+    assert join_match(a, c) == ("same", 0)
+    # the other product of the exchange: chr2A up to 5.0 Mb, chr1A from 1.2 Mb on,
+    # in either contig orientation
+    e = _join("e", ("chr2A", "+", 4_800_000, 5_000_000), ("chr1A", "+", 1_200_000, 1_400_000))
+    assert join_match(a, e) == ("reciprocal", 0)
+    e2 = _join("e2", ("chr1A", "-", 1_300_000, 1_500_000), ("chr2A", "-", 4_700_000, 4_900_000))
+    assert join_match(a, e2) == ("reciprocal", 100_000)
+    # one arm of chr1A joined to the other arm of chr2A: another join
+    d = _join("d", ("chr1A", "+", 1_000_000, 1_200_000), ("chr2A", "-", 5_000_000, 5_200_000))
+    assert join_match(a, d) is None and join_match(e, d) is None
+    f = _join("f", ("chr1A", "+", 1_000_000, 1_200_000), ("chr3A", "+", 5_000_000, 5_200_000))
+    assert join_match(a, f) is None
+
+    far = _join("far", ("chr1A", "+", 1_000_000, 1_200_000), ("chr2A", "+", 5_400_000, 5_600_000))
+    assert join_match(a, far) == ("same", 400_000)
+    near = matching_joins([a, b, c, d, e, e2, far], max_ref_dist=200_000)
+    assert near["a:j1"] == [(0, "c:j1", "same"), (0, "e:j1", "reciprocal"),
+                            (3_000, "b:j1", "same"), (100_000, "e2:j1", "reciprocal")]
+    assert "d:j1" not in near and "far:j1" not in near
+
+
+def _jc(contig, call="misjoin", action="break", flags=(), reads=None, ref=(1_000_000, 5_000_000)):
+    j = _join(contig, ("chr1A", "+", ref[0], 1_200_000), ("chr2A", "+", ref[1], 5_200_000))
+    jc = idf.JunctionCall("asm", j, call, action, "high",
+                          [idf.Break(200_000, 200_000, 200_000, "single")])
+    jc.flags = list(flags)
+    jc.reads = [rd.ReadEvidence()] if reads is None else reads
+    return jc
+
+
+SPAN = rd.ReadEvidence(spanning=40)
+
+
+def _borrow(calls, any_mapq, tol=200_000):
+    near = matching_joins([c.junction for c in calls], tol)
+    idf.borrow_partner_reads(calls, near, lambda jc, tiled: any_mapq.get(jc.junction.contig, []),
+                             rd.ReadParams())
+
+
+def test_junction_without_unique_reads_takes_the_verdict_of_the_same_join():
+    # two copies of one join in sequence the haplotypes share (reads at MAPQ 0
+    # only), a third in unique sequence kept by its reads
+    h1, h2 = _jc("h1"), _jc("h2", ref=(1_000_000, 5_001_000))
+    u = _jc("u", action="keep", flags=["reads_span"], reads=[rd.ReadEvidence(spanning=12)])
+    _borrow([h1, h2, u], {"h1": [SPAN], "h2": [SPAN]})
+    for jc in (h1, h2):
+        assert (jc.call, jc.action, jc.confidence) == ("misjoin", "keep", "medium")
+        assert "reads_from_partner" in jc.flags
+        assert jc.read_partner[0] == "u:j1"
+    assert h2.read_partner[1:3] == ("same", 1_000)
+    row = idf.call_rows(h1)[0]
+    assert row["read_partner"] == "u:j1" and "reads_from_partner" in row["flags"]
+    assert "the same join at u:j1" in row["evidence"] and "12 uniquely placed" in row["evidence"]
+    # the lender itself is unchanged
+    assert u.read_partner is None and idf.call_rows(u)[0]["read_partner"] == ""
+
+
+def test_read_verdict_is_not_borrowed_without_reads_through_the_join():
+    u = _jc("u", action="keep", flags=["reads_span"], reads=[rd.ReadEvidence(spanning=12)])
+    # reads at any MAPQ end at the join: the contig's own reads say it is joined wrongly
+    split = _jc("split")
+    # no reads at all
+    empty = _jc("empty")
+    _borrow([split, empty, u], {
+        "split": [rd.ReadEvidence(split_reads=30, split_pos=200_000, split_through=5,
+                                  spanning=5)],
+        "empty": [rd.ReadEvidence()]})
+    for jc in (split, empty):
+        assert jc.action == "break" and "reads_from_partner" not in jc.flags
+        assert jc.read_partner is None
+
+
+@pytest.mark.parametrize("lender_flags,lender_action", [
+    (["reads_mixed"], "review"),        # reads both split and span there
+    ([], "break"),                      # no read verdict of its own
+    (["reads_span", "piled_side"], "keep"),   # a repeat pile, not a placed segment
+    (["reads_from_partner"], "keep"),   # a borrowed verdict is not passed on
+])
+def test_read_verdict_needs_a_lender_kept_by_its_own_reads(lender_flags, lender_action):
+    h = _jc("h")
+    other = _jc("other", action=lender_action, flags=lender_flags)
+    _borrow([h, other], {"h": [SPAN], "other": [SPAN]})
+    assert h.action == "break" and h.read_partner is None
+
+
+def test_read_verdict_is_not_borrowed_by_junctions_with_reads_or_unlike_sides():
+    u = _jc("u", action="keep", flags=["reads_span"], reads=[rd.ReadEvidence(spanning=12)])
+    # its own reads decided
+    confirmed = _jc("confirmed", flags=["reads_split"])
+    mixed = _jc("mixed", action="review", flags=["reads_mixed"])
+    # the same chromosomes joined 400 kb away on the reference
+    far = _jc("far", ref=(1_000_000, 4_600_000))
+    # reads not examined
+    unread = _jc("unread", reads=[])
+    # a scaffold gap: reads do not test the join
+    gap = _jc("gap", action="break", flags=["scaffold_gap"])
+    calls = [confirmed, mixed, far, unread, gap, u]
+    before = [(c.action, list(c.flags)) for c in calls]
+    _borrow(calls, {c.junction.contig: [SPAN] for c in calls})
+    assert [(c.action, c.flags) for c in calls] == before
+    assert far.junction.junction_id not in matching_joins(
+        [c.junction for c in calls], 200_000)
+
+
+def test_junction_takes_the_verdict_of_the_reciprocal_product():
+    # left arms joined in sequence two haplotypes share; the right arms joined
+    # in unique sequence, kept by its reads, 140 kb and 30 kb away on the reference
+    h = _jc("h")
+    j = _join("u", ("chr2A", "+", 4_830_000, 5_030_000), ("chr1A", "+", 1_340_000, 1_540_000))
+    u = idf.JunctionCall("asm", j, "misjoin", "keep", "high",
+                         [idf.Break(200_000, 200_000, 200_000, "single")])
+    u.flags, u.reads = ["reads_span"], [rd.ReadEvidence(spanning=12)]
+    _borrow([h, u], {"h": [SPAN]})
+    assert (h.action, h.confidence, h.read_partner[:3]) == ("keep", "medium",
+                                                            ("u:j1", "reciprocal", 140_000))
+    assert "the reciprocal product at u:j1" in idf.call_rows(h)[0]["evidence"]
+    # a same join is preferred over a closer reciprocal product
+    h = _jc("h")
+    s = _jc("s", action="keep", flags=["reads_span"], reads=[rd.ReadEvidence(spanning=5)],
+            ref=(1_000_000, 5_150_000))
+    _borrow([h, u, s], {"h": [SPAN]})
+    assert h.read_partner[:3] == ("s:j1", "same", 150_000)
+
+
+def _write_mapq_bam(path, reads, contigs):
+    """Indexed BAM of (name, contig, start, cigar tuples, mapq) primary alignments."""
+    pysam = pytest.importorskip("pysam")
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"},
+              "SQ": [{"SN": n, "LN": ln} for n, ln in contigs]}
+    tid = {n: i for i, (n, _) in enumerate(contigs)}
+    with pysam.AlignmentFile(str(path), "wb", header=header) as out:
+        for name, contig, start, cigar, mapq in sorted(reads, key=lambda x: (tid[x[1]], x[2])):
+            a = pysam.AlignedSegment()
+            a.query_name = name
+            a.query_sequence = "A" * sum(n for op, n in cigar if op in (0, 4))
+            a.reference_id = tid[contig]
+            a.reference_start = start
+            a.cigartuples = cigar
+            a.mapping_quality = mapq
+            out.write(a)
+    pysam.index(str(path))
+
+
+def test_identify_takes_read_verdicts_from_the_same_join(tmp_path):
+    pysam = pytest.importorskip("pysam")  # noqa: F841
+    rng = random.Random(11)
+    n = 400_000
+    root = tmp_path / "out"
+    names = ["h1", "h2", "u", "far", "split"]
+    seqs = {c: _rand(n, rng) for c in names}
+    ref = {"h1": (5_000_000, 1_200_000), "h2": (5_001_000, 1_200_000),
+           "far": (5_600_000, 1_200_000), "split": (5_000_000, 1_201_000)}
+    blocks = []
+    for c in names:
+        if c == "u":
+            # the same join on a contig in the other orientation
+            blocks += [blk(c, "chr1A", "-", 0, 200_000, 1_200_000, 1_400_000, length=n),
+                       blk(c, "chr2A", "-", 200_000, n, 4_800_000, 5_000_000, length=n)]
+        else:
+            r2, r1 = ref[c]
+            blocks += [blk(c, "chr2A", "+", 0, 200_000, r2 - 200_000, r2, length=n),
+                       blk(c, "chr1A", "+", 200_000, n, r1, r1 + 200_000, length=n)]
+    _write_assembly(root, "tgt", seqs,
+                    [{"contig": c, "original_name": c, "classification": "chrom_assigned",
+                      "assigned_subgenome": "A", "length": n, "reversed": "no"} for c in names],
+                    blocks)
+    reads = []
+    for c in names:
+        mapq = 60 if c == "u" else 0
+        reads += [(f"{c}.s{k}", c, 185_000 + k * 500, [(0, 30_000)], mapq) for k in range(10)]
+    # at any MAPQ, most reads end at this contig's join
+    reads += [(f"split.c{k}", "split", 180_000 + k * 10, [(0, 20_000 - k * 10), (4, 5_000)], 0)
+              for k in range(20)]
+    bam = tmp_path / "reads.bam"
+    _write_mapq_bam(bam, reads, [(c, n) for c in names])
+
+    inputs = idf.IdentifyInputs(targets={"tgt": sis.AssemblyOutputs("tgt", root / "tgt")},
+                                sisters={}, bams={"tgt": bam})
+    calls = idf.identify(inputs, tmp_path / "work", idf.IdentifyParams(), use_sisters=False)
+    by = {jc.junction.contig: jc for jc in calls["tgt"]}
+    assert by["u"].action == "keep" and "reads_span" in by["u"].flags
+    for c in ("h1", "h2"):
+        assert (by[c].call, by[c].action) == ("reference_only", "keep")
+        assert by[c].read_partner[0] == "u:j1"
+    assert by["far"].action == "review" and by["far"].read_partner is None
+    assert by["split"].action == "review" and by["split"].read_partner is None
+
+    # limited to one contig, the call is the one of the whole run
+    calls = idf.identify(inputs, tmp_path / "work", idf.IdentifyParams(), use_sisters=False,
+                         contigs={"tgt": {"h1"}})
+    by = {jc.junction.contig: jc for jc in calls["tgt"]}
+    assert by["h1"].action == "keep" and by["h1"].read_partner[0] == "u:j1"
+    assert "far" not in by
+
+    params = idf.IdentifyParams(read_partners=False)
+    calls = idf.identify(inputs, tmp_path / "work", params, use_sisters=False)
+    assert all(jc.read_partner is None for jc in calls["tgt"])
+
+
+def _two_edge_jc(contig, action="break", flags=(), reads=None):
+    jc = _jc(contig, call="repeat_misjoin", action=action, flags=flags)
+    jc.breaks, jc.core = idf._edges(195_000, 235_000), ("partner_shared", 195_000, 235_000)
+    jc.reads = reads if reads is not None else [rd.ReadEvidence(), rd.ReadEvidence()]
+    return jc
+
+
+def test_two_edge_junction_borrows_only_without_unique_split_reads():
+    u = _jc("u", action="keep", flags=["reads_span"], reads=[rd.ReadEvidence(spanning=12)])
+    h = _two_edge_jc("h")
+    _borrow([h, u], {"h": [SPAN, SPAN]})
+    assert h.action == "keep" and h.read_partner[0] == "u:j1"
+    # the reads at any MAPQ do not reach across the segment at one edge
+    h = _two_edge_jc("h")
+    _borrow([h, u], {"h": [SPAN, rd.ReadEvidence(spanning=1)]})
+    assert h.action == "break" and h.read_partner is None
+    # uniquely placed reads end at one edge (no read flag: the other edge has
+    # none and too few reads run through it); at any MAPQ more reads run
+    # through and the cluster no longer counts
+    h = _two_edge_jc("h", reads=[rd.ReadEvidence(split_reads=5, split_pos=195_000,
+                                                 split_through=1), rd.ReadEvidence()])
+    _borrow([h, u], {"h": [rd.ReadEvidence(split_reads=5, split_through=20, spanning=20), SPAN]})
+    assert h.action == "break" and h.read_partner is None
+
+
+def test_lender_with_a_split_edge_does_not_lend():
+    # reads_span at one edge, a split cluster that counts at the other
+    u = _two_edge_jc("u", action="keep", flags=["reads_span"], reads=[
+        rd.ReadEvidence(split_reads=6, split_pos=195_000, split_through=0, spanning=4),
+        rd.ReadEvidence(spanning=4)])
+    h = _jc("h")
+    _borrow([h, u], {"h": [SPAN]})
+    assert h.action == "break" and h.read_partner is None
+
+
+def test_telomere_at_the_break_keeps_the_call():
+    u = _jc("u", action="keep", flags=["reads_span"], reads=[rd.ReadEvidence(spanning=12)])
+    h = _jc("h", flags=["interstitial_telomere"])
+    _borrow([h, u], {"h": [SPAN]})
+    assert h.action == "break" and h.read_partner is None
+
+
+def test_join_match_needs_known_strands():
+    a = _join("a", ("chr1A", "+", 1_000_000, 1_200_000), ("chr2A", "+", 5_000_000, 5_200_000))
+    b = _join("b", ("chr1A", ".", 1_000_000, 1_200_000), ("chr2A", "+", 5_000_000, 5_200_000))
+    assert join_match(a, b) is None and join_match(b, a) is None
+
+
+def test_segment_shared_with_a_copy_of_the_same_join_is_tiled():
+    u = _jc("u", action="keep", flags=["reads_span"], reads=[rd.ReadEvidence(spanning=12)])
+    twin = _jc("twin")
+    # reciprocal product: chr2A up to 5.0 Mb, chr1A from 1.2 Mb on
+    j = _join("rec", ("chr2A", "+", 4_800_000, 5_000_000), ("chr1A", "+", 1_200_000, 1_400_000))
+    rec = idf.JunctionCall("asm", j, "misjoin", "break", "high",
+                           [idf.Break(200_000, 200_000, 200_000, "single")])
+    rec.reads = [rd.ReadEvidence()]
+    h, h2 = _two_edge_jc("h"), _two_edge_jc("h")
+    h.partner = h2.partner = "twin:j1"
+    seen = {}
+    near = matching_joins([c.junction for c in (u, twin, rec, h)], 200_000)
+    assert idf.copy_segment(h, near, 3)
+    h.core_copies = 3            # a repeat by its copies in the sisters
+    assert not idf.copy_segment(h, near, 3)
+    h.core_copies, h.partner = None, "rec:j1"   # shared with the other product: a swap
+    assert not idf.copy_segment(h, near, 3)
+    h.partner, h.core = "twin:j1", ("shared", 195_000, 235_000)
+    assert not idf.copy_segment(h, near, 3)
+
+    def evidence(jc, tiled):
+        seen[jc.junction.contig] = tiled
+        return [SPAN, SPAN]
+    idf.borrow_partner_reads([h2, u, twin, rec], near, evidence, rd.ReadParams())
+    assert seen["h"] is True and h2.action == "keep"
+
+
+def test_secondary_alignments_count_when_asked(tmp_path):
+    pysam = pytest.importorskip("pysam")
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "ctg", "LN": 100_000}]}
+    path = tmp_path / "sec.bam"
+    with pysam.AlignmentFile(str(path), "wb", header=header) as out:
+        for k in range(4):
+            a = pysam.AlignedSegment()
+            a.query_name, a.flag = f"r{k}", 256
+            a.query_sequence = "A" * 10_000
+            a.reference_id, a.reference_start = 0, 45_000 + k
+            a.cigartuples, a.mapping_quality = [(0, 10_000)], 0
+            out.write(a)
+    pysam.index(str(path))
+    bam = rd.open_alignments(path)
+    p = rd.ReadParams(min_mapq=0)
+    assert rd.read_evidence(bam, "ctg", 50_000, 50_000, 50_000, 50_000, p).spanning == 0
+    p.secondary = True
+    assert rd.read_evidence(bam, "ctg", 50_000, 50_000, 50_000, 50_000, p).spanning == 4

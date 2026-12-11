@@ -301,3 +301,62 @@ def find_partners(junctions: List[Junction], max_ref_dist: int = 1_000_000) -> D
             if best:
                 out[j.junction_id] = best[1]
     return out
+
+
+def _reach(side: Side, left: bool) -> int:
+    """Where a side's run lies on the reference from its junction position:
+    +1 above it, -1 below it."""
+    return (1 if side.strand == "+" else -1) * (-1 if left else 1)
+
+
+def join_match(a: Junction, b: Junction) -> Optional[Tuple[str, int]]:
+    """How *b* relates to *a* when both join the same two reference
+    chromosomes: ``same`` (the same join: each chromosome's run lies on the
+    same side of its junction position on the reference, whichever way the
+    contigs run) or ``reciprocal`` (the other product of an exchange: each
+    lies on the other side), with the largest reference distance between
+    the junction positions of one chromosome; None otherwise (another join
+    of the two chromosomes, such as one arm of one joined to the other arm
+    of the other).
+    """
+    if any(x.strand not in ("+", "-") for x in (a.left, a.right, b.left, b.right)):
+        return None
+    ra = {a.left.ref_id: (_reach(a.left, True), a.left.ref_pos),
+          a.right.ref_id: (_reach(a.right, False), a.right.ref_pos)}
+    rb = {b.left.ref_id: (_reach(b.left, True), b.left.ref_pos),
+          b.right.ref_id: (_reach(b.right, False), b.right.ref_pos)}
+    if len(ra) != 2 or set(ra) != set(rb):
+        return None
+    same = [ra[r][0] == rb[r][0] for r in ra]
+    if all(same):
+        kind = "same"
+    elif not any(same):
+        kind = "reciprocal"
+    else:
+        return None
+    return kind, max(abs(ra[r][1] - rb[r][1]) for r in ra)
+
+
+def matching_joins(
+    junctions: List[Junction], max_ref_dist: int,
+) -> Dict[str, List[Tuple[int, str, str]]]:
+    """Junctions of other contigs that are the same join or its reciprocal
+    product (``join_match()``), with junction positions at most
+    *max_ref_dist* apart on the reference: {junction_id: [(distance,
+    junction_id, kind), ...]}, closest first."""
+    by_pair: Dict[Tuple[str, str], List[Junction]] = defaultdict(list)
+    for j in junctions:
+        by_pair[tuple(sorted((j.left.ref_id, j.right.ref_id)))].append(j)
+    out: Dict[str, List[Tuple[int, str, str]]] = {}
+    for js in by_pair.values():
+        for j in js:
+            near = []
+            for k in js:
+                if k.contig == j.contig:
+                    continue
+                m = join_match(j, k)
+                if m is not None and m[1] <= max_ref_dist:
+                    near.append((m[1], k.junction_id, m[0]))
+            if near:
+                out[j.junction_id] = sorted(near)
+    return out

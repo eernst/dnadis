@@ -78,6 +78,9 @@ class ReadParams:
     rejoin_max_gap: int = 20_000
     rejoin_min_past: int = 1_000
     rejoin_max_overlap: int = 1_000     # on the read, between joined pieces
+    # count secondary alignments too: reads whose primary alignment is on
+    # another copy of the sequence (``borrow_partner_reads``)
+    secondary: bool = False
 
 
 @dataclass
@@ -302,7 +305,7 @@ def clipped_ends(
     inner = (repeat[0] + p.flank, repeat[1] - p.flank) if repeat else None
     ends: List[Tuple[int, str, str]] = []
     for r in bam.fetch(contig, a, b):
-        if r.is_secondary or r.is_unmapped or r.mapping_quality < p.min_mapq:
+        if (r.is_secondary and not p.secondary) or r.is_unmapped or r.mapping_quality < p.min_mapq:
             continue
         for right, (pos, clip) in zip((False, True), _clip_ends(r)):
             if inner and inner[0] < pos < inner[1]:
@@ -356,7 +359,7 @@ def _through(bam, contig: str, lo: int, hi: int, p: ReadParams) -> List[Tuple[in
     seen = set()
     pad = max(0, p.rejoin_max_gap) + 1
     for r in bam.fetch(contig, max(0, lo - pad), hi + pad):
-        if r.is_secondary or r.is_unmapped or r.mapping_quality < p.min_mapq:
+        if (r.is_secondary and not p.secondary) or r.is_unmapped or r.mapping_quality < p.min_mapq:
             continue
         start, end, n = joined_span(r, p)
         if r.is_supplementary and n < 2:
