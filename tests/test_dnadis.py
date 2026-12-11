@@ -1364,7 +1364,7 @@ def test_builtin_scaffold_ordering():
     }
     orientations = {"ctgA": False, "ctgB": False}
 
-    seq, agp, _ = _builtin_scaffold(
+    seq, agp, *_ = _builtin_scaffold(
         contig_names=["ctgA", "ctgB"],
         sequences=sequences,
         orientations=orientations,
@@ -1396,7 +1396,7 @@ def test_builtin_scaffold_reverse_complement():
     ref_ranges = {("ctgA", "chr1"): (100, 200)}
     orientations = {"ctgA": True}  # Reversed
 
-    seq, agp, _ = _builtin_scaffold(
+    seq, agp, *_ = _builtin_scaffold(
         contig_names=["ctgA"],
         sequences=sequences,
         orientations=orientations,
@@ -3858,7 +3858,7 @@ def test_ragtag_agp_keeps_unplaced_contigs_out_of_the_scaffold(tmp_path):
     )
     seqs = {"ctgA": "AAAA", "up_RagTag": "CCG", "ctgB": "TT", "prev_RagTag": "GG"}
 
-    seq, agp_lines, unplaced, _ = _scaffold_from_ragtag_agp(
+    seq, agp_lines, unplaced, *_ = _scaffold_from_ragtag_agp(
         agp, seqs, "chr1A", 10, "chr1A",
     )
 

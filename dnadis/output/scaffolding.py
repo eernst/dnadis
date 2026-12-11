@@ -782,11 +782,15 @@ def _builtin_scaffold(
     composites: Optional[Dict[str, List[_Part]]] = None,
     fragments: Optional[Set[str]] = None,
     footprints: Optional[Dict[str, Tuple[int, int]]] = None,
-) -> Tuple[str, List[str], Dict[str, str]]:
+    telomeres: Optional[Dict[str, Tuple[bool, bool]]] = None,
+) -> Tuple[str, List[str], Dict[str, str], Set[str], Set[str]]:
     """Built-in scaffolder: sort contigs by reference position midpoint.
 
     Fragments that the order puts beside a contig whose footprint they lie
-    within (``_out_of_order_fragments``) are left out, as with RagTag.
+    within (``_out_of_order_fragments``), and contigs whose telomeres would
+    face into the scaffold (``_telomere_conflicts``), are left out, and a
+    contig at a scaffold end is reversed to put its telomere outward, as
+    with RagTag (``_guard_layout``).
 
     Args:
         contig_names: List of contig names to scaffold.
@@ -800,11 +804,14 @@ def _builtin_scaffold(
             (see ``_place_fragments_in_gaps``), laid out with those fragments.
         fragments: chrom_fragment contigs, which are tested for reference order.
         footprints: Contig -> reference footprint on ``ref_id``.
+        telomeres: Contig -> (5', 3') telomere calls on its input strand.
 
     Returns:
-        Tuple of (scaffolded_sequence, agp_lines, out_of_order), where
-        ``out_of_order`` maps each fragment left out to the neighbour it lies
-        within.
+        Tuple of (scaffolded_sequence, agp_lines, out_of_order,
+        telomere_inward, telomere_reversed), where ``out_of_order`` maps each
+        fragment left out to the neighbour it lies within,
+        ``telomere_inward`` holds the contigs left out for their telomeres
+        and ``telomere_reversed`` those reversed to put a telomere outward.
     """
     # Compute midpoint on reference for sorting
     def ref_midpoint(contig: str) -> float:
@@ -814,19 +821,23 @@ def _builtin_scaffold(
         return float("inf")
 
     order = [c for c in sorted(contig_names, key=ref_midpoint) if sequences.get(c)]
-    out_of_order = _out_of_order_fragments(order, fragments or set(), footprints or {})
+    layout = [(c, "-" if orientations.get(c, False) else "+") for c in order]
+    flip, out_of_order, telomere_inward = _guard_layout(
+        layout, fragments or set(), footprints or {}, telomeres or {},
+    )
     parts: List[_Part] = []
-    for contig in order:
-        if contig in out_of_order:
+    for contig, orient in layout:
+        if contig in out_of_order or contig in telomere_inward:
             continue
         if parts:
             parts.append(_GAP_PART)
-        orient = "-" if orientations.get(contig, False) else "+"
+        if contig in flip:
+            orient = _FLIP[orient]
         parts.append(("W", contig, 1, len(sequences[contig]), orient))
     seq, agp_lines = _render_parts(
         scaffold_name, _expand_composites(parts, composites or {}), sequences, gap_size,
     )
-    return seq, agp_lines, out_of_order
+    return seq, agp_lines, out_of_order, telomere_inward, flip
 
 
 # ---------------------------------------------------------------------------
@@ -928,6 +939,80 @@ def _out_of_order_fragments(
         kept = [c for c in kept if c not in drop]
 
 
+def _telomere_conflicts(
+    layout: List[Tuple[str, str]],
+    telomeres: Dict[str, Tuple[bool, bool]],
+) -> Tuple[Set[str], Set[str]]:
+    """Components of a layout whose telomeres would face into the scaffold.
+
+    ``layout`` lists (component, orientation) in scaffold order;
+    ``telomeres`` gives each component's (5', 3') telomere calls on its input
+    strand.  A component with a telomere at one end belongs at a scaffold
+    end, with the telomere outward.  At either end of the layout with the
+    telomere facing inward, it is reversed; between two other components it
+    cannot be, and is left out, as is a component with telomeres at both
+    ends.  A layout of one component has no conflict.
+
+    Returns:
+        (left_out, reversed): components to leave out of the scaffold, and
+        components to reverse.
+    """
+    left_out: Set[str] = set()
+    flip: Set[str] = set()
+    n = len(layout)
+    if n < 2:
+        return left_out, flip
+    for i, (comp, orient) in enumerate(layout):
+        t5, t3 = telomeres.get(comp, (False, False))
+        if not (t5 or t3):
+            continue
+        if (t5 and t3) or 0 < i < n - 1:
+            left_out.add(comp)
+            continue
+        # The telomere is at the scaffold's left side when the 5' end leads
+        # (forward) or the 3' end does (reversed).
+        telomere_left = (t5 and orient == "+") or (t3 and orient == "-")
+        if telomere_left != (i == 0):
+            flip.add(comp)
+    return left_out, flip
+
+
+def _guard_layout(
+    layout: List[Tuple[str, str]],
+    fragments: Set[str],
+    footprints: Dict[str, Tuple[int, int]],
+    telomeres: Dict[str, Tuple[bool, bool]],
+) -> Tuple[Set[str], Dict[str, str], Set[str]]:
+    """Components to leave out of, and to reverse in, a scaffold layout
+    (RagTag's or the built-in ordering).
+
+    Fragments joined out of reference order (``_out_of_order_fragments``) are
+    left out first, since leaving them out can move a telomere-capped
+    component to a scaffold end; then components whose telomeres would face
+    into the scaffold (``_telomere_conflicts``).  Leaving a component out
+    makes its neighbours adjacent, so both checks are repeated until neither
+    leaves anything out; the components to reverse are those of the final
+    layout.
+
+    Returns:
+        (reversed, out_of_order, telomere_inward): components to reverse,
+        fragments out of reference order -> the neighbour they lie within,
+        and components left out for their telomeres.
+    """
+    kept = list(layout)
+    out_of_order: Dict[str, str] = {}
+    telomere_inward: Set[str] = set()
+    while True:
+        ooo = _out_of_order_fragments([c for c, _ in kept], fragments, footprints)
+        out_of_order.update(ooo)
+        kept = [x for x in kept if x[0] not in ooo]
+        left_out, flip = _telomere_conflicts(kept, telomeres)
+        if not left_out:
+            return flip, out_of_order, telomere_inward
+        telomere_inward |= left_out
+        kept = [x for x in kept if x[0] not in left_out]
+
+
 def _run_ragtag_scaffold(
     ref_chr_fasta: Path,
     contigs_fasta: Path,
@@ -991,7 +1076,8 @@ def _scaffold_from_ragtag_agp(
     composites: Optional[Dict[str, List[_Part]]] = None,
     fragments: Optional[Set[str]] = None,
     footprints: Optional[Dict[str, Tuple[int, int]]] = None,
-) -> Tuple[Optional[str], List[str], List[str], Dict[str, str]]:
+    telomeres: Optional[Dict[str, Tuple[bool, bool]]] = None,
+) -> Tuple[Optional[str], List[str], List[str], Dict[str, str], Set[str], Set[str]]:
     """Build scaffold sequence + dnadis-style AGP lines from RagTag's AGP.
 
     Bypasses RagTag's own FASTA writer (``ragtag_agp2fa.py``), which is
@@ -1021,15 +1107,24 @@ def _scaffold_from_ragtag_agp(
             of the scaffold.
         footprints: Contig -> reference footprint on the group's reference
             (``_footprints``).
+        telomeres: Contig -> (5', 3') telomere calls on its input strand.
+            A contig RagTag placed at a scaffold end with its telomere
+            facing inward is reversed; one placed between two others, or
+            with telomeres at both ends, is left out (``_telomere_conflicts``).
 
     Returns:
-        Tuple of (scaffold_seq, agp_lines, unplaced, out_of_order).
+        Tuple of (scaffold_seq, agp_lines, unplaced, out_of_order,
+        telomere_inward, telomere_reversed).
         - ``scaffold_seq`` is None if no placed components were resolved.
         - ``agp_lines`` are dnadis-style AGP rows for the placed scaffold.
         - ``unplaced`` lists component names that RagTag emitted as their
           own scaffolds (i.e. could not place under ``-u``).
         - ``out_of_order`` maps each fragment left out of the scaffold to
           the neighbour it lies within on the reference.
+        - ``telomere_inward`` holds the components left out because a
+          telomere would face into the scaffold.
+        - ``telomere_reversed`` holds the components reversed to put their
+          telomere at the scaffold end.
     """
     placed_name = f"{ref_seq_key}_RagTag"
     placed: List[_Part] = []
@@ -1051,22 +1146,26 @@ def _scaffold_from_ragtag_agp(
             elif kind in {"N", "U"}:
                 placed.append(_GAP_PART)
 
-    out_of_order = _out_of_order_fragments(
-        [r[1] for r in placed if r[0] == "W"], fragments or set(), footprints or {},
+    flip, out_of_order, telomere_inward = _guard_layout(
+        [(r[1], r[4]) for r in placed if r[0] == "W"],
+        fragments or set(), footprints or {}, telomeres or {},
     )
-    if out_of_order:
-        # _render_parts drops the gaps left at the ends or doubled.
-        placed = [r for r in placed if not (r[0] == "W" and r[1] in out_of_order)]
+    # _render_parts drops the gaps left at the ends or doubled.
+    placed = [
+        (k, c, b, e, _FLIP[o]) if k == "W" and c in flip else (k, c, b, e, o)
+        for (k, c, b, e, o) in placed
+        if not (k == "W" and (c in out_of_order or c in telomere_inward))
+    ]
 
     if not any(r[0] == "W" for r in placed):
-        return None, [], unplaced, out_of_order
+        return None, [], unplaced, out_of_order, telomere_inward, flip
 
     seq, agp_lines = _render_parts(
         scaffold_name, _expand_composites(placed, composites or {}), query_seqs, gap_size,
     )
     if not seq:
-        return None, [], unplaced, out_of_order
-    return seq, agp_lines, unplaced, out_of_order
+        return None, [], unplaced, out_of_order, telomere_inward, flip
+    return seq, agp_lines, unplaced, out_of_order, telomere_inward, flip
 
 
 def _parse_ragtag_confidence(
@@ -1145,6 +1244,10 @@ class _ScaffoldGroupResult:
     # Fragments joined out of reference order (by RagTag or the built-in
     # ordering) -> the neighbour they lie within; emitted on their own.
     out_of_order: Dict[str, str] = field(default_factory=dict)
+    # Components left out because a telomere would face into the scaffold,
+    # and components reversed to put their telomere at the scaffold end.
+    telomere_inward: Set[str] = field(default_factory=set)
+    telomere_reversed: Set[str] = field(default_factory=set)
 
 
 def _scaffold_group(
@@ -1164,6 +1267,7 @@ def _scaffold_group(
     composites: Optional[Dict[str, List[_Part]]] = None,
     fragments: Optional[Set[str]] = None,
     footprints: Optional[Dict[str, Tuple[int, int]]] = None,
+    telomeres: Optional[Dict[str, Tuple[bool, bool]]] = None,
 ) -> _ScaffoldGroupResult:
     """Scaffold a single multi-contig group (RagTag or built-in fallback).
 
@@ -1191,6 +1295,9 @@ def _scaffold_group(
             where RagTag or the built-in ordering places them out of
             reference order.
         footprints: Contig -> reference footprint on ``ref_id``.
+        telomeres: Contig -> (5', 3') telomere calls on its input strand,
+            which can reverse a contig at a scaffold end or leave a contig
+            out of the scaffold (``_telomere_conflicts``).
 
     Returns:
         _ScaffoldGroupResult with scaffold sequence, AGP lines, and confidences.
@@ -1254,9 +1361,11 @@ def _scaffold_group(
             )
 
             if agp_path:
-                scaffold_seq, agp_lines, unplaced, out_of_order = _scaffold_from_ragtag_agp(
+                (scaffold_seq, agp_lines, unplaced, out_of_order,
+                 telomere_inward, telomere_reversed) = _scaffold_from_ragtag_agp(
                     agp_path, query_seqs, scaffold_name, gap_size, ref_seq_key,
                     composites=composites, fragments=fragments, footprints=footprints,
+                    telomeres=telomeres,
                 )
                 conf_path = ragtag_dir / "ragtag.scaffold.confidence.txt"
                 confidences = _parse_ragtag_confidence(conf_path)
@@ -1271,6 +1380,21 @@ def _scaffold_group(
                     # its location confidence is in the log above.
                     for frag in out_of_order:
                         confidences.pop(frag, None)
+                    _log_telomere_layout(
+                        scaffold_name, telomere_inward, telomere_reversed,
+                        telomeres or {}, confidences,
+                    )
+                    result.telomere_inward = telomere_inward
+                    result.telomere_reversed = telomere_reversed
+                    for contig in telomere_inward:
+                        confidences.pop(contig, None)
+                    # RagTag's orientation confidence is the share of aligned
+                    # bp supporting the orientation it chose; a reversed
+                    # contig gets the share supporting the one written.
+                    for contig in telomere_reversed:
+                        if contig in confidences:
+                            g, loc, o = confidences[contig]
+                            confidences[contig] = (g, loc, 1.0 - o)
                     if unplaced:
                         logger.warning(
                             f"{scaffold_name}: RagTag could not place "
@@ -1290,7 +1414,7 @@ def _scaffold_group(
             logger.warning(f"{scaffold_name}: reference sequence not found, falling back")
 
     # Fallback: built-in scaffolder (no RagTag confidences)
-    scaffold_seq, agp_lines, out_of_order = _builtin_scaffold(
+    scaffold_seq, agp_lines, out_of_order, telomere_inward, telomere_reversed = _builtin_scaffold(
         contig_names=contig_names,
         sequences=query_seqs,
         orientations=contig_orientations,
@@ -1301,10 +1425,14 @@ def _scaffold_group(
         composites=composites,
         fragments=fragments,
         footprints=footprints,
+        telomeres=telomeres,
     )
     if scaffold_seq:
         _log_out_of_order(scaffold_name, out_of_order, footprints or {})
+        _log_telomere_layout(scaffold_name, telomere_inward, telomere_reversed, telomeres or {})
         result.out_of_order = out_of_order
+        result.telomere_inward = telomere_inward
+        result.telomere_reversed = telomere_reversed
         result.scaffold_seq = scaffold_seq
         result.agp_lines = agp_lines
     return result
@@ -1327,6 +1455,38 @@ def _log_out_of_order(
             f"{fs + 1:,}-{fe:,}) beside {neighbour} (reference "
             f"{ns + 1:,}-{ne:,}): out of reference order"
             + (f", RagTag location confidence {loc:.3f}" if loc is not None else "")
+        )
+
+
+def _telomere_ends(telo: Tuple[bool, bool]) -> str:
+    """Which ends of a contig carry a telomere call, for log messages."""
+    return {(True, True): "5' and 3' ends", (True, False): "5' end",
+            (False, True): "3' end"}.get(telo, "no end")
+
+
+def _log_telomere_layout(
+    scaffold_name: str,
+    telomere_inward: Set[str],
+    telomere_reversed: Set[str],
+    telomeres: Dict[str, Tuple[bool, bool]],
+    confidences: Optional[Dict[str, Tuple[float, float, float]]] = None,
+) -> None:
+    """Log each contig left out of, or reversed in, a scaffold for its
+    telomeres; with RagTag, the orientation confidence it gave the
+    orientation it chose."""
+    for contig in sorted(telomere_inward):
+        logger.info(
+            f"{scaffold_name}: not joining {contig} (telomere at its "
+            f"{_telomere_ends(telomeres.get(contig, (False, False)))}): "
+            f"the join would put a telomere inside the scaffold"
+        )
+    for contig in sorted(telomere_reversed):
+        o = (confidences or {}).get(contig, (None, None, None))[2]
+        logger.info(
+            f"{scaffold_name}: reversing {contig} to put the telomere at its "
+            f"{_telomere_ends(telomeres.get(contig, (False, False)))} at the "
+            f"scaffold end"
+            + (f" (RagTag orientation confidence {o:.3f})" if o is not None else "")
         )
 
 
@@ -1367,6 +1527,11 @@ def scaffold_chromosomes(
       contig it was placed beside) is left out of the scaffold
       (``_out_of_order_fragments``; ``scaffold_exclusion`` =
       ``out_of_reference_order``)
+    - Keeps telomeres at scaffold ends: a contig with telomeres at both ends
+      is not joined, a contig with a telomere at one end that the layout
+      puts at a scaffold end with the telomere facing inward is reversed,
+      and one it puts between two others is left out of the scaffold
+      (``_telomere_conflicts``; ``scaffold_exclusion`` = ``telomere_inward``)
 
     Chromosome contigs not placed in any scaffold are emitted on their own,
     so the scaffold set holds every chrom_assigned/chrom_fragment contig.
@@ -1444,6 +1609,14 @@ def scaffold_chromosomes(
 
     # Build classification lookup
     clf_lookup = {clf.original_name: clf for clf in classifications}
+    # (5', 3') telomere calls on each contig's input strand
+    telomeres = {
+        clf.original_name: (bool(clf.has_5p_telomere), bool(clf.has_3p_telomere))
+        for clf in classifications
+        if clf.has_5p_telomere or clf.has_3p_telomere
+    }
+    # Contigs left out of joins for their telomeres; emitted on their own.
+    telomere_inward: Set[str] = set()
 
     # Check RagTag availability once
     have_ragtag = have_exe("ragtag.py")
@@ -1590,6 +1763,23 @@ def scaffold_chromosomes(
 
             continue  # T2T + copies emitted; skip multi-contig scaffolding
 
+        # A contig with telomeres at both ends that is not a T2T copy (a
+        # piece of a split or fission copy, a fragment) is not joined either:
+        # any join would put one of its telomeres inside the scaffold.
+        if len(contig_names) > 1:
+            capped = [c for c in contig_names if telomeres.get(c) == (True, True)]
+            if capped:
+                for contig in capped:
+                    clf_lookup[contig].scaffold_exclusion = "telomere_inward"
+                telomere_inward.update(capped)
+                logger.info(
+                    f"{scaffold_name}: not joining {len(capped)} contig(s) with "
+                    f"telomeres at both ends: {', '.join(capped)}"
+                )
+                contig_names = [c for c in contig_names if c not in capped]
+                if not contig_names:
+                    continue
+
         # Single-contig group: emit trivial AGP without invoking RagTag.
         # Uses clf.new_name to preserve fragment/copy suffixes (e.g. chr14A_f1)
         # so that pairwise FASTA headers match contig_summary names.
@@ -1614,6 +1804,9 @@ def scaffold_chromosomes(
             clf_lookup[contig].scaffold_exclusion = "out_of_reference_order"
             nb = clf_lookup.get(neighbour)
             out_of_order[contig] = nb.new_name if nb and nb.new_name else neighbour
+        for contig in result.telomere_inward:
+            clf_lookup[contig].scaffold_exclusion = "telomere_inward"
+        telomere_inward.update(result.telomere_inward)
         all_confidences.update(result.confidences)
         if not result.scaffold_seq:
             return
@@ -1641,6 +1834,7 @@ def scaffold_chromosomes(
                 if clf_lookup.get(c) and clf_lookup[c].classification == "chrom_fragment"
             },
             footprints=_footprints(contig_names, ref_id, ref_blocks),
+            telomeres={c: telomeres[c] for c in contig_names if c in telomeres},
         )
 
     # ---- Second pass: scaffold multi-contig groups (possibly in parallel) ----
@@ -1711,16 +1905,19 @@ def scaffold_chromosomes(
     # Every chromosome contig belongs in the scaffold set.  Contigs not placed
     # above (fragments beside a T2T copy that fit no single input gap, extra
     # copies, fragments that copy own-chromosome sequence, fragments joined
-    # out of reference order, fragments without a reference, no_join
-    # contigs, groups that produced no scaffold) are
-    # emitted on their own under their contig names, like contigs RagTag
-    # could not place.
+    # out of reference order, contigs left out for their telomeres,
+    # fragments without a reference, no_join contigs, groups that produced
+    # no scaffold) are emitted on their own under their contig names, like
+    # contigs RagTag could not place.  Contigs left out for their telomeres
+    # are emitted whatever their class (rDNA contigs scaffolded with
+    # include_rdna), as contigs RagTag could not place are.
     placed = {
         fields[5] for fields in (line.split("\t") for line in all_agp)
         if len(fields) > 5 and fields[4] == "W"
     }
     for clf in classifications:
-        if clf.classification not in ("chrom_assigned", "chrom_fragment"):
+        if (clf.classification not in ("chrom_assigned", "chrom_fragment")
+                and clf.original_name not in telomere_inward):
             continue
         if clf.original_name in placed:
             continue
@@ -1736,6 +1933,8 @@ def scaffold_chromosomes(
                 if clf.original_name in own_copies
                 else f"within {out_of_order[clf.original_name]} on the reference, not joined:"
                 if clf.original_name in out_of_order
+                else "telomere would face into the scaffold, not joined:"
+                if clf.original_name in telomere_inward
                 else "unplaced"
             ),
             composites=composites, gap_size=gap_size,
