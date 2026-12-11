@@ -310,7 +310,7 @@ class ContigClassification:
     copy_verdict: Optional[str] = None
     # Why scaffolding kept this contig out of joins (own_assembly_copy,
     # chimeric_fragment, gap_ambiguous, no_gap_bracket,
-    # out_of_reference_order); None otherwise
+    # out_of_reference_order, telomere_inward); None otherwise
     scaffold_exclusion: Optional[str] = None
     # Sister-assembly anchoring (multi-assembly second pass; None when not a candidate)
     sister_decision: Optional[str] = None  # assigned, reassigned, confirmed, conflict_keep_ref, no_call_*, no_vote
