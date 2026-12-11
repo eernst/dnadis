@@ -716,6 +716,20 @@ show(merge_collinear_blocks(copy, 50e3))
                                           ["105000", "110000", "5000000", "5005000"]]
 
 
+def test_comparison_ribbons_use_block_extent_in_protein_mode():
+    """Both ribbon_runs() calls of the comparison report pass aligned = FALSE
+    when params$synteny_mode is "protein" (union_bp is coding-exon bp there),
+    the value --synteny-mode gives it."""
+    text = (REPORTS_DIR / "comparison_report.tmpl.Rmd").read_text()
+    assert re.search(r'^\s+synteny_mode: "__SYNTENY_MODE__"$', text, re.M)
+    assert 'ribbon_aligned <- params$synteny_mode != "protein"' in text
+    calls = re.findall(r"ribbon_runs,[^)]*\)", text)
+    assert len(calls) == 2
+    assert all("aligned = ribbon_aligned" in c for c in calls)
+    cli = (REPORTS_DIR.parents[1] / "cli.py").read_text()
+    assert re.search(r'"--synteny-mode",\s*choices=\["protein", "nucleotide"\]', cli)
+
+
 @pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
 def test_ribbon_runs_keep_dense_runs_of_short_blocks():
     """Ribbons are drawn for merged runs with at least min_bp aligned at a
@@ -739,9 +753,12 @@ cat(r$ref_id, "\\n"); cat(sprintf("%.0f", c(r$qstart, r$qend, r$union_bp)), "\\n
 cat(r$n_blocks, "\\n")
 # Protein mode: union_bp is exon bp (a tenth of each block here) and is not
 # read; block extents keep the run of 30 kb blocks and a 60 kb chain, not
-# the scattered hits or the lone block.
+# the scattered hits, the lone block or six 30 kb chains stacked on one
+# 40 kb stretch (covered once: 40 kb).
 big <- blk("r4", 5e6, 5.06e6, 0, 60e3)
-pm <- rbind(dense, lone, sparse, big)
+q <- 6e6 + c(0, 2e3, 4e3, 6e3, 8e3, 10e3)
+stack <- blk("r5", q, q + 30e3, (0:5) * 35e3, (0:5) * 35e3 + 30e3)
+pm <- rbind(dense, lone, sparse, big, stack)
 pm$union_bp <- pm$union_bp / 10
 r <- ribbon_runs(pm, max_gap_bp = 200e3, min_bp = 50e3, aligned = FALSE)
 cat(r$ref_id, "\\n"); cat(sprintf("%.0f", c(r$union_bp, r$block_bp)), "\\n")
@@ -753,7 +770,7 @@ cat(r$ref_id, "\\n"); cat(sprintf("%.0f", c(r$union_bp, r$block_bp)), "\\n")
     assert lines[0] == ["r1"]
     assert lines[1] == ["0", "110000", "90000"]
     assert lines[2] == ["3"]
-    assert lines[3] == ["r1", "r4"]
+    assert lines[3] == ["r1", "r4"]  # not r5: 40 kb covered, not 180 kb
     assert lines[4] == ["9000", "6000", "90000", "60000"]
 
 

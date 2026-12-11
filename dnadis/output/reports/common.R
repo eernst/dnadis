@@ -663,10 +663,11 @@ hide_strong_supports <- function(labels, kinds) {
 # continues no open run starts one beside them (a repeat copy or duplicated
 # stretch elsewhere on the reference), leaving them open.  Coordinates
 # become the run's extent, union_bp the sum and identity the union_bp-weighted
-# mean, n_blocks the number of blocks, block_bp (when present) the sum;
-# other columns come from the run's first block.  A run of several blocks gets q_anchors and r_anchors (list
-# columns): the query and reference positions of its blocks' ends, which
-# top_range() maps positions through.
+# mean, n_blocks the number of blocks; when df has a block_bp column, it
+# becomes the query bp the run's blocks cover (overlaps counted once).  Other
+# columns come from the run's first block.  A run of several blocks gets
+# q_anchors and r_anchors (list columns): the query and reference positions
+# of its blocks' ends, which top_range() maps positions through.
 merge_collinear_blocks <- function(df, max_gap_bp, min_break_bp = 0) {
   if (is.null(df) || nrow(df) < 2) return(df)
   df <- df[order(df$contig, df$qstart, df$qend), , drop = FALSE]
@@ -728,8 +729,17 @@ merge_collinear_blocks <- function(df, max_gap_bp, min_break_bp = 0) {
   out$ref_start <- as.vector(tapply(rs, run, min))
   out$ref_end <- as.vector(tapply(re, run, max))
   out$union_bp <- as.vector(tapply(bp, run, sum, na.rm = TRUE))
+  members <- split(seq_len(n), run)
   if ("block_bp" %in% names(df))
-    out$block_bp <- as.vector(tapply(as.numeric(df$block_bp), run, sum))
+    out$block_bp <- vapply(members, function(ix) {
+      # Blocks are in query start order; overlapping ones are merged.
+      covered <- 0; cs <- qs[ix[1]]; ce <- qe[ix[1]]
+      for (j in ix[-1]) {
+        if (qs[j] <= ce) { ce <- max(ce, qe[j]); next }
+        covered <- covered + ce - cs; cs <- qs[j]; ce <- qe[j]
+      }
+      covered + ce - cs
+    }, numeric(1), USE.NAMES = FALSE)
   if ("identity" %in% names(df)) {
     ident <- as.numeric(df$identity)
     w <- ifelse(is.na(bp) | bp <= 0, 1, bp)
@@ -742,7 +752,6 @@ merge_collinear_blocks <- function(df, max_gap_bp, min_break_bp = 0) {
   }
   if ("qspan_bp" %in% names(df)) out$qspan_bp <- out$qend - out$qstart
   out$n_blocks <- as.vector(tabulate(run, nbins = n_run))
-  members <- split(seq_len(n), run)
   out$q_anchors <- I(lapply(members, function(ix)
     if (length(ix) < 2) NULL else as.vector(rbind(qs[ix], qe[ix]))))
   out$r_anchors <- I(lapply(members, function(ix)
@@ -758,8 +767,7 @@ merge_collinear_blocks <- function(df, max_gap_bp, min_break_bp = 0) {
 # or satellite region can make a run megabases wide with little aligned; the
 # density floor leaves those out, while collinear runs of short blocks stay.
 # With aligned = FALSE (protein mode, where union_bp is coding-exon bp) the
-# blocks' query extents, summed per run (block_bp), take the place of aligned
-# bp.
+# query bp the run's blocks cover (block_bp) takes the place of aligned bp.
 ribbon_runs <- function(df, max_gap_bp, min_bp, min_density = 0.2,
                         aligned = TRUE) {
   if (is.null(df) || nrow(df) == 0) return(df)
