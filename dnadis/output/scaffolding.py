@@ -815,8 +815,9 @@ def _builtin_scaffold(
         telomere_inward, telomere_reversed), where ``out_of_order`` maps each
         fragment left out to the neighbor it lies within,
         ``telomere_inward`` maps the contigs left out for telomeres to the
-        contig whose telomere they lay beyond (None for their own), and ``telomere_reversed`` maps those reversed to put a telomere
-        outward to True (scaffold start) or False (scaffold end).
+        contig whose telomere they lay beyond (None for their own), and
+        ``telomere_reversed`` maps those reversed to put a telomere outward
+        to True (scaffold start) or False (scaffold end).
     """
     # Compute midpoint on reference for sorting
     def ref_midpoint(contig: str) -> float:
@@ -1065,12 +1066,11 @@ def _guard_layout(
     component to a scaffold end; then components whose telomeres would face
     into the scaffold, or components joined beyond a telomere
     (``_telomere_conflicts``).  Leaving a component out for telomeres makes
-    its neighbors adjacent, so the order check is redone
-    on the layout without the components left out so far for their
-    telomeres (a fragment left out beside one of them is compared with its
-    new neighbors), and both checks are repeated until no further component
-    is left out for its telomeres; the components to reverse are those of
-    the final layout.
+    its neighbors adjacent, so the order check is redone on the layout
+    without the components left out so far for telomeres (a fragment left
+    out beside one of them is compared with its new neighbors), and both
+    checks are repeated until no further component is left out for
+    telomeres; the components to reverse are those of the final layout.
 
     Returns:
         (reversed, out_of_order, telomere_inward): components to reverse
@@ -1466,7 +1466,7 @@ def _scaffold_group(
                         confidences.pop(frag, None)
                     _log_telomere_layout(
                         scaffold_name, telomere_inward, telomere_reversed,
-                        telomeres or {}, confidences,
+                        telomeres or {}, confidences, ragtag=True,
                     )
                     result.telomere_inward = telomere_inward
                     for contig in telomere_inward:
@@ -1553,10 +1553,11 @@ def _log_telomere_layout(
     telomere_reversed: Dict[str, bool],
     telomeres: Dict[str, Tuple[bool, bool]],
     confidences: Optional[Dict[str, Tuple[float, float, float]]] = None,
+    ragtag: bool = False,
 ) -> None:
     """Log each contig left out of, or reversed in, a scaffold for its
-    telomeres; with RagTag, the orientation confidence it gave the
-    orientation it chose."""
+    telomeres; with RagTag (``ragtag``), the orientation confidence it gave
+    the orientation it chose, where its confidence file has one."""
     for contig, capped in sorted(telomere_inward.items()):
         if capped is None:
             logger.info(
@@ -1577,6 +1578,7 @@ def _log_telomere_layout(
             f"{_telomere_ends(telomeres.get(contig, (False, False)))} at the "
             f"scaffold {'start' if at_start else 'end'}"
             + (f" (RagTag orientation confidence {o:.3f})" if o is not None
+               else " (against RagTag's orientation)" if ragtag
                else " (against its synteny strand)")
         )
 

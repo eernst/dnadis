@@ -399,6 +399,30 @@ def test_builtin_scaffold_leaves_out_middle_telomere_piece(tmp_path, monkeypatch
     }
 
 
+def test_builtin_scaffold_leaves_out_contig_beyond_a_telomere(tmp_path, monkeypatch):
+    """Without RagTag, a short contig the reference order puts past the
+    telomere of a longer piece is written on its own."""
+    monkeypatch.setattr(scaffolding, "have_exe", lambda exe: False)
+    seqs, clfs, kwargs = _split_chromosome(tmp_path)
+    seqs["f"] = _seq(100, 16)
+    kwargs["query_fasta"].write_text("".join(f">{k}\n{v}\n" for k, v in seqs.items()))
+    clfs[1] = _clf("b", "chr1A_f2", "chrom_assigned", telo=T3)
+    clfs.append(_clf("f", "chr1A_f3", "chrom_fragment"))
+    kwargs["classifications"] = clfs
+    kwargs["best_ref"]["f"] = REF
+    kwargs["contig_refs"]["f"] = {REF}
+    kwargs["qr_ref_ranges"][("f", REF)] = (20_000_000, 20_400_000)
+    kwargs["macro_block_rows"].append(_row("f", "+", 0, 100, 20_000_000, 20_400_000))
+    scaffolded, agp, _ = scaffold_chromosomes(
+        contig_orientations={"a": True, "b": False, "f": False},
+        work_dir=tmp_path / "s", **kwargs,
+    )
+    assert scaffolded == {"chr1A": seqs["a"] + "N" * 5 + seqs["b"], "chr1A_f3": seqs["f"]}
+    assert {c.original_name: c.scaffold_exclusion for c in clfs} == {
+        "a": None, "b": None, "f": "beyond_telomere",
+    }
+
+
 def test_two_telomere_rdna_contig_is_written_on_its_own(tmp_path, monkeypatch):
     """An rDNA contig scaffolded with include_rdna that has telomeres at both
     ends is not joined, and stays in the scaffold set."""
