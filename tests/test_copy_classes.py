@@ -284,46 +284,120 @@ def test_insdc_role(cls, scale, role):
 
 
 def _write_bam(pysam, path, contig_len, reads):
+    """Reads as (start, seq) or (start, seq, flag, mapq)."""
     header = {"HD": {"VN": "1.6", "SO": "coordinate"},
               "SQ": [{"SN": "chr1", "LN": contig_len}]}
     with pysam.AlignmentFile(str(path), "wb", header=header) as out:
-        for i, (start, seq) in enumerate(sorted(reads)):
+        for i, (start, seq, *rest) in enumerate(sorted(reads)):
+            flag, mapq = rest if rest else (0, 60)
             a = pysam.AlignedSegment()
             a.query_name = f"r{i}"
             a.query_sequence = seq
+            a.flag = flag
             a.reference_id = 0
             a.reference_start = start
             a.cigartuples = [(0, len(seq))]
-            a.mapping_quality = 60
+            a.mapping_quality = mapq
             a.query_qualities = pysam.qualitystring_to_array("I" * len(seq))
             out.write(a)
     pysam.index(str(path))
 
 
+def _sub(seq, pos):
+    """*seq* with another base at *pos*."""
+    return seq[:pos] + ("T" if seq[pos] != "T" else "A") + seq[pos + 1:]
+
+
 def test_heterozygosity_counts_two_allele_sites(tmp_path):
     pysam = pytest.importorskip("pysam")
+    import random
     from dnadis.analysis.heterozygosity import estimate_heterozygosity
-    ref = "ACGT" * 500  # 2 kb
-    alt = list(ref)
-    alt[500] = "T" if ref[500] != "T" else "A"
-    alt[1500] = "C" if ref[1500] != "C" else "G"
-    alt = "".join(alt)
-    reads = [(0, ref) for _ in range(10)] + [(0, alt) for _ in range(10)]
+    rng = random.Random(3)
+    ref = "".join(rng.choice("ACGT") for _ in range(2_000)) + "ATT" * 40 \
+        + "".join(rng.choice("ACGT") for _ in range(880))
+    rev = 0x10
+    alt = _sub(ref, 500)
+    reads = []
+    for k in range(5):
+        # a second allele at 500 on both strands
+        reads += [(0, ref), (0, ref, rev, 60), (0, alt), (0, alt, rev, 60)]
+    # a basecalling error at 1500 on reverse reads only
+    reads = [(st, _sub(sq, 1500), *r) if r and r[0] & rev else (st, sq, *r)
+             for st, sq, *r in reads]
+    # a microsatellite miscalled on the reverse reads: each strand carries
+    # one base at 2050
+    reads = [(st, _sub(sq, 2050) if r and r[0] & rev else sq, *r) for st, sq, *r in reads]
+    # a second base at 800 on reads placed with MAPQ 0, at 1000 on
+    # supplementary pieces: neither counted
+    reads += [(0, _sub(ref, 800), f, 0) for f in (0, rev) for _ in range(5)]
+    reads += [(0, _sub(ref, 1000), f | 0x800, 60) for f in (0, rev) for _ in range(5)]
     # a sequencing error carried by one read only
-    err = list(ref)
-    err[800] = "T" if ref[800] != "T" else "A"
-    reads.append((0, "".join(err)))
+    reads.append((0, _sub(ref, 1200)))
     bam = tmp_path / "r.bam"
     _write_bam(pysam, bam, len(ref), reads)
     bed = tmp_path / "depth.regions.bed.gz"
     with gzip.open(bed, "wt") as fh:
-        fh.write("chr1\t0\t1000\t21\nchr1\t1000\t2000\t21\n")
+        fh.write("chr1\t0\t1000\t21\nchr1\t1000\t2000\t21\nchr1\t2000\t3000\t21\n")
     est = estimate_heterozygosity(bam, bed, ["chr1"], baseline=21.0)
-    # the two adjacent windows are read as one stretch
-    assert (est.het_sites, est.callable_bp, est.windows) == (2, 2000, 1)
-    assert est.rate == pytest.approx(0.001)
+    # the adjacent windows are read as one stretch
+    assert (est.het_sites, est.strand_biased, est.callable_bp, est.windows) == (1, 2, 3_000, 1)
     # windows away from single-copy depth are left out
     assert estimate_heterozygosity(bam, bed, ["chr1"], baseline=60.0) is None
+
+
+def test_strand_balance_and_fisher_exact():
+    from dnadis.analysis.heterozygosity import fisher_exact, strand_balanced
+    assert fisher_exact(3, 1, 1, 3) == pytest.approx(0.4857, abs=1e-4)
+    assert fisher_exact(10, 0, 0, 10) == pytest.approx(1.08e-5, rel=0.01)
+    assert fisher_exact(0, 0, 3, 4) == 1.0
+    # minor base on reverse reads only
+    assert not strand_balanced((18, 5), (0, 10))
+    # on both strands, but nearly all reverse where the first base is not
+    assert not strand_balanced((14, 3), (1, 13))
+    # each strand's reads carry mostly one base: the first base on one strand only
+    assert not strand_balanced((0, 13), (6, 4))
+    # both bases on both strands but split by strand
+    assert not strand_balanced((2, 20), (20, 2))
+    assert strand_balanced((8, 13), (7, 5))
+    assert strand_balanced((14, 14), (2, 9))
+
+
+def test_old_heterozygosity_record_is_not_reused(tmp_path):
+    import json
+    from dnadis.analysis.heterozygosity import RULES_VERSION, cached_heterozygosity
+    rec = tmp_path / "heterozygosity.json"
+    rec.write_text(json.dumps({"key": "k", "het_sites": 293, "callable_bp": 8_524_853,
+                               "windows": 264}))
+    assert cached_heterozygosity(rec) is None
+    rec.write_text(json.dumps({"key": "k", "rules": RULES_VERSION, "het_sites": 4,
+                               "callable_bp": 8_000_000, "windows": 260, "strand_biased": 13}))
+    est = cached_heterozygosity(rec)
+    assert (est.het_sites, est.strand_biased) == (4, 13)
+
+
+def test_heterozygosity_record_from_older_rules_is_recomputed(tmp_path):
+    pysam = pytest.importorskip("pysam")
+    import json
+    import random
+    from dnadis.analysis import heterozygosity as H
+    rng = random.Random(9)
+    ref = "".join(rng.choice("ACGT") for _ in range(1_000))
+    alt = _sub(ref, 400)
+    reads = [(0, sq, f, 60) for sq in (ref, alt) for f in (0, 0x10) for _ in range(5)]
+    bam = tmp_path / "r.bam"
+    _write_bam(pysam, bam, len(ref), reads)
+    bed = tmp_path / "depth.regions.bed.gz"
+    with gzip.open(bed, "wt") as fh:
+        fh.write("chr1\t0\t1000\t20\n")
+    rec = tmp_path / "heterozygosity.json"
+    old_key = H._cache_key(bam, ["chr1"], 20.0).split("|")
+    rec.write_text(json.dumps({"key": "|".join(old_key[:5]), "het_sites": 99,
+                               "callable_bp": 1_000, "windows": 1}))
+    est = H.estimate_heterozygosity_cached(bam, bed, ["chr1"], 20.0, rec)
+    assert (est.het_sites, est.callable_bp) == (1, 1_000)
+    d = json.loads(rec.read_text())
+    assert d["rules"] == H.RULES_VERSION and d["het_sites"] == 1
+    assert H.cached_heterozygosity(rec).het_sites == 1
 
 
 def test_sample_blocks_joins_adjacent_windows_and_spaces_them():
