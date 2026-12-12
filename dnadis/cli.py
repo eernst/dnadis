@@ -1720,7 +1720,9 @@ def _run_assembly_phases(
     if heterozygosity is not None and heterozygosity.rate is not None:
         logger.done(
             f"Heterozygosity: {heterozygosity.rate * 1000:.2f} sites/kb over "
-            f"{heterozygosity.callable_bp:,} single-copy bp"
+            f"{heterozygosity.callable_bp:,} single-copy bp "
+            f"({heterozygosity.strand_biased:,} two-base sites left out: both bases not "
+            f"on reads of both strands alike)"
         )
     if alignment is not None:
         # A rerun reuses this depth output (and the cached test results)
