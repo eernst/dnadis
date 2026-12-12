@@ -54,7 +54,9 @@ def read_breaks(
     below: Counter = Counter()
     with open_maybe_gzip(Path(tsv), "rt") as fh:
         reader = csv.DictReader(fh, delimiter="\t")
-        if floor is not None and "confidence" not in (reader.fieldnames or []):
+        if reader.fieldnames is None:       # an empty file
+            return {}
+        if floor is not None and "confidence" not in reader.fieldnames:
             raise ValueError(f"{tsv} has no confidence column; apply its rows with "
                              "--min-confidence any")
         for row in reader:

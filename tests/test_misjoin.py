@@ -1758,6 +1758,9 @@ def test_break_rejects_unknown_contig_and_multi_assembly_tsv(tmp_path):
     with pytest.raises(ValueError, match="no confidence column"):
         breaker.read_breaks(bare)
     assert breaker.read_breaks(bare, min_confidence=None) == {"a": [2]}
+    empty = tmp_path / "empty.tsv"
+    empty.write_text("")
+    assert breaker.read_breaks(empty) == {}
 
 
 # ---------------------------------------------------------------------------

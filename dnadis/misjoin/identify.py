@@ -119,7 +119,7 @@ contig, the same join or its reciprocal product, is kept by its own reads
 
 At a scaffold gap (flag ``scaffold_gap``) a ``break`` becomes ``review``
 unless ``break_scaffold_gaps``: the scaffolder made that join, and reads do
-not test it.
+not test it, so with ``break_scaffold_gaps`` it is ``medium`` at most.
 
 A ``break`` that reads did not confirm rests on sister assemblies alone,
 which cannot tell a misjoin from a structural variant only this assembly

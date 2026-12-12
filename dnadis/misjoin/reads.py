@@ -443,7 +443,9 @@ class ReadPower:
     ``anchor_share`` is the MAPQ >= ``min_mapq`` share of reads just outside
     the window on each side, ``control_share`` the median over the control
     windows of the lower of their two.  ``crossing_any`` counts crossing
-    reads at any MAPQ, secondary alignments included, ``crossing_low``
+    reads at any MAPQ, secondary alignments included (a read with a primary
+    and a secondary alignment across the window counts twice; only whether
+    any cross decides a call), ``crossing_low``
     primary alignments at MAPQ >= 1.
     """
 
