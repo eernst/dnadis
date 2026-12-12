@@ -10,7 +10,7 @@ contig, so it maps each piece back to its original coordinates.
 from __future__ import annotations
 
 import csv
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
@@ -43,27 +43,38 @@ def read_breaks(
     Rows whose ``action`` is not in *actions* are skipped (None: use every
     row), as are rows below *min_confidence* (None: any confidence): by
     default only ``high`` breaks are applied, those confirmed by reads (or
-    by a well-powered absence of reads across the join).  With *assembly*,
-    only that assembly's rows are used; a TSV holding several assemblies
-    needs it.
+    by a well-powered absence of reads across the join); a TSV without a
+    ``confidence`` column is refused unless *min_confidence* is None.  With
+    *assembly*, only that assembly's rows are used; a TSV holding several
+    assemblies needs it.
     """
     floor = None if min_confidence is None else CONFIDENCE_RANK[min_confidence]
     out: Dict[str, Set[int]] = defaultdict(set)
     seen_asm: Set[str] = set()
+    below: Counter = Counter()
     with open_maybe_gzip(Path(tsv), "rt") as fh:
-        for row in csv.DictReader(fh, delimiter="\t"):
+        reader = csv.DictReader(fh, delimiter="\t")
+        if floor is not None and "confidence" not in (reader.fieldnames or []):
+            raise ValueError(f"{tsv} has no confidence column; apply its rows with "
+                             "--min-confidence any")
+        for row in reader:
             asm = row.get("assembly", "")
             if assembly is not None and asm != assembly:
                 continue
             seen_asm.add(asm)
             if actions is not None and row.get("action") not in actions:
                 continue
-            if floor is not None and CONFIDENCE_RANK.get(row.get("confidence", ""), -1) < floor:
+            if floor is not None and CONFIDENCE_RANK.get(row.get("confidence") or "", -1) < floor:
+                below[row.get("confidence") or "none"] += 1
                 continue
             out[row["contig"]].add(int(row["break_pos"]))
     if assembly is None and len(seen_asm) > 1:
         raise ValueError(f"{tsv} holds several assemblies ({', '.join(sorted(seen_asm))}); "
                          "choose one with --assembly")
+    if below:
+        counts = ", ".join(f"{n} {c}" for c, n in sorted(below.items()))
+        logger.info(f"{sum(below.values())} rows below {min_confidence} confidence not "
+                    f"applied ({counts}); --min-confidence sets the floor")
     return {c: sorted(v) for c, v in out.items()}
 
 

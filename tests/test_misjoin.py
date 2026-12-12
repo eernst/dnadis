@@ -1139,10 +1139,10 @@ def test_decide_scaffold_gap_takes_the_break_and_reads_do_not_count():
                     gaps=[(100, 200), (2_950_100, 2_950_200)])
     idf.apply_reads(jc, [rd.ReadEvidence(split_reads=0, spanning=0)], rd.ReadParams())
     assert jc.action == "break"
-    # reads do not test a gap: its confidence is the sisters'
-    conf = jc.confidence
+    # reads do not test a gap: the sisters' confidence, medium at most
+    assert jc.confidence == "high"
     idf.apply_read_power(jc, True, idf.IdentifyParams(break_scaffold_gaps=True))
-    assert jc.confidence == conf and not any(f.startswith("reads_") for f in jc.flags)
+    assert jc.confidence == "medium" and not any(f.startswith("reads_") for f in jc.flags)
     jc2 = idf.decide("asm", _junction(), units, idf.IdentifyParams(break_scaffold_gaps=True),
                      gaps=[(2_950_100, 2_950_200)])
     idf.apply_reads(jc2, [rd.ReadEvidence(split_reads=20, split_pos=2_950_100, spanning=0)],
@@ -1752,6 +1752,12 @@ def test_break_rejects_unknown_contig_and_multi_assembly_tsv(tmp_path):
     with pytest.raises(ValueError, match="several assemblies"):
         breaker.read_breaks(tsv)
     assert breaker.read_breaks(tsv, assembly="y") == {"a": [2]}
+    # without a confidence column only an explicit 'any' applies the rows
+    bare = tmp_path / "bare.tsv"
+    bare.write_text("contig\tbreak_pos\taction\na\t2\tbreak\n")
+    with pytest.raises(ValueError, match="no confidence column"):
+        breaker.read_breaks(bare)
+    assert breaker.read_breaks(bare, min_confidence=None) == {"a": [2]}
 
 
 # ---------------------------------------------------------------------------
@@ -1836,6 +1842,31 @@ def test_identify_end_to_end(tmp_path):
                  "--min-confidence", "medium"]) == 0
     agp = (tmp_path / "broken.agp").read_text().splitlines()
     assert [ln.split("\t")[0] for ln in agp if not ln.startswith("#")] == ["ptgX_b1", "ptgX_b2"]
+
+    # reads that would cross a real join, none crossing this one: high, and broken
+    pytest.importorskip("pysam")
+    reads = _tiled_reads(400_000, step=250, skip=(195_000, 205_000))
+    _write_tiled_bam(tmp_path / "absent.bam", reads, 400_000, contig="ptgX")
+    assert main(["identify", str(root), "-a", "tgt", "-t", "2", "--min-extend", "20000",
+                 "--flank", "150000", "--bam", f"tgt={tmp_path / 'absent.bam'}"]) == 0
+    r = list(csv.DictReader((root / "tgt" / "tgt.misjoins.tsv").open(), delimiter="\t"))[0]
+    assert (r["action"], r["confidence"]) == ("break", "high")
+    assert "reads_absent" in r["flags"].split(",")
+    assert r["reads_spanning_any_mapq"] == "0" and float(r["expected_spanning"]) >= 10
+    assert float(r["p_no_spanning"]) <= 0.05
+    assert main(["break", str(fa), tsv, "-o", str(tmp_path / "absent.fa")]) == 0
+    agp = (tmp_path / "absent.agp").read_text().splitlines()
+    assert [ln.split("\t")[0] for ln in agp if not ln.startswith("#")] == ["ptgX_b1", "ptgX_b2"]
+
+    # two reads at MAPQ 0 cross it: not unlikely enough at a real join
+    reads += [("c1", 185_000, 30_000, 0), ("c2", 186_000, 30_000, 0)]
+    _write_tiled_bam(tmp_path / "mapq0.bam", reads, 400_000, contig="ptgX")
+    assert main(["identify", str(root), "-a", "tgt", "-t", "2", "--min-extend", "20000",
+                 "--flank", "150000", "--bam", f"tgt={tmp_path / 'mapq0.bam'}"]) == 0
+    r = list(csv.DictReader((root / "tgt" / "tgt.misjoins.tsv").open(), delimiter="\t"))[0]
+    assert (r["action"], r["confidence"]) == ("break", "medium")
+    assert "reads_inconclusive" in r["flags"].split(",")
+    assert r["reads_spanning_any_mapq"] == "2"
 
 
 @pytest.mark.skipif(shutil.which("minimap2") is None, reason="minimap2 not installed")
@@ -2589,10 +2620,10 @@ def test_control_starts_stay_in_reach_and_out_of_the_junction():
     assert rd.control_starts(0, 10_000, 12_000, 50_000, [(0, 12_000)], 20) == []
 
 
-def _write_tiled_bam(path, reads, length):
+def _write_tiled_bam(path, reads, length, contig="ctg"):
     """Indexed BAM of (name, start, read length, MAPQ) full-length alignments."""
     pysam = pytest.importorskip("pysam")
-    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "ctg", "LN": length}]}
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": contig, "LN": length}]}
     with pysam.AlignmentFile(str(path), "wb", header=header) as out:
         for name, start, n, q in sorted(reads, key=lambda x: x[1]):
             a = pysam.AlignedSegment()
@@ -2617,6 +2648,34 @@ def _tiled_reads(length, step=1_000, n=20_000, q=60, skip=None, low_mapq=None):
         mq = 0 if low_mapq and low_mapq[0] <= s < low_mapq[1] else q
         reads.append((f"r{i}", s, n, mq))
     return reads
+
+
+def test_read_power_counts_secondary_alignments_as_crossing(tmp_path):
+    pysam = pytest.importorskip("pysam")
+    length = 600_000
+    reads = _tiled_reads(length, skip=(300_000, 301_000))
+    path = tmp_path / "a.bam"
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "ctg", "LN": length}]}
+    with pysam.AlignmentFile(str(path), "wb", header=header) as out:
+        for name, start, n, q in sorted(reads + [("sec", 290_000, 20_000, 0)], key=lambda x: x[1]):
+            a = pysam.AlignedSegment()
+            a.query_name, a.query_sequence = name, "A" * n
+            a.reference_id, a.reference_start, a.cigartuples = 0, start, [(0, n)]
+            a.mapping_quality = q
+            a.is_secondary = name == "sec"
+            out.write(a)
+    pysam.index(str(path))
+    w = rd.read_power(rd.open_alignments(path), "ctg", length, 300_000, 301_000, rd.ReadParams())
+    # its primary alignment is on another copy: it still crosses here
+    assert w.crossing_any == 1 and w.crossing_low == 0
+
+
+def test_check_params_refuses_unsound_read_power_settings():
+    idf.check_params(idf.IdentifyParams())
+    for kw in ({"power_windows": 4}, {"absence_max_p": 1.5}, {"anchor_min_ratio": -0.1},
+               {"min_expected_reads": -1}, {"power_reach": 0}):
+        with pytest.raises(ValueError):
+            idf.check_params(idf.IdentifyParams(**kw))
 
 
 def test_read_power_expects_reads_where_none_cross(tmp_path):
