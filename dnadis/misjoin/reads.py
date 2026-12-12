@@ -50,9 +50,10 @@ edges) are not counted.
 """
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
@@ -400,6 +401,184 @@ def tiled_reads(bam, contig: str, lo: int, hi: int, p: ReadParams) -> int:
     return least or 0
 
 
+def crossing_count(
+    bam, contig: str, span_lo: int, span_hi: int, p: ReadParams,
+    repeat: Optional[Tuple[int, int]] = None, whole: bool = False,
+) -> int:
+    """Reads crossing [span_lo, span_hi] as ``read_evidence()`` counts them:
+    the fewest through any point of it (``tiled_reads()``), or with *whole*
+    those covering all of it; with *repeat* (a tandem array) they must also
+    cover the whole array."""
+    if whole:
+        if repeat:
+            span_lo, span_hi = min(span_lo, repeat[0]), max(span_hi, repeat[1])
+        return spanning_reads(bam, contig, span_lo, span_hi, p)
+    n = tiled_reads(bam, contig, span_lo, span_hi, p)
+    if repeat:
+        n = min(n, spanning_reads(bam, contig, *repeat, p))
+    return n
+
+
+def mapq_share(bam, contig: str, lo: int, hi: int, min_mapq: int) -> Tuple[int, Optional[float]]:
+    """Primary alignments overlapping [lo, hi) and the share of them with
+    MAPQ >= *min_mapq* (None without reads): how uniquely reads of this
+    stretch place."""
+    n = good = 0
+    for r in bam.fetch(contig, max(0, lo), max(lo + 1, hi)):
+        if r.is_unmapped or r.is_secondary or r.is_supplementary:
+            continue
+        n += 1
+        good += r.mapping_quality >= min_mapq
+    return n, (good / n if n else None)
+
+
+@dataclass
+class ReadPower:
+    """What reads could show at a break if its join were real.
+
+    ``controls`` are crossing counts (``crossing_count()`` at ``min_mapq``)
+    of windows of the break's shape placed in the contig's flanks;
+    ``expected`` and ``sd`` their mean and standard deviation; ``p_none``
+    the chance of no crossing read at a real join (``p_no_reads()``).
+    ``anchor_share`` is the MAPQ >= ``min_mapq`` share of reads just outside
+    the window on each side, ``control_share`` the median over the control
+    windows of the lower of their two.  ``crossing_any`` counts crossing
+    reads at any MAPQ, ``crossing_low`` at MAPQ >= 1.
+    """
+
+    controls: List[int]
+    expected: float
+    sd: float
+    p_none: float
+    anchor_share: Tuple[Optional[float], Optional[float]]
+    control_share: Optional[float]
+    crossing_any: int
+    crossing_low: int
+
+    def anchors_unique(self, min_ratio: float) -> bool:
+        """Whether reads place at both anchors about as uniquely as at the
+        controls (at least *min_ratio* of their share): a read crossing the
+        window then anchors uniquely on both sides."""
+        if self.control_share is None or any(s is None for s in self.anchor_share):
+            return False
+        return min(self.anchor_share) >= min_ratio * self.control_share
+
+
+def p_no_reads(counts: Sequence[int], z: float = 1.645) -> Tuple[float, float, float]:
+    """(mean, sd, chance of a count of 0) for a window like the *counts*.
+
+    The counts are taken as Poisson, or negative binomial when they vary
+    more than a Poisson would (method of moments), with the mean lowered to
+    its one-sided lower confidence bound (*z* standard errors), so that a
+    small or uneven set of control windows does not overstate how many
+    reads a real join would have.  Without counts: (0, 0, 1)."""
+    n = len(counts)
+    if not n:
+        return 0.0, 0.0, 1.0
+    m = sum(counts) / n
+    v = sum((c - m) ** 2 for c in counts) / (n - 1) if n > 1 else m
+    low = max(0.0, m - z * (v / n) ** 0.5)
+    if low <= 0:
+        return m, v ** 0.5, 1.0
+    if v <= m:
+        return m, v ** 0.5, math.exp(-low)
+    r = m * m / (v - m)
+    return m, v ** 0.5, (r / (r + low)) ** r
+
+
+def control_starts(
+    lo: int, hi: int, contig_len: int, reach: int, keep_out: Sequence[Tuple[int, int]],
+    n: int,
+) -> List[int]:
+    """Up to *n* start positions for windows of [lo, hi)'s width within
+    *reach* bp of it on the contig, evenly spaced over the positions whose
+    window overlaps none of *keep_out* (which should hold the window itself
+    with its anchors), nearest first."""
+    w = hi - lo
+    a, b = max(0, lo - reach), min(contig_len, hi + reach) - w
+    if b < a:
+        return []
+    # allowed starts: [a, b] minus starts whose window overlaps a keep-out
+    blocked = sorted((max(a, s - w), min(b, e)) for s, e in keep_out if e > a - w and s < b + w)
+    free, x = [], a
+    for s, e in blocked:
+        if s > x:
+            free.append((x, s))
+        x = max(x, e)
+    if x < b:
+        free.append((x, b))
+    total = sum(e - s for s, e in free)
+    if total <= 0:
+        return []
+    k = min(n, max(1, total // max(1, w)))      # windows need not overlap much
+    out = []
+    for i in range(k):
+        t = (i + 0.5) * total / k
+        for s, e in free:
+            if t < e - s:
+                out.append(int(s + t))
+                break
+            t -= e - s
+    mid = (lo + hi) / 2
+    return sorted(out, key=lambda s: abs(s + w / 2 - mid))
+
+
+def read_power(
+    bam, contig: str, contig_len: int, span_lo: int, span_hi: int, p: ReadParams,
+    repeat: Optional[Tuple[int, int]] = None, whole: bool = False,
+    keep_out: Sequence[Tuple[int, int]] = (), n_windows: int = 20, reach: int = 250_000,
+    anchor_bp: int = 5_000, is_repeat=None,
+) -> Optional[ReadPower]:
+    """Crossing reads expected at a break whose join is real, from windows of
+    the same shape in the contig's flanks (see ``ReadPower``).
+
+    The window is [span_lo, span_hi] widened to *repeat*; a crossing read
+    also needs ``flank`` bp beyond it, and its anchors are the *anchor_bp*
+    beyond those.  Control windows lie within *reach* of it and overlap
+    neither it with its anchors nor *keep_out* (scaffold gaps, other
+    junctions); *is_repeat(start, end)* rejects windows holding a tandem
+    array.  Each control is measured with the same statistic as the break
+    (``crossing_count()``).  None when *contig* is not in the alignment.
+    """
+    if contig not in bam.references:
+        return None
+    g_lo, g_hi = span_lo, span_hi
+    if repeat:
+        g_lo, g_hi = min(g_lo, repeat[0]), max(g_hi, repeat[1])
+    pad = p.flank + anchor_bp
+    out = [(g_lo - pad, g_hi + pad)] + [(s - pad, e + pad) for s, e in keep_out]
+
+    def anchors(lo: int, hi: int) -> Tuple[Optional[float], Optional[float]]:
+        return (mapq_share(bam, contig, lo - pad, lo - p.flank, p.min_mapq)[1],
+                mapq_share(bam, contig, hi + p.flank, hi + pad, p.min_mapq)[1])
+
+    controls, shares = [], []
+    for s in control_starts(g_lo, g_hi, contig_len, reach, out, 3 * n_windows):
+        if len(controls) >= n_windows:
+            break
+        d = s - g_lo
+        if s - pad < 0 or s + (g_hi - g_lo) + pad > contig_len:
+            continue
+        if is_repeat is not None and is_repeat(s, s + g_hi - g_lo):
+            continue
+        rep = (repeat[0] + d, repeat[1] + d) if repeat else None
+        controls.append(crossing_count(bam, contig, span_lo + d, span_hi + d, p, rep, whole))
+        a = anchors(s, s + g_hi - g_lo)
+        if all(x is not None for x in a):
+            shares.append(min(a))
+    m, sd, p0 = p_no_reads(controls)
+    shares.sort()
+    return ReadPower(
+        controls=controls, expected=m, sd=sd, p_none=p0,
+        anchor_share=anchors(g_lo, g_hi),
+        control_share=shares[(len(shares) - 1) // 2] if shares else None,
+        crossing_any=crossing_count(bam, contig, span_lo, span_hi,
+                                    replace(p, min_mapq=0), repeat, whole),
+        crossing_low=crossing_count(bam, contig, span_lo, span_hi,
+                                    replace(p, min_mapq=1), repeat, whole),
+    )
+
+
 def open_alignments(path: Path, reference: Optional[Path] = None):
     import pysam  # optional dependency, imported only when reads are given
 
@@ -449,12 +628,5 @@ def read_evidence(
         if repeat:
             edge = (min(edge[0], repeat[0]), max(edge[1], repeat[1]))
         ev.edge_through = spanning_reads(bam, contig, *edge, p)
-    if whole:
-        if repeat:
-            span_lo, span_hi = min(span_lo, repeat[0]), max(span_hi, repeat[1])
-        ev.spanning = spanning_reads(bam, contig, span_lo, span_hi, p)
-    else:
-        ev.spanning = tiled_reads(bam, contig, span_lo, span_hi, p)
-        if repeat:
-            ev.spanning = min(ev.spanning, spanning_reads(bam, contig, *repeat, p))
+    ev.spanning = crossing_count(bam, contig, span_lo, span_hi, p, repeat, whole)
     return ev

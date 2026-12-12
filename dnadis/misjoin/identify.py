@@ -56,11 +56,10 @@ Calls (``call`` column) and the default ``action``:
 
 A telomere repeat array of ``telomere_min_bp`` or more near the break whose
 chromosome end faces the break (``telomere_side``) means a chromosome end
-lies inside the contig.  It moves a single break to the array's outer edge,
-raises a ``misjoin`` or ``repeat_misjoin`` call with action ``break`` to
-high confidence and is flagged ``interstitial_telomere``; other calls keep
-their action (a sister-supported join of chromosome ends is a fusion shared
-with sisters).
+lies inside the contig.  It moves a single break to the array's outer edge
+and is flagged ``interstitial_telomere``; it changes neither the call nor
+its confidence, since a real fusion of two chromosome ends carries such an
+array too.
 
 Units are counted once per source: the units of assemblies derived from one
 another (``derived``) that share a status count as one.
@@ -117,6 +116,22 @@ A junction without uniquely placed reads (sequence two contigs share) is
 kept when its reads at any MAPQ run through it and a junction on another
 contig, the same join or its reciprocal product, is kept by its own reads
 (``borrow_partner_reads()``, flag ``reads_from_partner``).
+
+At a scaffold gap (flag ``scaffold_gap``) a ``break`` becomes ``review``
+unless ``break_scaffold_gaps``: the scaffolder made that join, and reads do
+not test it.
+
+A ``break`` that reads did not confirm rests on sister assemblies alone,
+which cannot tell a misjoin from a structural variant only this assembly
+carries; ``apply_read_power()`` makes it ``medium`` at most, ``high`` only
+when no read at any MAPQ crosses the join where a real join would have
+crossing reads (flag ``reads_absent``), and ``review`` when reads at MAPQ
+>= 1 cross it (``reads_span_low_mapq``).  How many reads a real join would
+have comes from windows of the break's shape in the contig's own flanks
+(``reads.read_power()``), so it follows the local depth and read lengths;
+reads must place at the break's anchors about as uniquely as at those
+windows, else reads cannot test it (``reads_uninformative``).
+``misjoin break`` applies only ``high`` breaks by default.
 """
 from __future__ import annotations
 
@@ -163,6 +178,7 @@ COLUMNS = [
     "carriers", "nearby", "same_genotype_carriers", "contradictors",
     "different_copy_sisters", "same_copy_sisters",
     "reads_split", "reads_split_pos", "reads_split_through", "reads_spanning",
+    "reads_spanning_any_mapq", "expected_spanning", "p_no_spanning",
     "partner_junction", "read_partner", "flags", "evidence",
 ]
 
@@ -190,6 +206,16 @@ class IdentifyParams:
     ref_span_gate: bool = True
     read_partners: bool = True
     read_partner_max_ref_dist: int = 200_000
+    # precaution (see apply_read_power)
+    break_scaffold_gaps: bool = False
+    low_mapq_hold: int = 3
+    min_expected_reads: float = 3.0
+    absence_max_p: float = 0.05
+    anchor_min_ratio: float = 0.8
+    power_windows: int = 20
+    power_min_windows: int = 5
+    power_reach: int = 250_000
+    power_anchor_bp: int = 5_000
     sisters: sis.SisterParams = field(default_factory=sis.SisterParams)
     reads: rd.ReadParams = field(default_factory=rd.ReadParams)
 
@@ -234,6 +260,7 @@ class JunctionCall:
     read_partner: Optional[Tuple[str, str, int, List[Optional[rd.ReadEvidence]]]] = None
     any_mapq_reads: List[rd.ReadEvidence] = field(default_factory=list)
     copy_placement: Dict[str, str] = field(default_factory=dict)   # sister -> same | different
+    power: List[Optional[rd.ReadPower]] = field(default_factory=list)   # per break
 
 
 # ---------------------------------------------------------------------------
@@ -478,6 +505,9 @@ def decide(
         _mark_nested(jc)
     if core and core[0] == "scaffold_gap":
         jc.flags.append("scaffold_gap")
+        if jc.action == "break" and not p.break_scaffold_gaps:
+            # a join the scaffolder made: left to it unless asked for
+            jc.action, jc.confidence = "review", "low"
     if _side_density(j.left) < p.min_side_density and _side_density(j.right) < p.min_side_density:
         # neither side is a chromosome segment: scattered repeat hits (knobs,
         # satellite or transposon-rich regions) that the reference places on
@@ -564,7 +594,9 @@ def mark_tandem(jc: JunctionCall, seq: Optional[str], p: rd.ReadParams) -> None:
 def mark_telomere(jc: JunctionCall, seq: Optional[str], p: IdentifyParams) -> None:
     """Record a chromosome end at the junction: a telomere array facing the break.
 
-    Arrays of ``telomere_min_bp`` run bp within ``telomere_window`` of the
+    The array places a single break at its outer edge; it does not change
+    the call or its confidence, since a real fusion of two chromosome ends
+    carries one too.  Arrays of ``telomere_min_bp`` run bp within ``telomere_window`` of the
     break interval count when their chromosome end points at it: a ``+``
     array ending at or before the interval end closes the left side
     (``left``), a ``-`` array starting at or after the interval start opens
@@ -595,12 +627,11 @@ def mark_telomere(jc: JunctionCall, seq: Optional[str], p: IdentifyParams) -> No
     else:
         return
     jc.flags.append("interstitial_telomere")
+    # only the position: real fusions of chromosome ends carry such arrays too
     if len(jc.breaks) == 1 and jc.breaks[0].kind == "single":
         b = jc.breaks[0]
         if b.lo <= edge <= b.hi:
             b.pos = edge
-    if jc.call in ("misjoin", "repeat_misjoin") and jc.action == "break":
-        jc.confidence = "high"
 
 
 def junction_read_params(p: IdentifyParams) -> rd.ReadParams:
@@ -793,6 +824,99 @@ def borrow_partner_reads(
         jc.flags.append("reads_from_partner")
 
 
+_READ_CONFIRMED = ("reads_split", "reads_one_edge")
+
+
+def apply_read_power(jc: JunctionCall, read_evidence: bool, p: IdentifyParams) -> None:
+    """Final confidence of a ``break`` that reads did not decide.
+
+    A break confirmed by split reads (``reads_split``, ``reads_one_edge``)
+    keeps its confidence; breaks at scaffold gaps (``--break-scaffold-gaps``)
+    are not tested by reads and keep theirs.  Every other break rests on
+    sister assemblies alone, which cannot tell a misjoin from a structural
+    variant private to this assembly, so it is ``medium`` at most, with a
+    flag saying what the reads showed (*jc.power*, one ``ReadPower`` per
+    break, from ``reads.read_power()``):
+
+    * ``no_read_evidence``: no usable alignment (*read_evidence* False: none
+      given, or one that could not be opened or was aligned to another
+      assembly);
+    * ``reads_span_low_mapq``: ``low_mapq_hold`` or more reads at MAPQ >= 1
+      cross every break: the joined sequence is in the reads, placed with
+      a low MAPQ (sequence another contig shares), so the break goes to
+      ``review``;
+    * ``reads_uninformative``: at some break a real join would have fewer
+      than ``min_expected_reads`` crossing reads (the window is wider than
+      most reads, or depth there is low), fewer than ``power_min_windows``
+      control windows were found, or reads place at its anchors less
+      uniquely than at the controls (``anchor_min_ratio``);
+    * ``reads_absent``: no read at any MAPQ crosses any break, and at each
+      the chance of that at a real join (``ReadPower.p_none``) is at most
+      ``absence_max_p``: ``high``;
+    * ``reads_inconclusive``: otherwise (a few reads cross, or their absence
+      is not unlikely enough).
+    """
+    if jc.action != "break" or any(f in jc.flags for f in _READ_CONFIRMED):
+        return
+    if "scaffold_gap" in jc.flags:
+        return
+    cap = {"high": "medium"}
+    if not read_evidence:
+        jc.confidence = cap.get(jc.confidence, jc.confidence)
+        jc.flags.append("no_read_evidence")
+        return
+    powers = jc.power
+    if not powers or len(powers) != len(jc.breaks) or any(w is None for w in powers):
+        jc.confidence = cap.get(jc.confidence, jc.confidence)
+        jc.flags.append("reads_uninformative")
+        return
+    if all(w.crossing_low >= p.low_mapq_hold for w in powers):
+        jc.action, jc.confidence = "review", "low"
+        jc.flags.append("reads_span_low_mapq")
+        return
+    if any(w.expected < p.min_expected_reads or len(w.controls) < p.power_min_windows
+           or not w.anchors_unique(p.anchor_min_ratio) for w in powers):
+        jc.confidence = cap.get(jc.confidence, jc.confidence)
+        jc.flags.append("reads_uninformative")
+    elif all(w.crossing_any == 0 and w.p_none <= p.absence_max_p for w in powers):
+        jc.confidence = "high"
+        jc.flags.append("reads_absent")
+    else:
+        jc.confidence = cap.get(jc.confidence, jc.confidence)
+        jc.flags.append("reads_inconclusive")
+
+
+def break_power(
+    bam, jc: JunctionCall, seq: Optional[str], gaps: Sequence[Tuple[int, int]],
+    others: Sequence[Tuple[int, int]], p: IdentifyParams, name: str,
+) -> List[Optional[rd.ReadPower]]:
+    """``reads.read_power()`` at each break of *jc*, measured as its read
+    evidence is (``_call_read_evidence``): a single break over its interval,
+    a segment edge across the whole segment.  Control windows keep out of
+    scaffold gaps, the other junctions' intervals (*others*) and tandem
+    arrays."""
+    j = jc.junction
+    rp = junction_read_params(p)
+    is_repeat = None
+    if seq is not None:
+        def is_repeat(s: int, e: int) -> bool:
+            step = max(rp.tandem_bin, (e - s) // 8)
+            return any(rd._tandem_bin(seq, x, rp) for x in range(s, max(s + 1, e), step))
+    out: List[Optional[rd.ReadPower]] = []
+    try:
+        for b in jc.breaks:
+            segment = b.kind != "single" and jc.core is not None
+            span = (jc.core[1], jc.core[2]) if segment else (b.lo, b.hi)
+            out.append(rd.read_power(
+                bam, j.contig, j.contig_len, span[0], span[1], rp, b.tandem, segment,
+                list(gaps) + list(others), p.power_windows, p.power_reach,
+                p.power_anchor_bp, is_repeat))
+    except Exception as e:  # e.g. a contig missing from the alignment
+        logger.warning(f"{name} {j.junction_id}: expected crossing reads not measured: {e}")
+        return [None] * len(jc.breaks)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Rows
 # ---------------------------------------------------------------------------
@@ -883,6 +1007,7 @@ def call_rows(jc: JunctionCall) -> List[Dict[str, str]]:
     multi = len(jc.breaks) > 1
     for i, b in enumerate(jc.breaks):
         ev = jc.reads[i] if i < len(jc.reads) else None
+        pw = jc.power[i] if i < len(jc.power) else None
         row = {
             "assembly": jc.assembly,
             "contig": j.contig,
@@ -945,6 +1070,9 @@ def call_rows(jc: JunctionCall) -> List[Dict[str, str]]:
             "reads_split_pos": ev.split_pos if ev else None,
             "reads_split_through": ev.split_through if ev and ev.split_pos is not None else None,
             "reads_spanning": ev.spanning if ev else None,
+            "reads_spanning_any_mapq": pw.crossing_any if pw else None,
+            "expected_spanning": f"{pw.expected:.1f}" if pw else None,
+            "p_no_spanning": f"{pw.p_none:.3g}" if pw else None,
             "partner_junction": jc.partner,
             "read_partner": jc.read_partner[0] if jc.read_partner else None,
             "flags": ",".join(jc.flags),
@@ -1278,6 +1406,33 @@ def _call_read_evidence(
     return evs
 
 
+def _other_intervals(jc: JunctionCall, calls: Sequence[JunctionCall]) -> List[Tuple[int, int]]:
+    """Break intervals (with their segments) of the other junctions on *jc*'s
+    contig: control windows for its expected read count keep out of them."""
+    out = []
+    for o in calls:
+        if o is jc or o.junction.contig != jc.junction.contig:
+            continue
+        lo = min([b.lo for b in o.breaks] + ([o.core[1]] if o.core else []))
+        hi = max([b.hi for b in o.breaks] + ([o.core[2]] if o.core else []))
+        out.append((lo, hi))
+    return out
+
+
+def _warn_low_mapq(name: str, calls: Sequence[JunctionCall], floor: float = 0.2) -> None:
+    """Warn when reads place with a low MAPQ around the breaks generally (two
+    haplotypes in one FASTA, say): expected read counts are then near 0 and
+    every such break is ``reads_uninformative``."""
+    shares = sorted(w.control_share for jc in calls for w in jc.power
+                    if w is not None and w.control_share is not None)
+    if len(shares) >= 3 and shares[len(shares) // 2] < floor:
+        logger.warning(
+            f"{name}: around the breaks, a median {shares[len(shares) // 2]:.0%} of reads "
+            f"align with MAPQ >= the read threshold; reads cannot test these joins (two "
+            f"copies of the sequence in the assembly, such as both haplotypes in one "
+            f"FASTA, put reads at MAPQ 0)")
+
+
 def _copy_switch_hits(
     junctions: Dict[str, List[Junction]],
     regions: List[sis.Region],
@@ -1466,6 +1621,7 @@ def identify(
                                f"calls without reads")
                 bam.close()
                 bam = None
+        with_reads = bam is not None
         calls = []
         for j in js:
             key = (name, j.junction_id)
@@ -1491,6 +1647,16 @@ def identify(
                         bam, jc, repeats.get((name, jc.junction.junction_id), []),
                         any_mapq, name, tiled) or [],
                     read_params, params.repeat_min_copies)
+            for jc in calls:
+                if (jc.action == "break" and "scaffold_gap" not in jc.flags
+                        and not any(f in jc.flags for f in _READ_CONFIRMED)):
+                    jc.power = break_power(
+                        bam, jc, seqs.get((name, jc.junction.contig)),
+                        gaps[name].get(jc.junction.contig, []),
+                        _other_intervals(jc, calls), params, name)
+            _warn_low_mapq(name, calls)
             bam.close()
+        for jc in calls:
+            apply_read_power(jc, with_reads, params)
         out[name] = calls
     return out
