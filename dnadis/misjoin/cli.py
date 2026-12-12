@@ -176,6 +176,31 @@ def _identify_parser(sub) -> None:
     g.add_argument("--no-read-partners", dest="read_partners", action="store_false",
                    help="do not take read verdicts from the same join or its reciprocal "
                         "product on other contigs")
+    g = p.add_argument_group(
+        "precaution",
+        "A break that rests on sister assemblies alone is medium confidence at most, "
+        "with a flag saying what the reads showed; it becomes high only when no read "
+        "crosses the join where crossing reads would be expected.")
+    g.add_argument("--break-scaffold-gaps", action="store_true",
+                   help="call breaks at scaffold gaps (joins the scaffolder made); by "
+                        "default they are reviewed, not broken")
+    g.add_argument("--low-mapq-hold", type=int, default=d.low_mapq_hold,
+                   help="reads at MAPQ >= 1 crossing a break that rests on sisters alone "
+                        "that send it to review")
+    g.add_argument("--min-expected-reads", type=float, default=d.min_expected_reads,
+                   help="crossing reads a real join would have (mean over control windows "
+                        "of the same shape in the contig's flanks) below which reads are "
+                        "uninformative at a break")
+    g.add_argument("--absence-max-p", type=float, default=d.absence_max_p,
+                   help="largest chance of no crossing read at a real join for which no "
+                        "crossing read makes a sister-supported break high")
+    g.add_argument("--anchor-min-ratio", type=float, default=d.anchor_min_ratio,
+                   help="share of reads at MAPQ >= --min-mapq at a break's anchors, relative "
+                        "to the control windows, below which reads are uninformative")
+    g.add_argument("--power-windows", type=int, default=d.power_windows,
+                   help="control windows per break for the expected crossing reads")
+    g.add_argument("--power-reach", type=int, default=d.power_reach,
+                   help="distance from the break within which control windows are placed")
     p.add_argument("-v", "--verbose", action="store_true")
 
 
@@ -185,8 +210,9 @@ def _break_parser(sub) -> None:
         help="split contigs at the breaks of an identify TSV",
         description=(
             "Split contigs of an input FASTA at the break positions of a misjoins TSV "
-            "(rows with action 'break' unless --actions says otherwise). Pieces are "
-            "named <contig>_b1, _b2, ...; the AGP maps them to the input contigs."
+            "(rows with action 'break' and confidence 'high' unless --actions and "
+            "--min-confidence say otherwise). Pieces are named <contig>_b1, _b2, ...; the "
+            "AGP maps them to the input contigs."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -199,6 +225,11 @@ def _break_parser(sub) -> None:
     p.add_argument("--assembly", default=None, help="use only this assembly's rows")
     p.add_argument("--actions", default="break",
                    help="comma-separated actions to apply, or 'all' for every row")
+    p.add_argument("--min-confidence", choices=["high", "medium", "low", "any"],
+                   default=breaker.DEFAULT_MIN_CONFIDENCE,
+                   help="apply rows of this confidence or higher: 'high' breaks are confirmed "
+                        "by reads (split reads, or no read crossing where reads would); "
+                        "'medium' adds breaks that rest on sister assemblies alone")
     p.add_argument("-t", "--threads", type=int, default=1, help="compression threads")
     p.add_argument("-v", "--verbose", action="store_true")
 
@@ -255,6 +286,10 @@ def run_identify(args) -> int:
         min_genotype_carriers=args.min_genotype_carriers, max_insert_bp=args.max_insert_bp,
         min_side_density=args.min_side_density, ref_span_gate=args.ref_span_gate,
         read_partners=args.read_partners, read_partner_max_ref_dist=args.read_partner_max_ref_dist,
+        break_scaffold_gaps=args.break_scaffold_gaps, low_mapq_hold=args.low_mapq_hold,
+        min_expected_reads=args.min_expected_reads, absence_max_p=args.absence_max_p,
+        anchor_min_ratio=args.anchor_min_ratio, power_windows=args.power_windows,
+        power_reach=args.power_reach,
     )
     try:
         idf.check_params(params)
@@ -289,7 +324,8 @@ def run_identify(args) -> int:
 
 def run_break(args) -> int:
     actions = None if args.actions == "all" else tuple(a for a in args.actions.split(",") if a)
-    breaks = breaker.read_breaks(args.tsv, actions, args.assembly)
+    min_conf = None if args.min_confidence == "any" else args.min_confidence
+    breaks = breaker.read_breaks(args.tsv, actions, args.assembly, min_conf)
     agp = args.agp
     if agp is None:
         base = args.output.name

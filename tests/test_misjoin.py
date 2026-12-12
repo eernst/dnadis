@@ -135,9 +135,9 @@ def test_repeat_array_piled_onto_one_reference_locus_is_flagged():
     jc = idf.decide("asm", j, _units(["contradicts"] * 4), idf.IdentifyParams(), [])
     assert (jc.call, jc.action, jc.confidence) == ("misjoin", "review", "low")
     assert "piled_side" in jc.flags
-    # a scaffold gap at the junction keeps the break
-    jc = idf.decide("asm", j, _units(["contradicts"] * 4), idf.IdentifyParams(),
-                    gaps=[(2_950_100, 2_950_200)])
+    # a scaffold gap at the junction keeps the break when gap breaks are asked for
+    jc = idf.decide("asm", j, _units(["contradicts"] * 4),
+                    idf.IdentifyParams(break_scaffold_gaps=True), gaps=[(2_950_100, 2_950_200)])
     assert (jc.call, jc.action) == ("misjoin", "break") and jc.confidence != "low"
     assert {"piled_side", "scaffold_gap"} <= set(jc.flags)
 
@@ -1133,9 +1133,18 @@ def test_decide_scaffold_gap_takes_the_break_and_reads_do_not_count():
     assert [(b.pos, b.lo, b.hi, b.kind) for b in jc.breaks] == [
         (2_950_100, 2_950_100, 2_950_200, "scaffold_gap")]
     assert "scaffold_gap" in jc.flags
+    # left to the scaffolder unless gap breaks are asked for
+    assert (jc.action, jc.confidence) == ("review", "low")
+    jc = idf.decide("asm", _junction(), units, idf.IdentifyParams(break_scaffold_gaps=True),
+                    gaps=[(100, 200), (2_950_100, 2_950_200)])
     idf.apply_reads(jc, [rd.ReadEvidence(split_reads=0, spanning=0)], rd.ReadParams())
     assert jc.action == "break"
-    jc2 = idf.decide("asm", _junction(), units, idf.IdentifyParams(), gaps=[(2_950_100, 2_950_200)])
+    # reads do not test a gap: its confidence is the sisters'
+    conf = jc.confidence
+    idf.apply_read_power(jc, True, idf.IdentifyParams(break_scaffold_gaps=True))
+    assert jc.confidence == conf and not any(f.startswith("reads_") for f in jc.flags)
+    jc2 = idf.decide("asm", _junction(), units, idf.IdentifyParams(break_scaffold_gaps=True),
+                     gaps=[(2_950_100, 2_950_200)])
     idf.apply_reads(jc2, [rd.ReadEvidence(split_reads=20, split_pos=2_950_100, spanning=0)],
                     rd.ReadParams())
     assert "reads_split" not in jc2.flags and jc2.breaks[0].pos == 2_950_100
@@ -1371,7 +1380,8 @@ def test_mark_telomere_at_break(arrays, side, pos):
     assert (jc.call, jc.confidence) == ("misjoin", "medium")
     idf.mark_telomere(jc, _telomere_contig(arrays), idf.IdentifyParams())
     assert jc.telomere[0] == side and jc.breaks[0].pos == pos
-    assert jc.confidence == "high" and "interstitial_telomere" in jc.flags
+    # the array places the break; a real fusion of chromosome ends carries one too
+    assert jc.confidence == "medium" and "interstitial_telomere" in jc.flags
     row = idf.call_rows(jc)[0]
     assert row["telomere_side"] == side and row["telomere_bp"] in ("2100", "4200")
     assert "telomere array" in row["evidence"]
@@ -1692,13 +1702,21 @@ def test_break_fasta_and_agp(tmp_path):
     fa.write_text(">a desc\nACGTACGTAC\nGTACGTACGT\n>b\nTTTTTGGGGG\n>c\nCCCCC\n")
     tsv = tmp_path / "m.tsv"
     _write_tsv(tsv, [
-        {"assembly": "x", "contig": "a", "break_pos": "5", "action": "break"},
-        {"assembly": "x", "contig": "a", "break_pos": "12", "action": "break"},
-        {"assembly": "x", "contig": "b", "break_pos": "5", "action": "review"},
+        {"assembly": "x", "contig": "a", "break_pos": "5", "action": "break",
+         "confidence": "high"},
+        {"assembly": "x", "contig": "a", "break_pos": "12", "action": "break",
+         "confidence": "high"},
+        {"assembly": "x", "contig": "b", "break_pos": "5", "action": "review",
+         "confidence": "low"},
+        {"assembly": "x", "contig": "c", "break_pos": "2", "action": "break",
+         "confidence": "medium"},
     ])
     breaks = breaker.read_breaks(tsv)
     assert breaks == {"a": [5, 12]}
-    assert breaker.read_breaks(tsv, None) == {"a": [5, 12], "b": [5]}
+    # breaks on sister evidence alone (medium) only when asked for
+    assert breaker.read_breaks(tsv, min_confidence="medium") == {"a": [5, 12], "c": [2]}
+    assert breaker.read_breaks(tsv, None, min_confidence=None) == {
+        "a": [5, 12], "b": [5], "c": [2]}
     out = tmp_path / "out.fasta.gz"
     agp = tmp_path / "out.agp"
     pieces = breaker.break_fasta(fa, breaks, out, agp, wrap=4)
@@ -1727,8 +1745,10 @@ def test_break_rejects_unknown_contig_and_multi_assembly_tsv(tmp_path):
         breaker.break_fasta(fa, {"zz": [2]}, tmp_path / "o.fa.gz", tmp_path / "o.agp")
     assert sorted(x.name for x in tmp_path.iterdir()) == ["in.fa"]
     tsv = tmp_path / "m.tsv"
-    _write_tsv(tsv, [{"assembly": "x", "contig": "a", "break_pos": "2", "action": "break"},
-                     {"assembly": "y", "contig": "a", "break_pos": "2", "action": "break"}])
+    _write_tsv(tsv, [{"assembly": "x", "contig": "a", "break_pos": "2", "action": "break",
+                      "confidence": "high"},
+                     {"assembly": "y", "contig": "a", "break_pos": "2", "action": "break",
+                      "confidence": "high"}])
     with pytest.raises(ValueError, match="several assemblies"):
         breaker.read_breaks(tsv)
     assert breaker.read_breaks(tsv, assembly="y") == {"a": [2]}
@@ -1799,15 +1819,21 @@ def test_identify_end_to_end(tmp_path):
     assert len(rows) == 1
     r = rows[0]
     assert (r["call"], r["action"]) == ("misjoin", "break")
+    # sisters alone, no reads: medium at most
+    assert r["confidence"] == "medium" and "no_read_evidence" in r["flags"].split(",")
     assert r["contradictors"] == "sisA,sisB"
     assert r["same_genotype_carriers"] == "derived"
     assert abs(int(r["break_pos"]) - 200_000) <= 1_000
 
-    # break the input with that row
+    # break the input with that row: only when medium breaks are asked for
     fa = tmp_path / "in.fa"
     fa.write_text(f">ptgX\n{target}\n")
-    assert main(["break", str(fa), str(root / "tgt" / "tgt.misjoins.tsv"),
-                 "-o", str(tmp_path / "broken.fa")]) == 0
+    tsv = str(root / "tgt" / "tgt.misjoins.tsv")
+    assert main(["break", str(fa), tsv, "-o", str(tmp_path / "kept.fa")]) == 0
+    agp = (tmp_path / "kept.agp").read_text().splitlines()
+    assert [ln.split("\t")[0] for ln in agp if not ln.startswith("#")] == ["ptgX"]
+    assert main(["break", str(fa), tsv, "-o", str(tmp_path / "broken.fa"),
+                 "--min-confidence", "medium"]) == 0
     agp = (tmp_path / "broken.agp").read_text().splitlines()
     assert [ln.split("\t")[0] for ln in agp if not ln.startswith("#")] == ["ptgX_b1", "ptgX_b2"]
 
@@ -1854,7 +1880,9 @@ def test_identify_copy_switch_end_to_end(tmp_path):
 
     fa = tmp_path / "in.fa"
     fa.write_text(f">ptgC\n{target}\n")
-    assert main(["break", str(fa), str(tsv), "-o", str(tmp_path / "broken.fa")]) == 0
+    assert r["confidence"] == "medium" and "no_read_evidence" in r["flags"].split(",")
+    assert main(["break", str(fa), str(tsv), "-o", str(tmp_path / "broken.fa"),
+                 "--min-confidence", "medium"]) == 0
     agp = [ln.split("\t") for ln in (tmp_path / "broken.agp").read_text().splitlines()
            if not ln.startswith("#")]
     assert [a[0] for a in agp] == ["ptgC_b1", "ptgC_b2"]
@@ -2532,3 +2560,137 @@ def test_secondary_alignments_count_when_asked(tmp_path):
     assert rd.read_evidence(bam, "ctg", 50_000, 50_000, 50_000, 50_000, p).spanning == 0
     p.secondary = True
     assert rd.read_evidence(bam, "ctg", 50_000, 50_000, 50_000, 50_000, p).spanning == 4
+
+
+# ---------------------------------------------------------------------------
+# Precaution: what reads could show at a break (read_power, apply_read_power)
+# ---------------------------------------------------------------------------
+def test_p_no_reads_poisson_negative_binomial_and_lower_bound():
+    import math
+    m, sd, p0 = rd.p_no_reads([10] * 20)
+    assert (m, sd) == (10, 0) and p0 == pytest.approx(math.exp(-10))
+    assert rd.p_no_reads([]) == (0.0, 0.0, 1.0)
+    # counts that vary more than a Poisson: negative binomial, a larger chance of 0
+    _, _, p_nb = rd.p_no_reads([2, 18] * 10)
+    assert p_nb > math.exp(-10)
+    # two uneven windows put the mean's lower bound near 0
+    assert rd.p_no_reads([2, 8])[2] > 0.5
+
+
+def test_control_starts_stay_in_reach_and_out_of_the_junction():
+    starts = rd.control_starts(100_000, 110_000, 400_000, 50_000, [(95_000, 115_000)], 20)
+    assert starts and len(starts) <= 20
+    for s in starts:
+        assert 50_000 <= s <= 150_000 and (s + 10_000 <= 95_000 or s >= 115_000)
+    mid = 105_000
+    dist = [abs(s + 5_000 - mid) for s in starts]
+    assert dist == sorted(dist)
+    # a contig with no room beside the junction gives no controls
+    assert rd.control_starts(0, 10_000, 12_000, 50_000, [(0, 12_000)], 20) == []
+
+
+def _write_tiled_bam(path, reads, length):
+    """Indexed BAM of (name, start, read length, MAPQ) full-length alignments."""
+    pysam = pytest.importorskip("pysam")
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "ctg", "LN": length}]}
+    with pysam.AlignmentFile(str(path), "wb", header=header) as out:
+        for name, start, n, q in sorted(reads, key=lambda x: x[1]):
+            a = pysam.AlignedSegment()
+            a.query_name = name
+            a.query_sequence = "A" * n
+            a.reference_id = 0
+            a.reference_start = start
+            a.cigartuples = [(0, n)]
+            a.mapping_quality = q
+            out.write(a)
+    pysam.index(str(path))
+    return rd.open_alignments(path)
+
+
+def _tiled_reads(length, step=1_000, n=20_000, q=60, skip=None, low_mapq=None):
+    """Reads of *n* bp every *step* bp; none crossing *skip* (lo, hi);
+    MAPQ 0 for reads starting in *low_mapq* (lo, hi)."""
+    reads = []
+    for i, s in enumerate(range(0, length - n, step)):
+        if skip and s < skip[1] and s + n > skip[0]:
+            continue
+        mq = 0 if low_mapq and low_mapq[0] <= s < low_mapq[1] else q
+        reads.append((f"r{i}", s, n, mq))
+    return reads
+
+
+def test_read_power_expects_reads_where_none_cross(tmp_path):
+    length = 600_000
+    bam = _write_tiled_bam(tmp_path / "a.bam", _tiled_reads(length, skip=(300_000, 301_000)), length)
+    w = rd.read_power(bam, "ctg", length, 300_000, 301_000, rd.ReadParams())
+    # a 1 kb window plus 2 kb on each side: 20 kb reads every 1 kb give ~15
+    assert len(w.controls) == 20 and 14 <= w.expected <= 16
+    assert w.crossing_any == 0 and w.p_none < 1e-4
+    assert w.anchors_unique(0.8)
+    assert rd.read_power(bam, "other", 1, 0, 1, rd.ReadParams()) is None
+
+
+def test_read_power_anchor_test_fails_where_reads_place_with_mapq_0(tmp_path):
+    length = 600_000
+    reads = _tiled_reads(length, skip=(300_000, 301_000), low_mapq=(270_000, 331_000))
+    bam = _write_tiled_bam(tmp_path / "a.bam", reads, length)
+    w = rd.read_power(bam, "ctg", length, 300_000, 301_000, rd.ReadParams())
+    assert w.expected > 3 and not w.anchors_unique(0.8)
+
+
+def test_read_power_counts_low_mapq_crossings(tmp_path):
+    length = 600_000
+    reads = _tiled_reads(length, low_mapq=(281_000, 299_000))
+    bam = _write_tiled_bam(tmp_path / "a.bam", reads, length)
+    w = rd.read_power(bam, "ctg", length, 300_000, 301_000, rd.ReadParams(min_mapq=20))
+    assert w.crossing_any >= 3
+    # MAPQ 0 reads count at any MAPQ only
+    assert w.crossing_low < w.crossing_any
+
+
+def _power(expected=15.0, p_none=1e-5, crossing_any=0, crossing_low=0, n=20,
+           anchors=(1.0, 1.0), control=1.0):
+    return rd.ReadPower([int(expected)] * n, expected, 0.0, p_none, anchors, control,
+                        crossing_any, crossing_low)
+
+
+def _sister_break():
+    jc = idf.decide("asm", _junction(), _units(["contradicts"] * 4), idf.IdentifyParams(), [])
+    assert (jc.action, jc.confidence) == ("break", "high")
+    return jc
+
+
+@pytest.mark.parametrize("power, action, confidence, flag", [
+    (None, "break", "medium", "no_read_evidence"),
+    ([_power(crossing_low=3, crossing_any=3)], "review", "low", "reads_span_low_mapq"),
+    ([_power(expected=1.0, p_none=0.4)], "break", "medium", "reads_uninformative"),
+    ([_power(n=3)], "break", "medium", "reads_uninformative"),
+    ([_power(anchors=(0.2, 1.0))], "break", "medium", "reads_uninformative"),
+    ([None], "break", "medium", "reads_uninformative"),
+    ([_power()], "break", "high", "reads_absent"),
+    ([_power(p_none=0.1)], "break", "medium", "reads_inconclusive"),
+    ([_power(crossing_any=1, crossing_low=1)], "break", "medium", "reads_inconclusive"),
+])
+def test_apply_read_power_caps_sister_only_breaks(power, action, confidence, flag):
+    jc = _sister_break()
+    jc.power = power or []
+    idf.apply_read_power(jc, power is not None, idf.IdentifyParams())
+    assert (jc.action, jc.confidence, flag in jc.flags) == (action, confidence, True)
+
+
+def test_apply_read_power_leaves_read_confirmed_breaks():
+    jc = _sister_break()
+    idf.apply_reads(jc, [rd.ReadEvidence(split_reads=10, split_pos=2_950_000, spanning=0)],
+                    rd.ReadParams())
+    idf.apply_read_power(jc, True, idf.IdentifyParams())
+    assert (jc.action, jc.confidence) == ("break", "high")
+    assert not any(f in jc.flags for f in ("reads_uninformative", "reads_inconclusive"))
+
+
+def test_read_power_columns_in_rows():
+    jc = _sister_break()
+    jc.power = [_power()]
+    idf.apply_read_power(jc, True, idf.IdentifyParams())
+    row = idf.call_rows(jc)[0]
+    assert row["expected_spanning"] == "15.0" and row["reads_spanning_any_mapq"] == "0"
+    assert float(row["p_no_spanning"]) == pytest.approx(1e-5)

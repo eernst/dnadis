@@ -21,6 +21,8 @@ from dnadis.utils.logging_config import get_logger
 logger = get_logger("misjoin")
 
 DEFAULT_ACTIONS = ("break",)
+CONFIDENCE_RANK = {"low": 0, "medium": 1, "high": 2}
+DEFAULT_MIN_CONFIDENCE = "high"
 
 
 @dataclass(frozen=True)
@@ -34,13 +36,18 @@ class Piece:
 def read_breaks(
     tsv: Path, actions: Optional[Sequence[str]] = DEFAULT_ACTIONS,
     assembly: Optional[str] = None,
+    min_confidence: Optional[str] = DEFAULT_MIN_CONFIDENCE,
 ) -> Dict[str, List[int]]:
     """contig -> sorted unique break positions from an identify TSV.
 
     Rows whose ``action`` is not in *actions* are skipped (None: use every
-    row).  With *assembly*, only that assembly's rows are used; a TSV
-    holding several assemblies needs it.
+    row), as are rows below *min_confidence* (None: any confidence): by
+    default only ``high`` breaks are applied, those confirmed by reads (or
+    by a well-powered absence of reads across the join).  With *assembly*,
+    only that assembly's rows are used; a TSV holding several assemblies
+    needs it.
     """
+    floor = None if min_confidence is None else CONFIDENCE_RANK[min_confidence]
     out: Dict[str, Set[int]] = defaultdict(set)
     seen_asm: Set[str] = set()
     with open_maybe_gzip(Path(tsv), "rt") as fh:
@@ -50,6 +57,8 @@ def read_breaks(
                 continue
             seen_asm.add(asm)
             if actions is not None and row.get("action") not in actions:
+                continue
+            if floor is not None and CONFIDENCE_RANK.get(row.get("confidence", ""), -1) < floor:
                 continue
             out[row["contig"]].add(int(row["break_pos"]))
     if assembly is None and len(seen_asm) > 1:
