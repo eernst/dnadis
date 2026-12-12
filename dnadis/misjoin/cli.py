@@ -182,8 +182,10 @@ def _identify_parser(sub) -> None:
         "with a flag saying what the reads showed; it becomes high only when no read "
         "crosses the join where crossing reads would be expected.")
     g.add_argument("--break-scaffold-gaps", action="store_true",
-                   help="call breaks at scaffold gaps (joins the scaffolder made); by "
-                        "default they are reviewed, not broken")
+                   help="call breaks at scaffold gaps (joins the scaffolder made), medium "
+                        "confidence at most since reads do not test them (misjoin break "
+                        "applies them with --min-confidence medium); by default they are "
+                        "reviewed, not broken")
     g.add_argument("--low-mapq-hold", type=int, default=d.low_mapq_hold,
                    help="reads at MAPQ >= 1 crossing a break that rests on sisters alone "
                         "that send it to review")
