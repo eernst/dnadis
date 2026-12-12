@@ -2,8 +2,11 @@
 
 Per target assembly:
 
-1. Junctions: switches between reference chromosomes along a contig, from
-   ``<asm>.macro_blocks.tsv`` (``junctions.py``).
+1. Junctions: switches between reference chromosomes along a contig, and
+   switches between two copies of one chromosome (a reference stretch that
+   occurs twice along the contig), from ``<asm>.macro_blocks.tsv``
+   (``junctions.py``; ``junction_type`` ``chromosome_switch`` or
+   ``copy_switch``).
 2. Sister evidence (when the results folder, or ``--sister-results``, holds
    other assemblies): the junction neighbourhoods are aligned against every
    other assembly's chromosome contigs (``sisters.py``).
@@ -62,11 +65,31 @@ with sisters).
 Units are counted once per source: the units of assemblies derived from one
 another (``derived``) that share a status count as one.
 
+A copy switch is called like a chromosome switch, but is broken without
+reads only when sister assemblies put its two flanks on different copies
+(below): a segmental duplication present only in this assembly is
+contradicted by sisters lacking it just as a join of two copies is, so
+otherwise a ``break`` becomes ``review`` (flag ``copy_unconfirmed``), and
+reads that split it break it.  The identity of each
+side to the reference is reported (``left_identity``/``right_identity``):
+copies of different lineages often differ in divergence from the reference,
+which supports a switch but is not needed for one.  Sister assemblies that
+hold the copies in separate units (or haplotypes of one run, one copy
+each) say whether the two flanks are closest to
+different copies (``different_copy_sisters``, flag
+``flanks_on_different_copies`` when none puts them on one copy) or to one
+(``same_copy_sisters``, flag ``flanks_on_one_copy`` when none puts them on
+different copies), see ``sisters.copy_placement``; for an assembly with
+two or more units, each flank's identity to every unit comes from a second
+alignment of the copy-switch regions that keeps secondaries
+(``_copy_switch_hits``).
+
 A short run of another chromosome (contig extent under ``max_insert_bp``)
 between two runs of one chromosome gives two junctions; a break at either
 would cut that chromosome, so a ``misjoin`` call there becomes
 ``insertion`` (review, flag ``short_insert``), unless the break is at a
-scaffold gap.  A run within the other side's extent on the contig (flag
+scaffold gap.  Between two copies of one chromosome such runs are dropped
+and the copy switch spans them (``junctions.bridge_copy_switches``).  A run within the other side's extent on the contig (flag
 ``nested_runs``: a macro block of the outer chromosome reaches across it)
 is an insertion in that block; its junction, and the junction at its other
 edge where the outer chromosome resumes, are not broken without reads.
@@ -99,6 +122,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -108,6 +132,7 @@ from dnadis.detection.telomere import DEFAULT_TELOMERE_MOTIF, telomere_arrays
 from dnadis.misjoin import reads as rd
 from dnadis.misjoin import sisters as sis
 from dnadis.misjoin.junctions import (
+    COPY_SWITCH,
     Junction,
     find_junctions,
     find_partners,
@@ -124,18 +149,19 @@ logger = get_logger("misjoin")
 
 COLUMNS = [
     "assembly", "contig", "contig_len", "junction_id", "break_id",
-    "break_pos", "break_lo", "break_hi", "break_kind",
+    "break_pos", "break_lo", "break_hi", "break_kind", "junction_type",
     "call", "action", "confidence",
     "left_ref", "left_ref_pos", "left_strand", "left_aligned_bp",
-    "left_contig_start", "left_contig_end",
+    "left_contig_start", "left_contig_end", "left_identity",
     "right_ref", "right_ref_pos", "right_strand", "right_aligned_bp",
-    "right_contig_start", "right_contig_end",
-    "ref_gap_start", "ref_gap_end",
+    "right_contig_start", "right_contig_end", "right_identity",
+    "ref_gap_start", "ref_gap_end", "ref_repeat_start", "ref_repeat_end", "ref_repeat_bp",
     "core_type", "core_start", "core_end", "core_copies", "tandem_start", "tandem_end",
     "telomere_side", "telomere_start", "telomere_end", "telomere_bp",
     "n_sister_units", "n_carry", "n_nearby", "n_carry_same_genotype", "n_spans", "n_contradict",
     "n_ends", "n_absent",
     "carriers", "nearby", "same_genotype_carriers", "contradictors",
+    "different_copy_sisters", "same_copy_sisters",
     "reads_split", "reads_split_pos", "reads_split_through", "reads_spanning",
     "partner_junction", "read_partner", "flags", "evidence",
 ]
@@ -145,6 +171,9 @@ COLUMNS = [
 class IdentifyParams:
     min_block_bp: int = 10_000
     min_side_bp: int = 50_000
+    min_copy_repeat_bp: int = 1_000_000
+    min_copy_repeat_frac: float = 0.5
+    min_copy_side_bp: int = 500_000
     min_contradict: int = 2
     shared_min_bp: int = 1_000
     repeat_min_copies: int = 3
@@ -163,6 +192,16 @@ class IdentifyParams:
     read_partner_max_ref_dist: int = 200_000
     sisters: sis.SisterParams = field(default_factory=sis.SisterParams)
     reads: rd.ReadParams = field(default_factory=rd.ReadParams)
+
+
+def check_params(p: IdentifyParams) -> None:
+    """Raise ValueError for settings that cannot give sound calls."""
+    if 0 < p.min_copy_repeat_bp <= p.sisters.carry_tol:
+        # a sister holding one copy would chain the two flanks as one
+        raise ValueError(
+            f"the copy-switch repeat ({p.min_copy_repeat_bp:,} bp) must be longer than "
+            f"the diagonal drift allowed along a sister contig that carries a join "
+            f"({p.sisters.carry_tol:,} bp)")
 
 
 @dataclass
@@ -194,6 +233,7 @@ class JunctionCall:
     # its reads per break) and this junction's reads at any MAPQ
     read_partner: Optional[Tuple[str, str, int, List[Optional[rd.ReadEvidence]]]] = None
     any_mapq_reads: List[rd.ReadEvidence] = field(default_factory=list)
+    copy_placement: Dict[str, str] = field(default_factory=dict)   # sister -> same | different
 
 
 # ---------------------------------------------------------------------------
@@ -419,6 +459,19 @@ def decide(
     jc = JunctionCall(asm, j, call, action, confidence, breaks, units, core, copies)
     if lacking:
         jc.flags.append("same_genotype_lacks_sequence")
+    if j.kind == COPY_SWITCH:
+        jc.copy_placement = sis.copy_placement(units, p.sisters.close_identity_delta)
+        placed = set(jc.copy_placement.values())
+        if placed == {"different"}:
+            jc.flags.append("flanks_on_different_copies")
+        elif placed == {"same"}:
+            jc.flags.append("flanks_on_one_copy")
+        if action == "break" and placed != {"different"}:
+            # a duplication private to this assembly is contradicted by every
+            # sister just as a join of two copies is; only flanks on different
+            # copies (or reads, applied later) tell them apart
+            jc.action, jc.confidence = "review", "low"
+            jc.flags.append("copy_unconfirmed")
     if is_homeolog_switch(j):
         jc.flags.append("homeolog_switch")
     if sis.nested(j):
@@ -475,12 +528,15 @@ def _side_density(s) -> float:
 def mark_short_inserts(calls: Sequence[JunctionCall], max_bp: int) -> None:
     """Turn misjoin calls around a short run between two runs of one chromosome
     into insertions (*calls*: the junctions in contig order).  Breaks at
-    scaffold gaps are kept: cutting both gaps lifts a scaffolded contig out."""
+    scaffold gaps are kept: cutting both gaps lifts a scaffolded contig out.
+    Copy switches are left alone: the run between two of them is a copy of
+    that chromosome, not an insert in it."""
     for a, b in zip(calls, calls[1:]):
         ja, jb = a.junction, b.junction
         mid = ja.right
         if (ja.contig != jb.contig or jb.index != ja.index + 1
-                or ja.left.ref_id != jb.right.ref_id or mid.qend - mid.qstart >= max_bp):
+                or ja.left.ref_id != jb.right.ref_id or mid.qend - mid.qstart >= max_bp
+                or COPY_SWITCH in (ja.kind, jb.kind)):
             continue
         for jc in (a, b):
             if jc.call in ("misjoin", "repeat_misjoin") and "scaffold_gap" not in jc.flags:
@@ -750,6 +806,20 @@ def _fmt(v) -> str:
 
 def _evidence_text(jc: JunctionCall) -> str:
     parts = []
+    j = jc.junction
+    if j.kind == COPY_SWITCH and j.repeat is not None:
+        r = j.repeat
+        ident = ""
+        if j.left.identity is not None and j.right.identity is not None:
+            ident = (f"; identity to the reference {j.left.identity:.3f} left, "
+                     f"{j.right.identity:.3f} right")
+        parts.append(f"copy switch: {j.left.ref_id} {r.ref_start:,}-{r.ref_end:,} on both sides "
+                     f"({r.bp:,} bp shared){ident}")
+    if jc.copy_placement:
+        diff = [a for a, v in jc.copy_placement.items() if v == "different"]
+        same = [a for a, v in jc.copy_placement.items() if v == "same"]
+        parts.append(f"sisters with separate copies: {len(diff)} put the flanks on different "
+                     f"copies, {len(same)} on one")
     if jc.units:
         n = {s: len(_status(jc.units, s)) for s in sis._UNIT_ORDER}
         parts.append(
@@ -823,6 +893,7 @@ def call_rows(jc: JunctionCall) -> List[Dict[str, str]]:
             "break_lo": b.lo,
             "break_hi": b.hi,
             "break_kind": b.kind,
+            "junction_type": j.kind,
             "call": jc.call,
             "action": jc.action,
             "confidence": jc.confidence,
@@ -832,14 +903,19 @@ def call_rows(jc: JunctionCall) -> List[Dict[str, str]]:
             "left_aligned_bp": j.left.aligned_bp,
             "left_contig_start": j.left.qstart,
             "left_contig_end": j.left.qend,
+            "left_identity": j.left.identity,
             "right_ref": j.right.ref_id,
             "right_ref_pos": j.right.ref_pos,
             "right_strand": j.right.strand,
             "right_aligned_bp": j.right.aligned_bp,
             "right_contig_start": j.right.qstart,
             "right_contig_end": j.right.qend,
+            "right_identity": j.right.identity,
             "ref_gap_start": j.start,
             "ref_gap_end": j.end,
+            "ref_repeat_start": j.repeat.ref_start if j.repeat else None,
+            "ref_repeat_end": j.repeat.ref_end if j.repeat else None,
+            "ref_repeat_bp": j.repeat.bp if j.repeat else None,
             "core_type": jc.core[0] if jc.core else None,
             "core_start": jc.core[1] if jc.core else None,
             "core_end": jc.core[2] if jc.core else None,
@@ -862,6 +938,9 @@ def call_rows(jc: JunctionCall) -> List[Dict[str, str]]:
             "nearby": names("nearby"),
             "same_genotype_carriers": names("carries_same_genotype"),
             "contradictors": names("contradicts"),
+            "different_copy_sisters": ",".join(
+                a for a, v in jc.copy_placement.items() if v == "different"),
+            "same_copy_sisters": ",".join(a for a, v in jc.copy_placement.items() if v == "same"),
             "reads_split": ev.split_reads if ev else None,
             "reads_split_pos": ev.split_pos if ev else None,
             "reads_split_through": ev.split_through if ev and ev.split_pos is not None else None,
@@ -1097,10 +1176,17 @@ def _sister_units(
     name: str, j: Junction, sister_asms: Dict[str, sis.SisterAssembly],
     region_hits: Dict[str, List[sis.Hit]], p: sis.SisterParams,
     derived: Optional[Dict[str, Set[str]]] = None,
+    copy_hits: Optional[Dict[str, List[sis.Hit]]] = None,
 ) -> List[sis.UnitEvidence]:
     """Evidence of every eligible sister unit (``SisterAssembly.covers``);
     assemblies derived from the target's contigs, or it from theirs, are
-    skipped, and units of assemblies derived from one another share a source."""
+    skipped, and units of assemblies derived from one another share a source.
+
+    At a copy switch, the flank identities of the units of an assembly with
+    two or more units come from *copy_hits* (sister -> the region's
+    alignments with secondaries, ``sis.flank_identities``) and are None for
+    a sister missing from it: primary alignments put a flank on one copy
+    only, an arbitrary one where the copies are nearly identical."""
     skip = {name} | (derived or {}).get(name, set())
     source = sis.sources(sister_asms, derived or {})
     sides = [(j.left.ref_id, j.left.subgenome), (j.right.ref_id, j.right.subgenome)]
@@ -1115,6 +1201,7 @@ def _sister_units(
             if s.covers(label, sides, p.min_chrom_frac):
                 ev = sis.evaluate_unit(j, h, label, contigs, p)
                 ev.source = source[sname] + label[len(sname):]
+                ev.assembly, ev.assembly_source = sname, source[sname]
                 units.append(ev)
                 inputs.append((h, label, contigs))
     # flanks either side of the switch the stopping units show; a unit that
@@ -1125,9 +1212,43 @@ def _sister_units(
             ev = sis.evaluate_unit(j, h, label, contigs, p, flanks=flanks)
             old = units[i]
             if (ev.left_contig or not old.left_contig) and (ev.right_contig or not old.right_contig):
-                ev.source = old.source
+                ev.source, ev.assembly, ev.assembly_source = (
+                    old.source, old.assembly, old.assembly_source)
                 units[i] = ev
+    if j.kind == COPY_SWITCH:
+        _copy_identities(j, units, [c for _, _, c in inputs], flanks, copy_hits, p)
     return units
+
+
+def _copy_identities(
+    j: Junction, units: List[sis.UnitEvidence], contigs: List[Set[str]],
+    flanks: Optional[Tuple[Tuple[int, int], Tuple[int, int]]],
+    copy_hits: Optional[Dict[str, List[sis.Hit]]], p: sis.SisterParams,
+) -> None:
+    """Flank identities of the units of each assembly with two or more units,
+    from *copy_hits* (see ``_sister_units``).  All units of an assembly are
+    measured on the same flanks: the refined ones, unless a unit with a
+    contig on a side finds none there, then the junction's own."""
+    n_units = Counter(u.assembly for u in units)
+    by_asm: Dict[str, List[int]] = {}
+    for i, u in enumerate(units):
+        if n_units[u.assembly] >= 2:
+            by_asm.setdefault(u.assembly, []).append(i)
+    for asm, idx in by_asm.items():
+        for i in idx:
+            units[i].left_identity = units[i].right_identity = None
+        if copy_hits is None or asm not in copy_hits:
+            continue
+        for f in [flanks, sis.junction_flanks(j, p.flank)] if flanks else [
+                sis.junction_flanks(j, p.flank)]:
+            got = [sis.flank_identities(copy_hits[asm], contigs[i], f, p) for i in idx]
+            if f is not flanks or all(
+                    (li is not None or not units[i].left_contig)
+                    and (ri is not None or not units[i].right_contig)
+                    for i, (li, ri) in zip(idx, got)):
+                break
+        for i, (li, ri) in zip(idx, got):
+            units[i].left_identity, units[i].right_identity = li, ri
 
 
 def _call_read_evidence(
@@ -1157,6 +1278,43 @@ def _call_read_evidence(
     return evs
 
 
+def _copy_switch_hits(
+    junctions: Dict[str, List[Junction]],
+    regions: List[sis.Region],
+    sister_asms: Dict[str, sis.SisterAssembly],
+    seqs: Dict[Tuple[str, str], str],
+    work_dir: Path,
+    threads: int,
+    jobs: int,
+    derived: Dict[str, Set[str]],
+    executor=None,
+    cluster_config=None,
+) -> Dict[str, Dict[str, List[sis.Hit]]]:
+    """sister -> region name -> alignments with secondaries, for the regions
+    of copy switches and the sisters holding their subgenomes in two or
+    more units (see ``_sister_units``).  A failed alignment leaves the
+    sister out, so its copy placement is not called."""
+    found = (sis.region_for(regions, name, j) for name, js in junctions.items()
+             for j in js if j.kind == COPY_SWITCH)
+    wanted = list({r.name: r for r in found if r is not None}.values())
+    multi = {n: s for n, s in sister_asms.items() if len(s.units(sorted(s.subgenomes))) >= 2}
+    if not wanted or not multi:
+        return {}
+    plan = _query_files(multi, wanted, seqs, work_dir, "copies", derived)
+    if not plan:
+        return {}
+    logger.info(f"Aligning {len(wanted)} copy-switch regions to {len(plan)} sister "
+                f"assemblies with secondaries")
+    try:
+        pafs = _run_alignments(plan, multi, threads, jobs, copies=True,
+                               executor=executor, cluster_config=cluster_config)
+    except RuntimeError as e:
+        logger.warning(f"Copy-switch alignments failed; copy placement is not called: {e}")
+        return {}
+    by_name = {r.name: r for r in wanted}
+    return {name: sis.parse_sister_paf(paf, by_name) for name, paf in pafs.items()}
+
+
 def identify(
     inputs: IdentifyInputs,
     work_dir: Path,
@@ -1178,6 +1336,7 @@ def identify(
     shared segment can set two breaks.  *executor*/*cluster_config* submit
     the sister alignments as SLURM jobs (see ``_run_alignments``).
     """
+    check_params(params)
     junctions: Dict[str, List[Junction]] = {}
     partners: Dict[str, Dict[str, str]] = {}
     matches: Dict[str, Dict[str, List[Tuple[int, str, str]]]] = {}
@@ -1185,7 +1344,9 @@ def identify(
         a = inputs.targets[name]
         _, chromosomes = read_reference_lengths(a.directory.parent)
         js = find_junctions(read_macro_blocks(a.macro_blocks, chromosomes),
-                            params.min_block_bp, params.min_side_bp, params.ref_span_gate)
+                            params.min_block_bp, params.min_side_bp, params.ref_span_gate,
+                            params.min_copy_repeat_bp, params.min_copy_side_bp,
+                            params.min_copy_repeat_frac, params.max_insert_bp)
         joins = (matching_joins(js, params.read_partner_max_ref_dist)
                 if params.read_partners and name in inputs.bams else {})
         if contigs is not None:
@@ -1201,7 +1362,8 @@ def identify(
         junctions[name] = js
         partners[name] = find_partners(js, params.partner_max_ref_dist)
         matches[name] = joins
-        logger.info(f"{name}: {len(js)} reference-chromosome junctions in "
+        n_copy = sum(j.kind == COPY_SWITCH for j in js)
+        logger.info(f"{name}: {len(js)} junctions ({n_copy} copy switches) in "
                     f"{len({j.contig for j in js})} contigs")
 
     sister_asms: Dict[str, sis.SisterAssembly] = {}
@@ -1233,6 +1395,8 @@ def identify(
             sister_asms.pop(failed, None)
         by_name = {r.name: r for r in regions}
         hits = {name: sis.parse_sister_paf(paf, by_name) for name, paf in pafs.items()}
+        copy_hits = _copy_switch_hits(junctions, regions, sister_asms, seqs, work_dir,
+                                      threads, jobs, inputs.derived, executor, cluster_config)
 
         # sister units per junction; probes around the break for repeat copies
         probes: List[sis.Region] = []
@@ -1243,7 +1407,10 @@ def identify(
                 region = sis.region_for(regions, name, j)
                 rh = {s: hits[s].get(region.name, []) for s in hits} if region else {}
                 key = (name, j.junction_id)
-                units[key] = _sister_units(name, j, sister_asms, rh, sp, inputs.derived)
+                ch = None
+                if region and j.kind == COPY_SWITCH:
+                    ch = {s: copy_hits[s].get(region.name, []) for s in copy_hits}
+                units[key] = _sister_units(name, j, sister_asms, rh, sp, inputs.derived, ch)
                 if any(u.status in ("carries", "nearby") for u in units[key]):
                     continue
                 breaks, core = locate_breaks(j, units[key], params.shared_min_bp,

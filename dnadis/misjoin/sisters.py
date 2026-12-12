@@ -29,7 +29,9 @@ flank is followed along the junction contig as a chain of collinear hits
 ``nearby``
     Both flanks lie on one sister contig within ``near_dist`` of each other,
     but not collinear (an inversion or rearrangement near the join): the two
-    chromosomes' sequences are neighbours in the sister as well.
+    chromosomes' sequences are neighbours in the sister as well.  Not at a
+    copy switch, where a sister holding one copy of the chromosome has the
+    two flanks on one contig, the length of the repeated stretch apart.
 ``carries_same_genotype``
     As ``carries`` or ``nearby``, but the sister is the same genotype (gap-compressed
     identity of the chain >= ``same_genotype_identity``): an assembly built
@@ -54,6 +56,14 @@ The flanks come from the reference junction (``junction_flanks``).  When the
 units that stop at the junction show other-side sequence inside a flank,
 every unit is evaluated again on flanks either side of the switch they show
 (``refined_flanks``).
+
+A copy switch (two copies of one chromosome joined, ``junctions.py``) is
+evaluated the same way: a sister holding one copy aligns the two flanks to
+its chromosome megabases apart, at the two places the repeated reference
+stretch ends and starts, so it contradicts the join unless it carries the
+same duplication.  An assembly holding the copies in separate units, or
+haplotype assemblies of one run holding one copy each, also show which
+copy each flank is closest to (``copy_placement``).
 
 Units of any status whose chains reach ``same_genotype_identity`` are marked
 ``same_genotype``: independent assemblies of one inbred line (or of the same
@@ -98,6 +108,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from dnadis.alignment.external_tools import get_minimap2_exe
 from dnadis.misjoin.junctions import (
+    COPY_SWITCH,
     Junction,
     chromosome_number,
     read_macro_blocks,
@@ -564,9 +575,10 @@ def align_sister(
     """Align junction regions (or, with *copies*, segments) to a sister.
 
     Query = regions cut from the junction contigs, target = the sister's
-    chromosome contigs.  For copy counting, secondary alignments are kept
-    (``-N 200 -p 0.1``) so every copy of a repeat inside the probe is
-    reported, even where the probe's own locus scores far higher.
+    chromosome contigs.  For copy counting, and for the flank identities of
+    copy switches, secondary alignments are kept (``-N 200 -p 0.1``) so
+    every copy of a repeat inside the probe is reported, even where the
+    probe's own locus scores far higher.
     Reused while newer than both inputs.
     """
     if output_is_current(paf_gz, query_fasta, sister_fasta):
@@ -710,6 +722,10 @@ class UnitEvidence:
     identity: Optional[float] = None
     same_genotype: bool = False
     source: str = ""                  # assemblies derived from one another share one
+    assembly: str = ""                # the sister assembly the unit belongs to
+    assembly_source: str = ""         # the source of that assembly (``sources``)
+    left_identity: Optional[float] = None    # chain identity on each side
+    right_identity: Optional[float] = None
 
 
 def _overlap(a0: int, a1: int, b0: int, b1: int) -> int:
@@ -864,6 +880,10 @@ def evaluate_unit(
         rchain = _chain(use, ranchor, rightward=False, tol=p.chain_tol)
         ev.x_right = min(h.rstart for h in rchain)
     ev.identity = round(_chain_identity(lchain + rchain), 5)
+    if lchain:
+        ev.left_identity = round(_chain_identity(lchain), 5)
+    if rchain:
+        ev.right_identity = round(_chain_identity(rchain), 5)
     ev.same_genotype = ev.identity >= p.same_genotype_identity
 
     if lchain and rchain and lc == rc:
@@ -874,7 +894,10 @@ def evaluate_unit(
         collinear = lanchor.strand == ranchor.strand and (
             connected or abs(lend.diag() - rstart.diag()) <= p.carry_tol
             or _walks_across(use, lanchor, ranchor, lend, rstart, (l0, l1), (r0, r1), p))
-        near = abs(lend.sister_at_right() - rstart.sister_at_left()) <= p.near_dist
+        # at a copy switch, a sister holding one copy has both flanks on one
+        # contig, as far apart as the repeated reference stretch is long
+        near = j.kind != COPY_SWITCH and \
+            abs(lend.sister_at_right() - rstart.sister_at_left()) <= p.near_dist
         if same_geno and (collinear or near):
             ev.status = "carries_same_genotype"
             return ev
@@ -904,6 +927,85 @@ def evaluate_unit(
         ev.right_continues = (s if start.strand == "+" else start.slen - s) >= p.min_extend
     ev.status = "contradicts" if (ev.left_continues or ev.right_continues) else "ends"
     return ev
+
+
+def flank_identities(
+    hits: List[Hit], contigs: Set[str], flanks: Tuple[Tuple[int, int], Tuple[int, int]],
+    p: SisterParams,
+) -> Tuple[Optional[float], Optional[float]]:
+    """Chain identity of each flank to a unit's contigs, secondaries included.
+
+    *hits* come from an alignment that keeps secondaries
+    (``align_sister(copies=True)``), so a flank gets an identity to every
+    unit holding a copy of it, not only to the one its primary alignment
+    went to.  The flank's chain is built as in ``evaluate_unit``, on the
+    unit's contig with the most aligned bp in the flank.
+    """
+    use = [h for h in hits if h.sister in contigs
+           and h.identity >= p.min_identity and h.rend - h.rstart >= p.min_aln]
+    out: List[Optional[float]] = []
+    for (lo, hi), rightward in ((flanks[0], True), (flanks[1], False)):
+        c = _best_contig(use, lo, hi, p.min_flank_bp)
+        if c is None:
+            out.append(None)
+            continue
+        chain = _chain(use, _anchor(use, c, lo, hi), rightward, p.chain_tol)
+        out.append(round(_chain_identity(chain), 5))
+    return out[0], out[1]
+
+
+def copy_placement(
+    units: Sequence[UnitEvidence], delta: float,
+) -> Dict[str, str]:
+    """Per sister with two or more units: whether the junction's two flanks
+    are closest to one unit (``same``) or to different ones (``different``).
+
+    A sister is an assembly, or the assemblies of one source
+    (``UnitEvidence.assembly_source``: haplotypes of one run, ``derived``)
+    when each of them has a single unit, keyed by their names joined with
+    ``+``.  The
+    closest unit of a flank is the one whose chain on that side has the
+    highest identity, at least *delta* above every other unit of that
+    sister with a chain there; a sister where either side has no such unit
+    is left out.  The junction regions are aligned without secondary
+    alignments, so within one assembly a flank aligns to one copy only, and
+    to an arbitrary one where the copies are nearly identical; for an
+    assembly with two or more units the identities must therefore come from
+    an alignment that keeps secondaries (``flank_identities``, which
+    ``identify`` uses), and without one the unit's identities are None.
+    Assemblies of one source are aligned separately, so their primary
+    identities can be compared.  At a copy switch, a sister holding the copies in
+    separate units (``query_subgenome`` groups, or one copy per haplotype)
+    puts the two flanks in different units when they come from different
+    copies.
+    """
+    by_asm: Dict[str, List[UnitEvidence]] = defaultdict(list)
+    for u in units:
+        by_asm[u.assembly or u.unit].append(u)
+    by_source: Dict[str, List[str]] = defaultdict(list)
+    for asm, us in by_asm.items():
+        by_source[us[0].assembly_source or asm].append(asm)
+    groups: Dict[str, List[UnitEvidence]] = {}
+    for asm, us in by_asm.items():
+        if len(us) >= 2:
+            groups[asm] = us
+    for asms in by_source.values():
+        if len(asms) >= 2 and all(len(by_asm[a]) == 1 for a in asms):
+            groups["+".join(sorted(asms))] = [by_asm[a][0] for a in asms]
+
+    def closest(us: List[UnitEvidence], attr: str) -> Optional[str]:
+        vals = sorted(((getattr(u, attr), u.unit) for u in us if getattr(u, attr) is not None),
+                      reverse=True)
+        if not vals or (len(vals) > 1 and vals[0][0] - vals[1][0] < delta):
+            return None
+        return vals[0][1]
+
+    out: Dict[str, str] = {}
+    for key, us in sorted(groups.items()):
+        left, right = closest(us, "left_identity"), closest(us, "right_identity")
+        if left and right:
+            out[key] = "same" if left == right else "different"
+    return out
 
 
 def copy_profile(
