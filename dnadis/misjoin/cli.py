@@ -55,7 +55,8 @@ def _identify_parser(sub) -> None:
         help="find contigs that switch reference chromosome, and call misjoins",
         description=(
             "Find junctions where a contig switches from one reference chromosome to "
-            "another (macro blocks), test each against the other assemblies in the "
+            "another, or from one copy of a chromosome to another (a reference stretch "
+            "that occurs twice along the contig), from its macro blocks, test each against the other assemblies in the "
             "results folder (sisters) and, optionally, against reads, and write one "
             "row per candidate break to <assembly>.misjoins.tsv."
         ),
@@ -100,6 +101,12 @@ def _identify_parser(sub) -> None:
                    help="ignore macro blocks with less aligned sequence")
     g.add_argument("--min-side-bp", type=int, default=d.min_side_bp,
                    help="aligned bp a reference chromosome needs on one side of a junction")
+    g.add_argument("--min-copy-repeat-bp", type=int, default=d.min_copy_repeat_bp,
+                   help="a contig switches from one copy of a chromosome to another where the "
+                        "reference runs back by this much and both sides share this much "
+                        "reference, over half the shared stretch or more (0: no copy switches)")
+    g.add_argument("--min-copy-side-bp", type=int, default=d.min_copy_side_bp,
+                   help="aligned bp each side of a copy switch needs")
     g = p.add_argument_group("sister evidence")
     g.add_argument("--flank", type=int, default=s.flank,
                    help="bp of each side aligned to the sisters")
@@ -135,7 +142,8 @@ def _identify_parser(sub) -> None:
                         "without reads, except at a scaffold gap")
     g.add_argument("--max-insert-bp", type=int, default=d.max_insert_bp,
                    help="a shorter run between two runs of one chromosome is an insertion, "
-                        "not a misjoin")
+                        "not a misjoin; between two copies of a chromosome it is dropped "
+                        "and the copy switch spans it")
     g = p.add_argument_group("telomeres")
     g.add_argument("--telomere-motif", default=None,
                    help="telomere repeat unit, any rotation or strand ('' to skip the "
@@ -239,6 +247,7 @@ def run_identify(args) -> int:
     )
     params = idf.IdentifyParams(
         min_block_bp=args.min_block_bp, min_side_bp=args.min_side_bp,
+        min_copy_repeat_bp=args.min_copy_repeat_bp, min_copy_side_bp=args.min_copy_side_bp,
         min_contradict=args.min_contradict, repeat_min_copies=args.repeat_min_copies,
         telomere_motif=_telomere_motif(args.telomere_motif, args.results_dir),
         telomere_min_bp=args.telomere_min_bp,
@@ -247,6 +256,10 @@ def run_identify(args) -> int:
         min_side_density=args.min_side_density, ref_span_gate=args.ref_span_gate,
         read_partners=args.read_partners, read_partner_max_ref_dist=args.read_partner_max_ref_dist,
     )
+    try:
+        idf.check_params(params)
+    except ValueError as e:
+        raise SystemExit(f"--min-copy-repeat-bp: {e}")
     params.sisters.min_chrom_frac = args.min_chrom_frac
     params.sisters.flank = args.flank
     params.sisters.min_identity = args.min_identity

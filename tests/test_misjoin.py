@@ -14,6 +14,7 @@ from dnadis.misjoin import identify as idf
 from dnadis.misjoin import reads as rd
 from dnadis.misjoin import sisters as sis
 from dnadis.misjoin.junctions import (
+    COPY_SWITCH,
     Block,
     Junction,
     Side,
@@ -33,9 +34,9 @@ MB_COLS = [
 ]
 
 
-def blk(contig, ref, strand, q0, q1, r0, r1, union=None, length=10_000_000, sg="A"):
+def blk(contig, ref, strand, q0, q1, r0, r1, union=None, length=10_000_000, sg="A", ident=None):
     return Block(contig, length, ref, sg, strand, q0, q1, r0, r1,
-                 union if union is not None else q1 - q0)
+                 union if union is not None else q1 - q0, ident)
 
 
 def write_macro_blocks(path: Path, blocks):
@@ -44,7 +45,8 @@ def write_macro_blocks(path: Path, blocks):
         w.writerow(MB_COLS)
         for b in blocks:
             w.writerow([b.contig, b.contig_len, b.ref_id, b.ref_id[:-1], b.subgenome, b.strand, 1,
-                        b.qstart, b.qend, b.qend - b.qstart, b.union_bp, 0, 0, 0.9, 0, 1, 0,
+                        b.qstart, b.qend, b.qend - b.qstart, b.union_bp, 0, 0,
+                        b.identity if b.identity is not None else 0.9, 0, 1, 0,
                         b.ref_start, b.ref_end])
 
 
@@ -206,6 +208,327 @@ def test_chromosome_number():
     assert chromosome_number("chr05A") == "5"
     assert chromosome_number("Chr12_P") == "12"
     assert chromosome_number("chrUn") is None
+
+
+# ---------------------------------------------------------------------------
+# Copy switches
+# ---------------------------------------------------------------------------
+MB = 1_000_000
+COPY = dict(min_repeat_bp=3 * MB, min_copy_bp=500_000)
+
+
+def _copy_contig(contig="c1", strand="+", ref="chr3A", length=46 * MB):
+    """Two copies of one chromosome joined: 0-27 Mb of the contig aligns to
+    the reference 0.3-23.8 Mb, then 28.2 Mb to the end to 7.0-25.4 Mb again,
+    in blocks with gaps, an inverted block, a nested block and stray repeat
+    hits elsewhere on the chromosome.  With *strand* ``-`` the contig is
+    reversed."""
+    def b(q0, q1, r0, r1, ident, st="+"):
+        if strand == "-":
+            q0, q1, st = length - q1, length - q0, "-" if st == "+" else "+"
+        return blk(contig, ref, st, q0, q1, r0, r1, length=length, ident=ident)
+    left = [b(q, q + 2 * MB, 300_000 + q * 87 // 100, 300_000 + (q + 2 * MB) * 87 // 100, 0.89)
+            for q in range(0, 27 * MB, 2_500_000)]
+    right = [b(q, q + 2 * MB, 7 * MB + (q - 28_200_000) * 108 // 100,
+               7 * MB + (q + 2 * MB - 28_200_000) * 108 // 100, 0.94)
+             for q in range(28_200_000, 45 * MB, 2_500_000)]
+    extra = [
+        b(10_100_000, 10_300_000, 9_000_000, 9_200_000, 0.88, st="-"),     # inversion
+        b(5_200_000, 5_300_000, 4_800_000, 4_900_000, 0.90),               # nested
+        b(14_000_000, 14_060_000, 20 * MB, 20_060_000, 0.95),             # stray repeat hits
+        b(40_000_000, 40_050_000, 1 * MB, 1_050_000, 0.95),
+    ]
+    return sorted(left + right + extra, key=lambda x: x.sort_key)
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_copy_switch_where_a_reference_stretch_repeats(strand):
+    blocks = _copy_contig(strand=strand)
+    assert find_junctions({"c1": blocks}) == []          # off by default
+    (j,) = find_junctions({"c1": blocks}, **COPY)
+    assert j.kind == COPY_SWITCH
+    assert j.left.ref_id == j.right.ref_id == "chr3A"
+    assert (j.repeat.ref_start, j.repeat.ref_end) == (7 * MB, 23_790_000)
+    assert 10 * MB <= j.repeat.bp <= 16 * MB
+    first, second = (j.left, j.right) if strand == "+" else (j.right, j.left)
+    assert round(first.identity, 2) == 0.89 and round(second.identity, 2) == 0.94
+    assert (first.ref_pos, second.ref_pos) == (23_790_000, 7 * MB)
+    # the stray hits and the inverted block stay in their copy's run
+    if strand == "+":
+        assert (j.start, j.end) == (27 * MB, 28_200_000)
+        assert (j.left.qstart, j.right.qend) == (0, 45_200_000)
+    else:
+        assert (j.start, j.end) == (46 * MB - 28_200_000, 19 * MB)
+        assert (j.left.qstart, j.right.qend) == (800_000, 46 * MB)
+
+
+def test_copy_switch_between_chromosome_switches():
+    blocks = _copy_contig(length=50 * MB) + [
+        blk("c1", "chr9A", "+", 46 * MB, 50 * MB, 2 * MB, 6 * MB, length=50 * MB)]
+    j1, j2 = find_junctions({"c1": blocks}, **COPY)
+    assert (j1.kind, j1.index, j2.kind, j2.index) == (COPY_SWITCH, 1, "chromosome_switch", 2)
+    assert j2.left.qstart == j1.right.qstart and j2.repeat is None
+
+
+def _tandem(dup_bp, density=1.0):
+    """A chromosome with a stretch of *dup_bp* repeated in tandem; with
+    *density* < 1 the second pass aligns over only that share of it."""
+    blocks = [blk("c1", "chr3A", "+", q, q + MB, q, q + MB) for q in range(0, 20 * MB, MB)]
+    step = int(MB / density)
+    second = [blk("c1", "chr3A", "+", 20 * MB + i * MB, 21 * MB + i * MB,
+                  20 * MB - dup_bp + i * step, 21 * MB - dup_bp + i * step)
+              for i in range(dup_bp // step)]
+    rest = len(second)
+    tail = [blk("c1", "chr3A", "+", (20 + rest + k) * MB, (21 + rest + k) * MB,
+                (20 + k) * MB, (21 + k) * MB) for k in range(10)]
+    return blocks + second + tail
+
+
+def test_tandem_duplication_shorter_than_the_threshold_is_not_a_copy_switch():
+    assert find_junctions({"c1": _tandem(2 * MB)}, **COPY) == []
+    (j,) = find_junctions({"c1": _tandem(4 * MB)}, **COPY)
+    assert j.kind == COPY_SWITCH and j.repeat.bp == 4 * MB
+
+
+def test_scattered_shared_reference_is_not_a_copy_switch():
+    # segmental duplications around a centromere: the second pass shares
+    # 4 Mb with the first, spread over 16 Mb
+    assert find_junctions({"c1": _tandem(16 * MB, density=0.25)}, **COPY) == []
+
+
+def test_inversion_and_moved_segment_are_not_copy_switches():
+    inv = [blk("c1", "chr3A", "+", 0, 10 * MB, 0, 10 * MB),
+           blk("c1", "chr3A", "-", 10 * MB, 18 * MB, 10 * MB, 18 * MB),
+           blk("c1", "chr3A", "+", 18 * MB, 30 * MB, 18 * MB, 30 * MB)]
+    assert find_junctions({"c1": inv}, **COPY) == []
+    # ref order A B C D, contig A C B D: the reference runs back, nothing repeats
+    moved = [blk("c1", "chr3A", "+", 0, 5 * MB, 0, 5 * MB),
+             blk("c1", "chr3A", "+", 5 * MB, 10 * MB, 10 * MB, 15 * MB),
+             blk("c1", "chr3A", "+", 10 * MB, 15 * MB, 5 * MB, 10 * MB),
+             blk("c1", "chr3A", "+", 15 * MB, 20 * MB, 15 * MB, 20 * MB)]
+    assert find_junctions({"c1": moved}, **COPY) == []
+
+
+def test_small_copy_side_is_not_a_copy_switch():
+    blocks = [blk("c1", "chr3A", "+", 0, 20 * MB, 0, 20 * MB),
+              blk("c1", "chr3A", "+", 20 * MB, 20_400_000, 5 * MB, 5_400_000)]
+    assert find_junctions({"c1": blocks}, **COPY) == []
+    blocks[1] = blk("c1", "chr3A", "+", 20 * MB, 24 * MB, 5 * MB, 9 * MB)
+    (j,) = find_junctions({"c1": blocks}, **COPY)
+    assert j.repeat.bp == 4 * MB
+
+
+def test_copy_switch_partners_and_homeolog_flag():
+    a = _copy_contig("a")
+    b = [blk("b", "chr3A", "+", 0, 7 * MB, 0, 7 * MB),
+         blk("b", "chr3A", "+", 7_200_000, 25 * MB, 24_700_000, 26 * MB)]
+    js = find_junctions({"a": a}, **COPY)
+    assert len(js) == 1 and not idf.is_homeolog_switch(js[0])
+    # the other product of the switch lacks 7-24.7 Mb: no copy switch, no partner
+    assert find_partners(js + find_junctions({"b": b}, **COPY)) == {}
+    # copies of one switch (a duplicate contig, here reversed) are not partners
+    c = _copy_contig("c", strand="-")
+    assert find_partners(js + find_junctions({"c": c}, **COPY)) == {}
+
+
+def test_copy_switch_across_a_short_run_of_another_chromosome():
+    # 0.3 Mb between the copies aligns to another chromosome
+    blocks = _copy_contig() + [blk("c1", "chr9A", "+", 27_400_000, 27_700_000, 5 * MB, 5_300_000)]
+    j1, j2 = find_junctions({"c1": blocks}, **COPY)
+    assert [j.kind for j in (j1, j2)] == ["chromosome_switch"] * 2
+    (j,) = find_junctions({"c1": blocks}, **COPY, max_bridge_bp=2 * MB)
+    assert j.kind == COPY_SWITCH and (j.start, j.end) == (27 * MB, 28_200_000)
+    assert (j.repeat.ref_start, j.repeat.ref_end) == (7 * MB, 23_790_000)
+    # an insert within one copy stays two chromosome switches
+    one = [blk("c1", "chr3A", "+", q, q + MB, q, q + MB) for q in range(0, 20 * MB, MB)
+           if q != 10 * MB] + [blk("c1", "chr9A", "+", 10_200_000, 10_500_000, 5 * MB, 5_300_000)]
+    assert [j.kind for j in find_junctions({"c1": one}, **COPY, max_bridge_bp=2 * MB)] == [
+        "chromosome_switch"] * 2
+
+
+def test_copy_switch_sides_end_where_the_copies_do():
+    # an inverted block and a stray hit at the end of the first copy
+    blocks = sorted(_copy_contig() + [
+        blk("c1", "chr3A", "-", 26_900_000, 27_000_000, 15 * MB, 15_100_000),
+        blk("c1", "chr3A", "+", 27_000_000, 27_080_000, 2 * MB, 2_080_000),
+    ], key=lambda x: x.sort_key)
+    (j,) = find_junctions({"c1": blocks}, **COPY)
+    assert j.kind == COPY_SWITCH and j.left.qend == 27_080_000
+    assert (j.left.ref_pos, j.left.strand) == (23_790_000, "+")
+    assert (j.right.ref_pos, j.right.strand) == (7 * MB, "+")
+
+
+def test_copy_switch_after_a_bridged_one_keeps_each_repeat():
+    # copy 1, a short run of another chromosome, copy 2, then copy 3
+    blocks = _copy_contig() + [
+        blk("c1", "chr9A", "+", 27_400_000, 27_700_000, 5 * MB, 5_300_000),
+        blk("c1", "chr3A", "+", 46 * MB, 56 * MB, 10 * MB, 20 * MB, length=70 * MB),
+    ]
+    js = find_junctions({"c1": sorted(blocks, key=lambda x: x.sort_key)}, **COPY,
+                        max_bridge_bp=2 * MB)
+    assert [j.kind for j in js] == [COPY_SWITCH] * 2
+    assert (js[0].repeat.ref_start, js[0].repeat.ref_end) == (7 * MB, 23_790_000)
+    assert (js[1].repeat.ref_start, js[1].repeat.ref_end) == (10 * MB, 19_960_000)
+    # a run between the copies that reaches past the second copy is not bridged
+    long = blocks + [blk("c1", "chr9A", "+", 28 * MB, 60 * MB, 30 * MB, 62 * MB,
+                         length=70 * MB)]
+    kinds = [j.kind for j in find_junctions(
+        {"c1": sorted(long, key=lambda x: x.sort_key)}, **COPY, max_bridge_bp=2 * MB)]
+    assert "chromosome_switch" in kinds
+
+
+def test_copy_segment_between_copy_switches_is_not_a_short_insert():
+    a = _call("c", 1, "chr1A", "chr1A", (0, 2_000_000), (2_010_000, 2_200_000))
+    b = _call("c", 2, "chr1A", "chr1A", (2_010_000, 2_200_000), (2_210_000, 5_000_000))
+    a.junction.kind = b.junction.kind = COPY_SWITCH
+    idf.mark_short_inserts([a, b], 300_000)
+    assert [(x.call, x.action) for x in (a, b)] == [("misjoin", "break")] * 2
+    assert not any("short_insert" in x.flags for x in (a, b))
+
+
+def test_copy_repeat_must_exceed_the_carry_tolerance():
+    p = idf.IdentifyParams(min_copy_repeat_bp=150_000)
+    with pytest.raises(ValueError, match="copy-switch repeat"):
+        idf.check_params(p)
+    idf.check_params(idf.IdentifyParams(min_copy_repeat_bp=0))
+
+
+def test_read_macro_blocks_keeps_identity(tmp_path):
+    path = tmp_path / "mb.tsv"
+    write_macro_blocks(path, [blk("c1", "chr3A", "+", 0, 100, 0, 100, ident=0.93)])
+    (b,) = read_macro_blocks(path)["c1"]
+    assert b.identity == pytest.approx(0.93)
+
+
+def _copy_junction():
+    blocks = [blk("q", "chr3A", "+", 0, 6 * MB, 0, 6 * MB, length=10 * MB, ident=0.95),
+              blk("q", "chr3A", "+", 6 * MB, 10 * MB, 2 * MB, 6 * MB, length=10 * MB, ident=0.97)]
+    (j,) = find_junctions({"q": blocks}, **COPY)
+    return j
+
+
+def test_sister_with_one_copy_contradicts_a_copy_switch():
+    j = _copy_junction()
+    assert j.kind == COPY_SWITCH and (j.start, j.end) == (6 * MB, 6 * MB)
+    # one sister chromosome: the left flank ends at 6 Mb of it, the right
+    # flank starts at 2 Mb of it, on the same contig
+    hits = [hit(5_700_000, 6_000_000, "s3", 5_700_000, 6_000_000, 9 * MB),
+            hit(6_000_000, 6_300_000, "s3", 2_000_000, 2_300_000, 9 * MB)]
+    ev = sis.evaluate_unit(j, hits, "sisA", {"s3"}, P)
+    assert ev.status == "contradicts"
+    assert ev.left_continues and ev.right_continues
+    assert (ev.x_left, ev.x_right) == (6 * MB, 6 * MB)
+    # a sister with the same duplication carries it
+    dup = [hit(5_700_000, 6_300_000, "s3", 9_700_000, 10_300_000, 14 * MB)]
+    assert sis.evaluate_unit(j, dup, "sisB", {"s3"}, P).status == "carries"
+
+
+def _copy_units(spec, sources=None):
+    out = []
+    for asm, unit, li, ri in spec:
+        src = (sources or {}).get(asm, asm)
+        out.append(sis.UnitEvidence(unit, "contradicts", "x", "y", 6 * MB, 6 * MB, True, True,
+                                    identity=0.99, source=src + unit[len(asm):], assembly=asm,
+                                    assembly_source=src, left_identity=li, right_identity=ri))
+    return out
+
+
+def test_copy_placement_from_sisters_with_separate_copies():
+    units = _copy_units([
+        ("hyb", "hyb_s1", 0.998, 0.962), ("hyb", "hyb_s2", 0.961, 0.997),   # different copies
+        ("dip", "dip", 0.97, 0.99),                                         # one unit: no say
+        ("tie", "tie_s1", 0.990, 0.990), ("tie", "tie_s2", 0.988, 0.970),   # left too close
+        ("one", "one_s1", 0.998, 0.997), ("one", "one_s2", 0.960, 0.961),   # one copy
+        # each flank aligned to its closest copy only (no secondary alignments)
+        ("pri", "pri_s1", 0.998, None), ("pri", "pri_s2", None, 0.997),
+        ("gap", "gap_s1", 0.998, None), ("gap", "gap_s2", None, None),
+    ])
+    assert sis.copy_placement(units, 0.005) == {
+        "hyb": "different", "one": "same", "pri": "different"}
+
+
+def test_copy_placement_across_haplotypes_of_one_source():
+    # one copy per haplotype assembly of one run: compared as one sister
+    units = _copy_units([
+        ("h1", "h1", 0.998, 0.962), ("h2", "h2", 0.961, 0.997),
+        ("p1", "p1", 0.998, 0.997), ("p2", "p2", 0.960, 0.961),
+        # a scaffolded copy of the same contigs: tied, no say
+        ("x", "x", 0.998, 0.962), ("x_scaf", "x_scaf", 0.998, 0.962),
+        # independent assemblies are not compared
+        ("y", "y", 0.998, 0.962), ("z", "z", 0.961, 0.997),
+    ], sources={"h2": "h1", "p2": "p1", "x_scaf": "x"})
+    assert sis.copy_placement(units, 0.005) == {"h1+h2": "different", "p1+p2": "same"}
+
+
+def test_decide_copy_switch_reports_copies_and_identities():
+    j = _copy_junction()
+    units = _copy_units([("hyb", "hyb_s1", 0.998, 0.962), ("hyb", "hyb_s2", 0.961, 0.997),
+                         ("dip", "dip", 0.97, 0.99)])
+    jc = idf.decide("t", j, units, idf.IdentifyParams())
+    assert (jc.call, jc.action) == ("misjoin", "break")
+    assert jc.copy_placement == {"hyb": "different"}
+    assert "flanks_on_different_copies" in jc.flags and "homeolog_switch" not in jc.flags
+    (row,) = idf.call_rows(jc)
+    assert row["junction_type"] == COPY_SWITCH
+    assert (row["left_identity"], row["right_identity"]) == ("0.9500", "0.9700")
+    assert (row["ref_repeat_start"], row["ref_repeat_end"], row["ref_repeat_bp"]) == (
+        str(2 * MB), str(6 * MB), str(4 * MB))
+    assert (row["different_copy_sisters"], row["same_copy_sisters"]) == ("hyb", "")
+    assert "copy switch: chr3A 2,000,000-6,000,000 on both sides" in row["evidence"]
+    assert "1 put the flanks on different copies, 0 on one" in row["evidence"]
+    # a chromosome switch leaves the copy columns empty
+    (other,) = idf.call_rows(idf.decide("t", _junction(), [], idf.IdentifyParams()))
+    assert other["junction_type"] == "chromosome_switch" and other["ref_repeat_bp"] == ""
+
+
+def test_copy_identities_measure_an_assembly_on_one_set_of_flanks():
+    j = _call("c", 1, "chr1A", "chr1A", (0, 2 * MB), (2 * MB, 4 * MB)).junction
+    j.kind = COPY_SWITCH
+    p = sis.SisterParams()
+
+    def hit(lo, contig, ident):
+        # right of the switch the contig runs on 1.5 Mb back on the reference
+        s0 = lo - (1_500_000 if lo >= 2 * MB else 0)
+        return sis.Hit(lo, lo + 100_000, contig, s0, s0 + 100_000, 5 * MB, "+", ident, False)
+    # each group is closest to one flank near the switch; only group s2 also
+    # aligns in the refined flanks further out
+    hits = [hit(1_800_000, "a", 0.999), hit(2_100_000, "a", 0.95),
+            hit(1_800_000, "b", 0.95), hit(2_100_000, "b", 0.999),
+            hit(500_000, "b", 0.97), hit(3_500_000, "b", 0.97)]
+    units = [sis.UnitEvidence("h_s1", "contradicts", "a", "a", assembly="h"),
+             sis.UnitEvidence("h_s2", "contradicts", "b", "b", assembly="h")]
+    refined = ((450_000, 650_000), (3_450_000, 3_650_000))
+    idf._copy_identities(j, units, [{"a"}, {"b"}], refined, {"h": hits}, p)
+    assert [(u.left_identity, u.right_identity) for u in units] == [
+        (0.999, 0.95), (0.95, 0.999)]
+    assert sis.copy_placement(units, p.close_identity_delta) == {"h": "different"}
+    # without the alignment that keeps secondaries, no identities
+    idf._copy_identities(j, units, [{"a"}, {"b"}], None, None, p)
+    assert sis.copy_placement(units, p.close_identity_delta) == {}
+
+
+def test_copy_switch_breaks_only_with_flanks_on_different_copies():
+    j = _copy_junction()
+    p = idf.IdentifyParams()
+    # contradicted, but no sister shows the copies: a duplication private to
+    # this assembly looks the same
+    one_copy = _copy_units([("a", "a", 0.97, 0.99), ("b", "b", 0.97, 0.99), ("c", "c", 0.97, 0.99)])
+    jc = idf.decide("t", j, one_copy, p)
+    assert (jc.call, jc.action, jc.confidence) == ("misjoin", "review", "low")
+    assert "copy_unconfirmed" in jc.flags
+    # a sister putting both flanks on one copy, or sisters disagreeing
+    same = one_copy + _copy_units([("one", "one_s1", 0.998, 0.997), ("one", "one_s2", 0.96, 0.961)])
+    jc = idf.decide("t", j, same, p)
+    assert jc.action == "review" and {"copy_unconfirmed", "flanks_on_one_copy"} <= set(jc.flags)
+    mixed = same + _copy_units([("hyb", "hyb_s1", 0.998, 0.962), ("hyb", "hyb_s2", 0.961, 0.997)])
+    assert idf.decide("t", j, mixed, p).action == "review"
+    # reads that split the switch break it
+    jc = idf.decide("t", j, one_copy, p)
+    ev = rd.ReadEvidence(split_reads=8, split_pos=6 * MB, spanning=0)
+    idf.apply_reads(jc, [ev], p.reads)
+    assert (jc.action, jc.confidence) == ("break", "high") and "reads_split" in jc.flags
+    # a chromosome switch is not held back
+    assert idf.decide("t", _junction(), _units(["contradicts"] * 4), p).action == "break"
 
 
 # ---------------------------------------------------------------------------
@@ -1487,6 +1810,87 @@ def test_identify_end_to_end(tmp_path):
                  "-o", str(tmp_path / "broken.fa")]) == 0
     agp = (tmp_path / "broken.agp").read_text().splitlines()
     assert [ln.split("\t")[0] for ln in agp if not ln.startswith("#")] == ["ptgX_b1", "ptgX_b2"]
+
+
+@pytest.mark.skipif(shutil.which("minimap2") is None, reason="minimap2 not installed")
+def test_identify_copy_switch_end_to_end(tmp_path):
+    rng = random.Random(11)
+    base = "".join(rng.choices("ACGT", k=1_000_000))
+    copy_a, copy_b = _mutate(base, 0.02, rng), _mutate(base, 0.03, rng)
+    # target contig: copy A to 700 kb, then copy B from 300 kb: 300-700 kb twice
+    target = copy_a[:700_000] + copy_b[300_000:]
+    root = tmp_path / "out"
+    blocks = [
+        blk("ptgC", "chr3A", "+", 0, 700_000, 0, 700_000, length=1_400_000, ident=0.98),
+        blk("ptgC", "chr3A", "+", 700_000, 1_400_000, 300_000, 1_000_000, length=1_400_000,
+            ident=0.97),
+    ]
+    row = {"classification": "chrom_assigned", "assigned_subgenome": "A", "length": 1_000_000}
+    _write_assembly(root, "tgt", {"chr3A": target}, [
+        {**row, "contig": "chr3A", "original_name": "ptgC", "length": len(target),
+         "reversed": "no"}], blocks)
+    # a sister holding both copies in separate groups, and one holding one copy
+    _write_assembly(root, "hyb", {"chr3A_s1": _mutate(copy_a, 0.002, rng),
+                                  "chr3A_s2": _mutate(copy_b, 0.0025, rng)}, [
+        {**row, "contig": "chr3A_s1", "original_name": "a", "query_subgenome": "s1"},
+        {**row, "contig": "chr3A_s2", "original_name": "b", "query_subgenome": "s2"}])
+    _write_assembly(root, "dip", {"chr3A": _mutate(base, 0.004, rng)}, [
+        {**row, "contig": "chr3A", "original_name": "c"}])
+
+    from dnadis.misjoin.cli import main
+    with pytest.raises(SystemExit):     # at most the sister carry tolerance
+        main(["identify", str(root), "-a", "tgt", "--min-copy-repeat-bp", "150000"])
+    assert main(["identify", str(root), "-a", "tgt", "-t", "2", "--flank", "150000",
+                 "--min-copy-repeat-bp", "300000", "--min-copy-side-bp", "100000"]) == 0
+    tsv = root / "tgt" / "tgt.misjoins.tsv"
+    (r,) = list(csv.DictReader(tsv.open(), delimiter="\t"))
+    assert r["junction_type"] == COPY_SWITCH
+    assert (r["call"], r["action"]) == ("misjoin", "break")
+    assert r["contradictors"] == "dip,hyb_s1,hyb_s2"
+    assert r["different_copy_sisters"] == "hyb" and r["same_copy_sisters"] == ""
+    assert "flanks_on_different_copies" in r["flags"].split(",")
+    assert (r["ref_repeat_start"], r["ref_repeat_end"]) == ("300000", "700000")
+    assert abs(int(r["break_pos"]) - 700_000) <= 1_000
+
+    fa = tmp_path / "in.fa"
+    fa.write_text(f">ptgC\n{target}\n")
+    assert main(["break", str(fa), str(tsv), "-o", str(tmp_path / "broken.fa")]) == 0
+    agp = [ln.split("\t") for ln in (tmp_path / "broken.agp").read_text().splitlines()
+           if not ln.startswith("#")]
+    assert [a[0] for a in agp] == ["ptgC_b1", "ptgC_b2"]
+    assert agp[0][7] == r["break_pos"]
+
+
+@pytest.mark.skipif(shutil.which("minimap2") is None, reason="minimap2 not installed")
+def test_identify_copy_switch_with_nearly_identical_sister_copies(tmp_path):
+    rng = random.Random(11)
+    base = "".join(rng.choices("ACGT", k=1_000_000))
+    copy_a, copy_b = _mutate(base, 0.02, rng), _mutate(base, 0.03, rng)
+    target = copy_a[:700_000] + copy_b[300_000:]
+    root = tmp_path / "out"
+    blocks = [
+        blk("ptgC", "chr3A", "+", 0, 700_000, 0, 700_000, length=1_400_000, ident=0.98),
+        blk("ptgC", "chr3A", "+", 700_000, 1_400_000, 300_000, 1_000_000, length=1_400_000,
+            ident=0.97),
+    ]
+    row = {"classification": "chrom_assigned", "assigned_subgenome": "A", "length": 1_000_000}
+    _write_assembly(root, "tgt", {"chr3A": target}, [
+        {**row, "contig": "chr3A", "original_name": "ptgC", "length": len(target),
+         "reversed": "no"}], blocks)
+    # both groups hold copy A: primary alignments would put each flank on
+    # either group at random, so the sister places neither
+    _write_assembly(root, "hyb", {"chr3A_s1": _mutate(copy_a, 0.0005, rng),
+                                  "chr3A_s2": _mutate(copy_a, 0.0005, rng)}, [
+        {**row, "contig": "chr3A_s1", "original_name": "a", "query_subgenome": "s1"},
+        {**row, "contig": "chr3A_s2", "original_name": "b", "query_subgenome": "s2"}])
+
+    from dnadis.misjoin.cli import main
+    assert main(["identify", str(root), "-a", "tgt", "-t", "2", "--flank", "150000",
+                 "--min-copy-repeat-bp", "300000", "--min-copy-side-bp", "100000"]) == 0
+    (r,) = list(csv.DictReader((root / "tgt" / "tgt.misjoins.tsv").open(), delimiter="\t"))
+    assert r["junction_type"] == COPY_SWITCH
+    assert r["different_copy_sisters"] == "" and r["same_copy_sisters"] == ""
+    assert r["action"] != "break" and "copy_unconfirmed" in r["flags"].split(",")
 
 
 @pytest.mark.skipif(shutil.which("minimap2") is None, reason="minimap2 not installed")
