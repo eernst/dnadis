@@ -222,6 +222,17 @@ class IdentifyParams:
 
 def check_params(p: IdentifyParams) -> None:
     """Raise ValueError for settings that cannot give sound calls."""
+    if p.power_windows < p.power_min_windows:
+        raise ValueError(f"--power-windows ({p.power_windows}) must be at least "
+                         f"{p.power_min_windows}, the control windows a read test needs")
+    for flag, v in (("--absence-max-p", p.absence_max_p),
+                    ("--anchor-min-ratio", p.anchor_min_ratio)):
+        if not 0 <= v <= 1:
+            raise ValueError(f"{flag} ({v}) must be between 0 and 1")
+    if p.min_expected_reads < 0:
+        raise ValueError(f"--min-expected-reads ({p.min_expected_reads}) must not be negative")
+    if p.power_reach <= 0:
+        raise ValueError(f"--power-reach ({p.power_reach}) must be positive")
     if 0 < p.min_copy_repeat_bp <= p.sisters.carry_tol:
         # a sister holding one copy would chain the two flanks as one
         raise ValueError(
@@ -831,8 +842,9 @@ def apply_read_power(jc: JunctionCall, read_evidence: bool, p: IdentifyParams) -
     """Final confidence of a ``break`` that reads did not decide.
 
     A break confirmed by split reads (``reads_split``, ``reads_one_edge``)
-    keeps its confidence; breaks at scaffold gaps (``--break-scaffold-gaps``)
-    are not tested by reads and keep theirs.  Every other break rests on
+    keeps its confidence.  A break at a scaffold gap (only with
+    ``break_scaffold_gaps``) is not tested by reads, so it is ``medium`` at
+    most, its ``scaffold_gap`` flag saying why.  Every other break rests on
     sister assemblies alone, which cannot tell a misjoin from a structural
     variant private to this assembly, so it is ``medium`` at most, with a
     flag saying what the reads showed (*jc.power*, one ``ReadPower`` per
@@ -858,9 +870,10 @@ def apply_read_power(jc: JunctionCall, read_evidence: bool, p: IdentifyParams) -
     """
     if jc.action != "break" or any(f in jc.flags for f in _READ_CONFIRMED):
         return
-    if "scaffold_gap" in jc.flags:
-        return
     cap = {"high": "medium"}
+    if "scaffold_gap" in jc.flags:
+        jc.confidence = cap.get(jc.confidence, jc.confidence)
+        return
     if not read_evidence:
         jc.confidence = cap.get(jc.confidence, jc.confidence)
         jc.flags.append("no_read_evidence")
@@ -903,14 +916,19 @@ def break_power(
             step = max(rp.tandem_bin, (e - s) // 8)
             return any(rd._tandem_bin(seq, x, rp) for x in range(s, max(s + 1, e), step))
     out: List[Optional[rd.ReadPower]] = []
+    # both edges of a shared segment are measured across the whole segment
+    done: Dict[Tuple, Optional[rd.ReadPower]] = {}
     try:
         for b in jc.breaks:
             segment = b.kind != "single" and jc.core is not None
             span = (jc.core[1], jc.core[2]) if segment else (b.lo, b.hi)
-            out.append(rd.read_power(
-                bam, j.contig, j.contig_len, span[0], span[1], rp, b.tandem, segment,
-                list(gaps) + list(others), p.power_windows, p.power_reach,
-                p.power_anchor_bp, is_repeat))
+            key = (span, b.tandem, segment)
+            if key not in done:
+                done[key] = rd.read_power(
+                    bam, j.contig, j.contig_len, span[0], span[1], rp, b.tandem, segment,
+                    list(gaps) + list(others), p.power_windows, p.power_reach,
+                    p.power_anchor_bp, is_repeat)
+            out.append(done[key])
     except Exception as e:  # e.g. a contig missing from the alignment
         logger.warning(f"{name} {j.junction_id}: expected crossing reads not measured: {e}")
         return [None] * len(jc.breaks)

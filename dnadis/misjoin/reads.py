@@ -443,7 +443,8 @@ class ReadPower:
     ``anchor_share`` is the MAPQ >= ``min_mapq`` share of reads just outside
     the window on each side, ``control_share`` the median over the control
     windows of the lower of their two.  ``crossing_any`` counts crossing
-    reads at any MAPQ, ``crossing_low`` at MAPQ >= 1.
+    reads at any MAPQ, secondary alignments included, ``crossing_low``
+    primary alignments at MAPQ >= 1.
     """
 
     controls: List[int]
@@ -572,8 +573,10 @@ def read_power(
         controls=controls, expected=m, sd=sd, p_none=p0,
         anchor_share=anchors(g_lo, g_hi),
         control_share=shares[(len(shares) - 1) // 2] if shares else None,
+        # secondary alignments too: a read crossing a real join in sequence
+        # another contig shares may have its primary alignment there
         crossing_any=crossing_count(bam, contig, span_lo, span_hi,
-                                    replace(p, min_mapq=0), repeat, whole),
+                                    replace(p, min_mapq=0, secondary=True), repeat, whole),
         crossing_low=crossing_count(bam, contig, span_lo, span_hi,
                                     replace(p, min_mapq=1), repeat, whole),
     )
