@@ -193,3 +193,33 @@ multi-assembly set:
   grows with the square of the assembly count).
 - Whether to use one as an optional backend, as a check on dnadis calls, or
   only as a benchmark comparison.
+
+## Flexible synteny plot order (all-pairs alignment)
+
+The comparison synteny plot draws assembly-to-assembly ribbons only between
+neighbors in the `--assembly-sort-order` order, plus the non-adjacent pairs
+`_submit_nonadj_pairs()` adds to bridge a chromosome an intermediate
+assembly lacks (`cli.py`). Pairwise results are cached as
+`pairwise/{left}_vs_{right}.macro_blocks.tsv`, so any change of order (a new
+sort rule, an added or dropped assembly) realigns every new neighbor pair: a
+maize run with 5 assemblies spent ~40 min on new pairwise minimap2 jobs after
+the sort change in #117, against ~18 min for the per-assembly pipelines. A
+flipped pair (`B_vs_A` when `A_vs_B` is cached) is realigned too.
+
+Investigate aligning every pair once (n(n-1)/2: 10 for 5 assemblies, 28 for
+8) and making the order a plotting choice rather than a compute choice:
+
+- Store each pair in one fixed direction (e.g. names sorted) and swap the
+  left/right columns of `macro_blocks.tsv` when the plot needs the other
+  direction. Block rows are per query contig (chains filtered per contig,
+  minimap2 `tp`/MAPQ are query-relative), so the swap is fine for drawing
+  ribbons but the stored direction must not depend on the sort order, or
+  results would depend on cache history.
+- With all pairs available, let the comparison report reorder the tracks
+  interactively (drag or a select list), redrawing ribbons from the
+  precomputed pairs; the static PDF keeps the `--assembly-sort-order` order.
+- Non-adjacent bridging pairs become lookups instead of extra jobs.
+- Cost: first run aligns about twice as many pairs as now for 5 assemblies,
+  growing with the square of the assembly count; consider an option
+  (`--pairwise all|adjacent`) and a size cap above which it falls back to
+  adjacent pairs. Check report size with all ribbon sets embedded.
