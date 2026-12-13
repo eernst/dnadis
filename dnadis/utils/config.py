@@ -309,7 +309,7 @@ def load_config(path: Path) -> Dict[str, Any]:
                 f"set {old_key[:4]}_min_len_ratio / {old_key[:4]}_max_len_ratio instead"
             )
 
-    # Sections and keys dnadis does not read (a misspelt key would otherwise
+    # Sections and keys dnadis does not read (a misspelled key would otherwise
     # pass silently).
     for section, data in raw_config.items():
         if section not in CONFIG_SCHEMA:

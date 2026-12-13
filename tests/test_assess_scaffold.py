@@ -62,6 +62,20 @@ def test_scaffold_parser_takes_inputs_from_the_record():
             "--synteny-mode"} <= opts
     with pytest.raises(SystemExit):
         p.parse_args(["res", "-r", "ref.fa"])
+    with pytest.raises(SystemExit) as e:
+        cli.main(["scaffold", "-t", "4"])          # no RESULTS: usage error, not a traceback
+    assert e.value.code == 2
+
+
+def test_assess_refuses_bad_misjoin_settings_before_the_pipeline(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "run_pipeline", lambda *a, **k: pytest.fail("pipeline ran"))
+    ref = tmp_path / "ref.fa"
+    ref.write_text(">chr1\nACGT\n")
+    base = ["assess", "-r", str(ref), "-q", str(ref), "-o", str(tmp_path / "o")]
+    with pytest.raises(SystemExit, match="misjoin parameters"):
+        cli.main(base + ["--misjoin-min-copy-repeat-bp", "100000"])
+    with pytest.raises(SystemExit, match="--misjoin-derived expects NAME=OF"):
+        cli.main(base + ["--misjoin-derived", "x"])
 
 
 def test_misjoin_parameters_match_identify_defaults():
@@ -151,6 +165,10 @@ def test_run_record_round_trip_and_overrides(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="not a 'dnadis assess' results folder"):
         rr.read_run_record(tmp_path)
+    out, _ = sc.scaffold_args(cli_args, set(), {"settings": {"compleasm_path": "compleasm.py"}},
+                              tmp_path / "res")
+    assert rr.recorded_settings(SimpleNamespace(compleasm_path="compleasm.py"))[
+        "compleasm_path"] == "compleasm.py"                     # a program on PATH
     for bad in ("../x", "a/b", "", ".."):
         with pytest.raises(ValueError, match="not a folder name"):
             rr.recorded_assemblies({"assemblies": [{"name": bad, "fasta": "a.fa"}]})
@@ -212,6 +230,10 @@ def test_misjoin_break_results_form(tmp_path):
     assert [p.name for p in breaker.read_break_agp(agp)] == ["c1_b1", "c1_b2", "c2"]
     assert main(["break", "--results", str(res), "-a", "a", "--min-confidence", "medium"]) == 0
     assert [p.name for p in breaker.read_break_agp(agp)] == ["c1_b1", "c1_b2", "c1_b3", "c2"]
+    edited = tmp_path / "edited.tsv"
+    _misjoin_tsv(edited, [])
+    assert main(["break", "--results", str(res), "-a", "a", "--tsv", str(edited)]) == 0
+    assert not agp.exists() and not (res / "a" / "a.broken.fasta.gz").exists()
     with pytest.raises(SystemExit):
         main(["break", "--results", str(res)])                      # no -a
     with pytest.raises(SystemExit):
@@ -357,6 +379,16 @@ def test_seed_from_assess_unbroken(tmp_path):
     meta.write_text('{"own": 1}')                    # the scaffold run's own file is kept
     sc.seed_from_assess(res, scaf, [sc.ScaffoldInput("a", fa, None, fa)])
     assert meta.read_text() == '{"own": 1}'
+    import os
+    src_bam = rd_dir / "aligned_reads.sorted.bam"    # a re-assessment realigned
+    src_bam.unlink()
+    src_bam.write_bytes(b"new")
+    (rd_dir / "alignment_metadata.json").write_text('{"new": 1}')
+    for p in (src_bam, rd_dir / "alignment_metadata.json"):
+        os.utime(p, ns=(1, meta.stat().st_mtime_ns + 10**9))
+    sc.seed_from_assess(res, scaf, [sc.ScaffoldInput("a", fa, None, fa)])
+    assert meta.read_text() == '{"new": 1}'
+    assert (dst / "aligned_reads.sorted.bam").stat().st_ino == src_bam.stat().st_ino
 
 
 @pytest.mark.skipif(shutil.which("samtools") is None, reason="samtools not installed")
@@ -405,11 +437,31 @@ def test_lift_read_alignments_records(tmp_path):
     stored = json.loads((dst / rd.HAPLOTYPE_RECORD).read_text())
     assert rd._record_matches(stored, wanted)
     assert rd.haplotype_alignment(dst) is not None
-    assert lengths  # broken contig names keep their haplotype prefix
-    # a second call with the same inputs keeps the lift
+    for bam in (dst / "aligned_reads.sorted.bam", dst / rd.HAPLOTYPE_BAM):
+        with pysam.AlignmentFile(str(bam)) as f:
+            assert dict(zip(f.references, f.lengths)) == lengths
+    # a second call with the same inputs keeps the lift; a FASTA rewritten
+    # with the same content keeps it too, with the per-haplotype stamp updated
     (dst / "depth.regions.bed.gz").write_text("x")
+    broken.write_text(broken.read_text())
+    import os
+    os.utime(broken, ns=(1, 10**18))
     sc.lift_read_alignments(src, dst, si)
     assert (dst / "depth.regions.bed.gz").exists()
+    wanted = rd._haplotype_record(reads, broken, "lrhq", None, None, False, r"^h(\d+)tg",
+                                  new_groups, [], None)
+    assert rd._record_matches(json.loads((dst / rd.HAPLOTYPE_RECORD).read_text()), wanted)
+    # an AGP of other pieces than the FASTA's is refused, and nothing is left
+    other = tmp_path / "other.agp"
+    other.write_text("h1tg1_b1\t1\t400\t1\tW\th1tg1\t1\t400\t+\n"
+                     "h1tg1_b2\t1\t600\t1\tW\th1tg1\t401\t1000\t+\n"
+                     "h2tg1\t1\t1000\t1\tW\th2tg1\t1\t1000\t+\n")
+    with pytest.raises(ValueError, match="not the sequences"):
+        sc.lift_read_alignments(src, tmp_path / "d3", sc.ScaffoldInput("a", fa, reads, broken, other))
+    assert not (tmp_path / "d3").exists()
+    other.write_text("h1tg1_b1\t1\t500\t1\tW\tzz\t1\t500\t+\n")
+    with pytest.raises(ValueError, match="outside the aligned contigs"):
+        sc.lift_read_alignments(src, tmp_path / "d3", sc.ScaffoldInput("a", fa, reads, broken, other))
     # an alignment of another FASTA is not lifted
     with pytest.raises(ValueError, match="alignment"):
         sc.lift_read_alignments(src, tmp_path / "d2", sc.ScaffoldInput("a", broken, reads, fa, agp))
@@ -489,4 +541,11 @@ def test_assess_misjoin_step_matches_fusion_check(tmp_path):
     # at "high" (no reads) nothing is broken, and the earlier files go
     args.break_min_confidence = "high"
     assert break_assemblies(args, results, assemblies, tsvs) == {}
+    assert not out["tgt"][0].exists() and not out["tgt"][1].exists()
+    # an assembly that failed in this run keeps no broken files of an earlier one
+    args.break_min_confidence = "any"
+    out = break_assemblies(args, results, assemblies, tsvs)
+    assert out["tgt"][0].exists()
+    assert break_assemblies(args, [r for r in results if r.assembly_name != "tgt"],
+                            assemblies, tsvs, root) == {}
     assert not out["tgt"][0].exists() and not out["tgt"][1].exists()

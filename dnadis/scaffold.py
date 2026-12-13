@@ -191,7 +191,8 @@ def main(argv: List[str]) -> int:
                     + (" (broken)" if si.broken else ""))
     seed_from_assess(results_dir, scaffold_dir, inputs, threads=args.threads)
     run_pipeline(args, is_multi, command="scaffold",
-                 assemblies=[(si.fasta, si.name, si.reads) for si in inputs])
+                 assemblies=[(si.fasta, si.name, si.reads) for si in inputs],
+                 run_paths={si.name: si.input_fasta for si in inputs})
     return 0
 
 
@@ -199,8 +200,10 @@ def main(argv: List[str]) -> int:
 # Carrying the assessment's work into the scaffold folder
 # ---------------------------------------------------------------------------
 def _copy_missing(src: Path, dst: Path, skip=lambda p: False) -> int:
-    """Copy *src* (file or tree) to *dst*, files only where *dst* has none;
-    BAMs and their indexes are hard-linked.  Returns the files placed."""
+    """Copy *src* (file or tree) to *dst*: files *dst* lacks, and files the
+    assessment rewrote since they were placed (newer in *src*; the copy keeps
+    the mtime, a hard link shares it).  BAMs and their indexes are
+    hard-linked.  Returns the files placed."""
     if not src.exists():
         return 0
     n = 0
@@ -209,7 +212,12 @@ def _copy_missing(src: Path, dst: Path, skip=lambda p: False) -> int:
             continue
         target = dst if src.is_file() else dst / path.relative_to(src)
         if target.exists() or target.is_symlink():
-            continue
+            try:
+                if path.stat().st_mtime_ns <= target.stat().st_mtime_ns:
+                    continue
+            except OSError:
+                continue
+            target.unlink()     # never write through a hard link
         target.parent.mkdir(parents=True, exist_ok=True)
         if path.name.endswith((".bam", ".bam.bai", ".bam.csi", ".cram", ".cram.crai")):
             try:
@@ -235,7 +243,8 @@ def seed_from_assess(results_dir: Path, scaffold_dir: Path, inputs: List[Scaffol
                      threads: int = 1) -> None:
     """Place the assessment's work in *scaffold_dir* (see the module docstring).
 
-    Files the scaffold folder already has are kept: they are the scaffold
+    Files the scaffold folder already has are kept unless the assessment's
+    copy is newer (a re-assessment rewrote it): the others are the scaffold
     run's own, from an earlier run, and their caches decide whether they
     still serve.
     """
@@ -267,14 +276,40 @@ def seed_from_assess(results_dir: Path, scaffold_dir: Path, inputs: List[Scaffol
                            "aligned again")
 
 
+def _stamp(path: Path) -> Optional[List[int]]:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return [st.st_size, st.st_mtime_ns]
+
+
+def _check_pieces(pieces, src_bam: Path, fasta: Path) -> None:
+    """Raise ValueError unless the AGP pieces are ranges of the BAM's contigs
+    and name the broken FASTA's sequences, at its lengths."""
+    import pysam
+
+    from dnadis.utils.sequence_utils import read_fasta_lengths
+
+    with pysam.AlignmentFile(str(src_bam), "rb") as fh:
+        contigs = dict(zip(fh.references, fh.lengths))
+    bad = [pc.name for pc in pieces if pc.contig not in contigs or pc.end > contigs[pc.contig]]
+    if bad:
+        raise ValueError(f"AGP pieces outside the aligned contigs: {', '.join(bad[:5])}")
+    lengths = read_fasta_lengths(fasta)
+    if {pc.name: pc.length for pc in pieces} != lengths:
+        raise ValueError(f"the AGP's pieces are not the sequences of {fasta.name}")
+
+
 def lift_read_alignments(src_dir: Path, dst_dir: Path, si: ScaffoldInput,
                          threads: int = 1) -> None:
     """Lift the assessment's depth (and per-haplotype) alignment of *si* to its
     broken FASTA, with the records the depth step validates them by.
 
-    Skipped when *dst_dir* holds a lift of the same alignment through the same
-    AGP; raises ValueError when there is nothing to lift (no kept BAM, an AGP
-    that is not a break AGP, or an alignment of another FASTA).
+    Skipped when *dst_dir* holds a lift of the same alignments through the
+    same AGP to the same FASTA; raises ValueError when there is nothing to
+    lift (no kept BAM, an alignment of another FASTA, an AGP that is not a
+    break AGP of these contigs and this FASTA, or no record left).
     """
     from dnadis.analysis import read_depth as rd
     from dnadis.misjoin.breaker import lift_alignment, read_break_agp
@@ -289,30 +324,46 @@ def lift_read_alignments(src_dir: Path, dst_dir: Path, si: ScaffoldInput,
         raise ValueError(f"the alignment in {src_dir} is of {meta.get('assembly')}, not "
                          f"{si.input_fasta}")
     pieces = read_break_agp(si.agp)
-    st = src_bam.stat()
-    lift = {"source_bam": str(src_bam), "source_stamp": [st.st_size, st.st_mtime_ns],
+    hap_bam, hap_rec = src_dir / rd.HAPLOTYPE_BAM, src_dir / rd.HAPLOTYPE_RECORD
+    lift = {"source_bam": str(src_bam), "source_stamp": _stamp(src_bam),
+            "source_haplotype_stamp": _stamp(hap_bam) if hap_rec.exists() else None,
             "agp_sha1": _sha1(si.agp), "fasta_fingerprint": rd.assembly_fingerprint(si.fasta)}
     dst_bam = dst_dir / "aligned_reads.sorted.bam"
     try:
         if dst_bam.exists() and json.loads((dst_dir / LIFT_RECORD).read_text()) == lift:
+            # The FASTA may have been rewritten with the same content (assess
+            # --break writes it every run); the per-haplotype record keys on
+            # its stamp.
+            dst_rec = dst_dir / rd.HAPLOTYPE_RECORD
+            if dst_rec.exists():
+                record = json.loads(dst_rec.read_text())
+                if record.get("assembly_stamp") != _stamp(si.fasta):
+                    record["assembly_stamp"] = _stamp(si.fasta)
+                    dst_rec.write_text(json.dumps(record, indent=2))
             logger.info(f"{si.name}: reusing the lifted read alignment in {dst_dir}")
             return
     except (OSError, ValueError):
         pass
+    _check_pieces(pieces, src_bam, si.fasta)
     # A lift of an earlier alignment or AGP: everything derived from it goes.
     if dst_dir.exists():
         shutil.rmtree(dst_dir)
     dst_dir.mkdir(parents=True)
     logger.info(f"{si.name}: lifting the assessment's read alignment through {si.agp.name}")
-    counts = lift_alignment(src_bam, pieces, dst_bam, threads=threads)
+    try:
+        counts = lift_alignment(src_bam, pieces, dst_bam, threads=threads)
+        if not counts["kept"]:
+            raise ValueError("no alignment record lies within a piece")
+    except BaseException:
+        shutil.rmtree(dst_dir, ignore_errors=True)
+        raise
     logger.info(f"{si.name}: {counts['kept']:,} alignment records kept, {counts['dropped']:,} "
-                "across a cut dropped")
+                "dropped (across a cut, or in sequence the pieces leave out)")
     lifted = dict(meta)
     lifted.update(assembly=str(si.fasta.resolve()), assembly_name=si.fasta.name,
                   assembly_fingerprint=lift["fasta_fingerprint"])
     (dst_dir / "alignment_metadata.json").write_text(json.dumps(lifted, indent=2))
 
-    hap_bam, hap_rec = src_dir / rd.HAPLOTYPE_BAM, src_dir / rd.HAPLOTYPE_RECORD
     if hap_bam.exists() and hap_rec.exists():
         record = json.loads(hap_rec.read_text())
         lengths = {pc.name: pc.length for pc in pieces}
@@ -323,9 +374,8 @@ def lift_read_alignments(src_dir: Path, dst_dir: Path, si: ScaffoldInput,
             settings = dict(record["settings"])
             settings.update(assembly=lifted["assembly"], assembly_name=si.fasta.name,
                             assembly_fingerprint=lift["fasta_fingerprint"])
-            fst = si.fasta.stat()
             record.update(
-                settings=settings, assembly_stamp=[fst.st_size, fst.st_mtime_ns],
+                settings=settings, assembly_stamp=_stamp(si.fasta),
                 groups={g: len(v) for g, v in groups.items()}, unmatched=len(unmatched),
                 contigs_digest=rd._groups_digest(groups, unmatched))
             (dst_dir / rd.HAPLOTYPE_RECORD).write_text(json.dumps(record, indent=2))

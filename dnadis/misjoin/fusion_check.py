@@ -152,6 +152,7 @@ def run_fusion_misjoin_check(
     executor=None,
     cluster_config=None,
     params: Optional[idf.IdentifyParams] = None,
+    run_paths: Optional[Dict[str, Path]] = None,
 ) -> Dict[str, List[Dict[str, str]]]:
     """Call the fusion junctions of every assembly and annotate its TSV.
 
@@ -164,6 +165,9 @@ def run_fusion_misjoin_check(
         threads: Threads for local alignments.
         executor, cluster_config: Submit sister alignments as SLURM jobs.
         params: misjoin parameters (default ``IdentifyParams()``).
+        run_paths: Assembly -> the FASTA path that tells its hifiasm run
+            (default: ``fastas``; ``dnadis scaffold`` gives the input FASTAs,
+            since a broken FASTA's path has no hifiasm suffix).
 
     Returns:
         Assembly -> verdict fields of its fusion rows, in TSV order.
@@ -175,7 +179,8 @@ def run_fusion_misjoin_check(
         return {}
     fastas = dict(fastas or {})
     derived: Dict[str, Set[str]] = {}
-    paths = {name: (str(fastas[name]) if name in fastas else None) for name in assemblies}
+    runs = dict(fastas, **(run_paths or {}))
+    paths = {name: (str(runs[name]) if name in runs else None) for name in assemblies}
     for name, others in sis.same_run_groups(paths).items():
         derived.setdefault(name, set()).update(others)
     inputs = idf.IdentifyInputs(
