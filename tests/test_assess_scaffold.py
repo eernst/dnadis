@@ -167,6 +167,16 @@ def test_run_record_round_trip_and_overrides(tmp_path, monkeypatch):
         rr.read_run_record(tmp_path)
     out, _ = sc.scaffold_args(cli_args, set(), {"settings": {"compleasm_path": "compleasm.py"}},
                               tmp_path / "res")
+    # a record without a misjoin option a newer dnadis added: its default
+    old = {k: v for k, v in s.items() if k != "misjoin_flank"}
+    out, _ = sc.scaffold_args(cli_args, set(), {"settings": old}, tmp_path / "res")
+    assert out.misjoin_flank == _defaults("assess").misjoin_flank
+    # assess --skip-misjoin is recorded; scaffold turns the fusion check back on
+    old["skip_fusion_misjoin_check"] = True
+    on = SimpleNamespace(**vars(cli_args), skip_fusion_misjoin_check=False)
+    out, changed = sc.scaffold_args(on, {"skip_fusion_misjoin_check"}, {"settings": old},
+                                    tmp_path / "res")
+    assert out.skip_fusion_misjoin_check is False and not changed
     assert rr.recorded_settings(SimpleNamespace(compleasm_path="compleasm.py"))[
         "compleasm_path"] == "compleasm.py"                     # a program on PATH
     for bad in ("../x", "a/b", "", ".."):
@@ -564,6 +574,7 @@ def test_scaffold_fusion_check_uses_the_assessed_misjoin_settings(tmp_path, monk
     args = _defaults("assess")                       # the record holds the misjoin_* options
     args.misjoin_flank = 123_000
     args.misjoin_derived = ["a=b"]
+    args.misjoin_exclude_sister = ["c"]
     cli._run_fusion_misjoin_check(args, results, [(tmp_path / "a.fa", "a", None)], tmp_path,
                                   None, None, telomere_motif="TTAGGG",
                                   run_paths={"a": tmp_path / "x.hap1.fa"})
@@ -571,6 +582,7 @@ def test_scaffold_fusion_check_uses_the_assessed_misjoin_settings(tmp_path, monk
     assert seen["params"].telomere_motif == "TTAGGG"
     assert seen["run_paths"] == {"a": tmp_path / "x.hap1.fa"}
     assert seen["derived_pairs"] == [("a", "b")] and seen["same_run_sisters"] is False
+    assert seen["exclude_sisters"] == ["c"]
     bare = _defaults("dnadis")                       # the bare command: defaults
     cli._run_fusion_misjoin_check(bare, results, [(tmp_path / "a.fa", "a", None)], tmp_path,
                                   None, None)

@@ -118,7 +118,7 @@ def _path_dests() -> set:
 def scaffold_args(cli_args, explicit: set, record: dict, results_dir: Path):
     """Namespace of the scaffold run: the recorded settings, overridden by the
     options given on the command line or in ``--config``."""
-    from dnadis.cli import _fill_pipeline_defaults
+    from dnadis.cli import _fill_pipeline_defaults, build_pipeline_parser
     from dnadis.utils.run_record import GUESSED_PATH_DESTS, PATH_DESTS, absolute_path_value
 
     path_dests = _path_dests()
@@ -128,6 +128,11 @@ def scaffold_args(cli_args, explicit: set, record: dict, results_dir: Path):
             value = Path(value)
         setattr(args, dest, value)
     _fill_pipeline_defaults(args)
+    # misjoin options the record lacks (a newer dnadis added them): the fusion
+    # check reads them all
+    for a in build_pipeline_parser("assess")._actions:
+        if a.dest.startswith("misjoin_") and not hasattr(args, a.dest):
+            setattr(args, a.dest, a.default)
     changed = []
     for dest in sorted(explicit):
         value = getattr(cli_args, dest)

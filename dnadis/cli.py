@@ -2441,7 +2441,8 @@ def _run_fusion_misjoin_check(
     every other assembly of the run as a sister, and the reads of
     ``assess.evidence_bams()``; with the ``--misjoin-*`` settings of the
     assessment where *args* has them (``dnadis scaffold``: identify parameters,
-    ``--misjoin-derived``, ``--misjoin-same-run-sisters``).  ``dnadis assess`` calls every contig instead
+    ``--misjoin-derived``, ``--misjoin-same-run-sisters``,
+    ``--misjoin-exclude-sister``).  ``dnadis assess`` calls every contig instead
     (``assess.run_misjoin_calls()``); this check serves the bare command and
     ``dnadis scaffold``.  A failure is logged and leaves the columns empty.
     """
@@ -2466,13 +2467,14 @@ def _run_fusion_misjoin_check(
     bams = evidence_bams(results, assemblies, args.keep_depth_bam)
     motif = telomere_motif if telomere_motif is not None else IdentifyParams().telomere_motif
     try:
-        pairs, same_run_sisters = [], False
+        pairs, same_run_sisters, excluded = [], False, []
         if hasattr(args, "misjoin_min_block_bp"):
             # dnadis scaffold: the misjoin settings of the assessment
             from dnadis.misjoin.cli import identify_params_from_args, parse_derived
             params = identify_params_from_args(args, motif, prefix="misjoin-")
             pairs = parse_derived(args.misjoin_derived, flag="--misjoin-derived")
             same_run_sisters = args.misjoin_same_run_sisters
+            excluded = list(args.misjoin_exclude_sister)
         else:
             params = IdentifyParams(telomere_motif=motif)
         run_fusion_misjoin_check(
@@ -2480,6 +2482,7 @@ def _run_fusion_misjoin_check(
             params=params,
             threads=args.threads, executor=executor, cluster_config=cluster_config,
             run_paths=run_paths, derived_pairs=pairs, same_run_sisters=same_run_sisters,
+            exclude_sisters=excluded,
         )
     except (Exception, SystemExit) as e:
         logger.error(f"Misjoin check of fusion calls failed; misjoin_* columns left "
@@ -3332,8 +3335,7 @@ def _command_arguments(p: argparse.ArgumentParser, command: str) -> None:
         return
     drop = {"scaffold", "keep_depth_bam"}
     drop |= SCAFFOLD_OPTION_DESTS if command == "assess" else RECORDED_INPUT_DESTS
-    if command == "assess":
-        drop.add("skip_fusion_misjoin_check")
+    drop.add("skip_fusion_misjoin_check")
     _drop_arguments(p, drop)
     _group(p, "Read depth analysis").add_argument(
         "--keep-depth-bam", action=argparse.BooleanOptionalAction, default=True,
@@ -3381,6 +3383,13 @@ def _command_arguments(p: argparse.ArgumentParser, command: str) -> None:
                        help="AGP of a --fasta FASTA to the assembly's input contigs (repeatable)")
         g.add_argument("--no-breaks", action="store_true",
                        help="Scaffold the input FASTAs, not the broken ones")
+        p.add_argument_group("Misjoin check of fusion calls").add_argument(
+            "--skip-fusion-misjoin-check", action=argparse.BooleanOptionalAction,
+            default=False,
+            help="Skip the misjoin check of fusion calls against the other assemblies "
+                 "(fills the misjoin_* columns of rearrangements.tsv; multi-assembly runs). "
+                 "Recorded as on by assess --skip-misjoin; "
+                 "--no-skip-fusion-misjoin-check runs it anyway [off]")
 
 
 def _fill_pipeline_defaults(args) -> None:
