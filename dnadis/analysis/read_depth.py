@@ -1000,13 +1000,35 @@ def calculate_depth_metrics(
     if target_coverage is not None and target_coverage <= 0:
         target_coverage = None
     groups = haplotype_groups_for(contig_lengths, haplotype_alignment, haplotype_pattern)
+    name_groups = groups if groups else haplotype_groups(contig_lengths, haplotype_pattern)
 
     regions_file = work_dir / "depth.regions.bed.gz"
     metadata_path = work_dir / "alignment_metadata.json"
 
     def _haplotypes() -> None:
+        # Reads split between the haplotypes only where both copies are
+        # assembled and nearly identical; an assembly that kept one copy of
+        # such regions (purged) carries the names but places its reads.
+        share = (haplotype_split_share(reads, work_dir, contig_lengths, name_groups)
+                 if name_groups else None)
+        hap_groups = groups
+        if groups and haplotype_alignment == "auto":
+            if share is None:
+                logger.info(
+                    f"Per-haplotype alignment not made: read MAPQ not measured (no read "
+                    f"alignment, or under {SPLIT_MIN_READS} reads in the sampled windows; "
+                    f"--haplotype-alignment on aligns them)")
+                hap_groups = None
+            elif share >= HAPLOTYPE_SPLIT_MAX_MAPQ20:
+                logger.info(
+                    f"Contig names give haplotypes, but {share:.0%} of the reads place at "
+                    f"MAPQ >= {SPLIT_MIN_MAPQ}: no per-haplotype alignment")
+                hap_groups = None
+            else:
+                logger.info(f"{share:.0%} of the reads place at MAPQ >= {SPLIT_MIN_MAPQ} "
+                            f"(reads split between the haplotypes)")
         ensure_haplotype_alignment(
-            reads, assembly, contig_lengths, groups, work_dir, threads, reads_type,
+            reads, assembly, contig_lengths, hap_groups, work_dir, threads, reads_type,
             target_coverage, sampling, fast_chaining, haplotype_pattern)
 
     if check_depth_cache(regions_file, metadata_path, reads, assembly, reads_type,
@@ -1023,6 +1045,7 @@ def calculate_depth_metrics(
         )
     # Depth is recomputed: copy read tests on the earlier output no longer apply.
     clear_read_tests_marker(work_dir)
+    (work_dir / SPLIT_RECORD).unlink(missing_ok=True)
 
     try:
         read_format = detect_read_format(reads)
@@ -1251,6 +1274,94 @@ def haplotype_alignment(work_dir: Path) -> Optional[Path]:
     if bam.exists() and (Path(str(bam) + ".bai").exists() or Path(str(bam) + ".csi").exists()):
         return bam
     return None
+
+
+SPLIT_RECORD = "haplotype_split.json"
+SPLIT_MIN_MAPQ = 20
+# auto: per-haplotype alignment below this share of reads at MAPQ >= 20
+HAPLOTYPE_SPLIT_MAX_MAPQ20 = 0.5
+SPLIT_CONTIGS = 40
+SPLIT_WINDOWS = 5
+SPLIT_WINDOW_BP = 10_000
+SPLIT_MIN_READS = 50
+
+
+def measure_mapq_share(
+    bam: Path,
+    contig_lengths: Dict[str, int],
+    groups: Dict[str, List[str]],
+) -> Tuple[int, Optional[float]]:
+    """Primary alignments starting in windows spread over the largest contigs
+    of the haplotype groups, and the share of them at MAPQ >= 20 (None with
+    fewer than ``SPLIT_MIN_READS``).  Counting by start position counts a
+    long read once."""
+    import pysam
+    names = sorted((c for g in groups.values() for c in g),
+                   key=lambda c: -contig_lengths.get(c, 0))[:SPLIT_CONTIGS]
+    n = good = 0
+    with pysam.AlignmentFile(str(bam)) as fh:
+        present = set(fh.references)
+        for c in names:
+            length = contig_lengths.get(c, 0)
+            if c not in present or length <= 0:
+                continue
+            for i in range(SPLIT_WINDOWS):
+                lo = int((i + 0.5) * length / SPLIT_WINDOWS)
+                hi = min(length, lo + SPLIT_WINDOW_BP)
+                for r in fh.fetch(c, lo, hi):
+                    if r.is_unmapped or r.is_secondary or r.is_supplementary:
+                        continue
+                    if lo <= r.reference_start < hi:
+                        n += 1
+                        good += r.mapping_quality >= SPLIT_MIN_MAPQ
+    return n, (good / n if n >= SPLIT_MIN_READS else None)
+
+
+def _bam_stamp(bam: Path) -> List[int]:
+    st = bam.stat()
+    return [st.st_size, st.st_mtime_ns]
+
+
+def haplotype_split_share(
+    reads: Path,
+    work_dir: Path,
+    contig_lengths: Dict[str, int],
+    groups: Dict[str, List[str]],
+) -> Optional[float]:
+    """The MAPQ >= 20 share of :func:`measure_mapq_share` on the depth
+    alignment, recorded in ``haplotype_split.json`` (reused while the
+    alignment is unchanged, or after it was removed).  None without an
+    alignment or record, or with too few reads."""
+    record_path = work_dir / SPLIT_RECORD
+    try:
+        stored = json.loads(record_path.read_text())
+    except (OSError, ValueError):
+        stored = {}
+    bam = depth_alignment(reads, work_dir)
+    if bam is None:
+        return stored.get("mapq20_share")
+    if stored.get("bam") == str(bam) and stored.get("bam_stamp") == _bam_stamp(bam):
+        return stored.get("mapq20_share")
+    try:
+        n, share = measure_mapq_share(bam, contig_lengths, groups)
+    except (OSError, ValueError) as e:
+        logger.warning(f"Could not read {bam} to measure read MAPQ: {e}")
+        return None
+    record_path.write_text(json.dumps(
+        {"bam": str(bam), "bam_stamp": _bam_stamp(bam), "reads_counted": n,
+         "mapq20_share": share}, indent=2) + "\n")
+    return share
+
+
+def reads_split_by_haplotype(work_dir: Path) -> Optional[bool]:
+    """Whether reads split between the haplotypes (MAPQ >= 20 share below
+    ``HAPLOTYPE_SPLIT_MAX_MAPQ20``), from ``haplotype_split.json``; None when
+    not measured."""
+    try:
+        share = json.loads((work_dir / SPLIT_RECORD).read_text()).get("mapq20_share")
+    except (OSError, ValueError):
+        return None
+    return None if share is None else share < HAPLOTYPE_SPLIT_MAX_MAPQ20
 
 
 def evidence_alignment(reads: Path, work_dir: Path) -> Optional[Path]:

@@ -117,13 +117,17 @@ def _mutate(seq, rng, rate):
     return "".join(out)
 
 
-def _hap_synthetic(tmp_path, coverage=12, read_len=8_000):
-    """hap1/hap2 copies of one chromosome, identical over the first half and
-    1% divergent over the second, plus a contig of neither haplotype."""
+def _hap_synthetic(tmp_path, coverage=12, read_len=8_000, purged=False):
+    """hap1/hap2 copies of one chromosome, identical over the first 80% and
+    1% divergent over the rest, plus a contig of neither haplotype.  With
+    *purged*, the two haplotype contigs hold different sequence (each region
+    kept once), as after purging duplicates."""
     rng = random.Random(11)
     n = 300_000
     hap1 = "".join(rng.choice("ACGT") for _ in range(n))
-    hap2 = hap1[: n // 2] + _mutate(hap1[n // 2:], rng, 0.01)
+    cut = n * 4 // 5
+    hap2 = ("".join(rng.choice("ACGT") for _ in range(n)) if purged
+            else hap1[:cut] + _mutate(hap1[cut:], rng, 0.01))
     other = "".join(rng.choice("ACGT") for _ in range(120_000))
     seqs = {"h1tg000001l": hap1, "h2tg000001l": hap2, "ctg_other": other}
     asm = tmp_path / "asm.fa"
@@ -154,6 +158,7 @@ def test_per_haplotype_alignment(tmp_path):
                                        haplotype_alignment="auto")
     # depth from the whole-assembly alignment: each read on one haplotype
     assert 8 <= stats["h1tg000001l"].median_depth <= 16
+    assert rd.reads_split_by_haplotype(work) is True
     combined = work / "aligned_reads.sorted.bam"
     hap = rd.haplotype_alignment(work)
     assert hap == work / rd.HAPLOTYPE_BAM
@@ -197,6 +202,71 @@ def test_per_haplotype_alignment(tmp_path):
     rd.calculate_depth_metrics(fq, asm, lengths, work, threads=4, keep_bam=True,
                                haplotype_alignment="off")
     assert not (work / rd.HAPLOTYPE_RECORD).exists()
+
+
+@_needs_tools
+def test_auto_skips_haplotypes_whose_reads_place(tmp_path):
+    asm, lengths, fq = _hap_synthetic(tmp_path, coverage=8, purged=True)
+    work = tmp_path / "depth"
+    rd.calculate_depth_metrics(fq, asm, lengths, work, threads=4, keep_bam=True,
+                               haplotype_alignment="auto")
+    assert rd.haplotype_alignment(work) is None
+    assert not (work / rd.HAPLOTYPE_RECORD).exists()
+    rec = json.loads((work / rd.SPLIT_RECORD).read_text())
+    assert rec["mapq20_share"] > 0.9 and rd.reads_split_by_haplotype(work) is False
+    # the record serves after the alignment is removed; on still aligns
+    rd.mark_read_tests_done(work)
+    rd.remove_depth_alignment(work)
+    assert rd.reads_split_by_haplotype(work) is False
+    on = tmp_path / "on"
+    rd.calculate_depth_metrics(fq, asm, lengths, on, threads=4, keep_bam=True,
+                               haplotype_alignment="on")
+    assert rd.haplotype_alignment(on) is not None
+
+
+def test_mapq_share_measure_and_record(tmp_path, monkeypatch):
+    pysam = pytest.importorskip("pysam")
+    L = 200_000
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"},
+              "SQ": [{"SN": "h1tg1", "LN": L}, {"SN": "h2tg1", "LN": L}]}
+    work = tmp_path / "depth"
+    work.mkdir()
+    bam = work / "aligned_reads.sorted.bam"
+    recs = []
+    for tid in (0, 1):
+        for start in range(0, L - 1_000, 100):
+            recs.append((tid, start, 60 if start % 400 == 0 else 0))   # 25% at MAPQ 60
+    with pysam.AlignmentFile(str(bam), "wb", header=header) as out:
+        for i, (tid, start, q) in enumerate(recs):
+            a = pysam.AlignedSegment()
+            a.query_name, a.query_sequence = f"r{i}", "A" * 1_000
+            a.flag, a.reference_id, a.reference_start = 0, tid, start
+            a.cigartuples, a.mapping_quality = [(0, 1_000)], q
+            out.write(a)
+        sec = pysam.AlignedSegment()                       # not counted
+        sec.query_name, sec.query_sequence, sec.flag = "s", "A" * 1_000, 256
+        sec.reference_id, sec.reference_start = 0, 20_000
+        sec.cigartuples, sec.mapping_quality = [(0, 1_000)], 0
+    pysam.index(str(bam))
+    lengths = {"h1tg1": L, "h2tg1": L}
+    groups = {"1": ["h1tg1"], "2": ["h2tg1"]}
+    n, share = rd.measure_mapq_share(bam, lengths, groups)
+    # reads counted once, by start, in 5 windows of 10 kb per contig
+    assert n == 2 * rd.SPLIT_WINDOWS * rd.SPLIT_WINDOW_BP // 100
+    assert share == pytest.approx(0.25)
+    fq = tmp_path / "reads.fq"
+    monkeypatch.setattr(rd, "depth_alignment", lambda reads, wd: bam)
+    assert rd.haplotype_split_share(fq, work, lengths, groups) == pytest.approx(0.25)
+    assert rd.reads_split_by_haplotype(work) is True
+    calls = []
+    monkeypatch.setattr(rd, "measure_mapq_share", lambda *a: calls.append(a) or (0, None))
+    assert rd.haplotype_split_share(fq, work, lengths, groups) == pytest.approx(0.25)
+    assert not calls                                        # reused: same BAM stamp
+    monkeypatch.setattr(rd, "depth_alignment", lambda reads, wd: None)
+    assert rd.haplotype_split_share(fq, work, lengths, groups) == pytest.approx(0.25)
+    (work / rd.SPLIT_RECORD).unlink()
+    assert rd.haplotype_split_share(fq, work, lengths, groups) is None
+    assert rd.reads_split_by_haplotype(work) is None
 
 
 @_needs_tools

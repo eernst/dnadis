@@ -1631,7 +1631,8 @@ def _run_assembly_phases(
     # copy evidence, read depth and the reads at the bases where the copies
     # differ.
     from dnadis.analysis.read_depth import (
-        depth_alignment, haplotype_alignment, mark_read_tests_done, remove_depth_alignment,
+        depth_alignment, haplotype_alignment, mark_read_tests_done, reads_split_by_haplotype,
+        remove_depth_alignment,
     )
     from dnadis.classification.copies import (
         apply_copy_classes, COPY_CLASSES, host_depth_ratios,
@@ -1643,14 +1644,19 @@ def _run_assembly_phases(
     depth_dir = work_dir / "read_depth"
     alignment = depth_alignment(reads, depth_dir) if reads else None
     depth_bam = alignment if depth_baseline else None
-    hap_bam = haplotype_alignment(depth_dir) if reads and hap_groups else None
+    # Both haplotypes in one FASTA, with reads split between them (MAPQ
+    # measured in phase 2; unmeasured counts as split, as does
+    # --haplotype-alignment on).  A purged assembly keeps the names only.
+    split = reads_split_by_haplotype(depth_dir) if reads and hap_groups else None
+    hap_split = bool(hap_groups) and (hap_mode == "on" or split is not False)
+    hap_bam = haplotype_alignment(depth_dir) if reads and hap_split else None
     # Heterozygosity of an assembly holding both haplotypes: on the haplotype
     # with the most chrom_assigned bp, from reads aligned to each haplotype
     # (that haplotype gets the reads of both: depth_scale 2).  The
     # whole-assembly alignment splits the reads by haplotype there.
     het_contigs = [c.original_name for c in classifications if c.classification == "chrom_assigned"]
     het_bam, het_scale = depth_bam, 1.0
-    if hap_groups:
+    if hap_split:
         from dnadis.analysis.heterozygosity import haplotype_for_heterozygosity
         het_bam, het_scale = (hap_bam if depth_baseline else None), 2.0
         het_group, het_contigs = haplotype_for_heterozygosity(het_contigs, hap_groups, qry_lengths)
@@ -1659,6 +1665,8 @@ def _run_assembly_phases(
                         f"({len(het_contigs)} chrom_assigned contigs)")
         elif het_bam is None and depth_bam is not None:
             why = ("--haplotype-alignment off" if hap_mode == "off"
+                   else "read MAPQ not measured (see phase 2)"
+                   if split is None and hap_mode == "auto"
                    else "the per-haplotype alignment failed (see phase 2)")
             logger.warning(
                 f"No heterozygosity estimate: the assembly holds both haplotypes (contig "
@@ -1684,7 +1692,7 @@ def _run_assembly_phases(
             cache_path=depth_dir / "heterozygosity.json",
             reference=qry,
             depth_scale=het_scale,
-            haplotypes=bool(hap_groups),
+            haplotypes=hap_split,
             resource_spec=read_test_spec,
         )
 
@@ -1751,11 +1759,11 @@ def _run_assembly_phases(
                 # The reason is in the job's log with --cluster.
                 logger.info("No heterozygosity estimate (no qualifying window or "
                             "unreadable alignment)")
-    elif depth_baseline and (depth_bam is None if not hap_groups
+    elif depth_baseline and (depth_bam is None if not hap_split
                              else hap_bam is None and hap_mode != "off"):
         from dnadis.analysis.heterozygosity import cached_heterozygosity
         heterozygosity = cached_heterozygosity(depth_dir / "heterozygosity.json",
-                                               haplotypes=bool(hap_groups))
+                                               haplotypes=hap_split)
     if heterozygosity is not None and heterozygosity.rate is not None:
         logger.done(
             f"Heterozygosity: {heterozygosity.rate * 1000:.2f} sites/kb over "
@@ -2694,8 +2702,11 @@ def main():
              "uniquely. That alignment gives the read evidence for misjoin calls and "
              "heterozygosity; depth comes from the alignment to the whole assembly. "
              "Each haplotype is another alignment pass over the reads. auto: when "
-             "haplotypes are found; on: required (error without them); off: never, "
-             "and heterozygosity of such an assembly is left empty [auto]",
+             "haplotypes are found and under half of the reads in the alignment to "
+             "the whole assembly place at MAPQ >= 20 (an assembly that kept one copy "
+             "of each region carries the names, but its reads place); on: required "
+             "(error without them); off: never, and heterozygosity of an assembly whose "
+             "reads split is left empty [auto]",
     )
     depth_grp.add_argument(
         "--haplotype-pattern", default=DEFAULT_HAPLOTYPE_PATTERN, metavar="REGEX",
