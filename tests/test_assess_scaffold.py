@@ -151,6 +151,9 @@ def test_run_record_round_trip_and_overrides(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="not a 'dnadis assess' results folder"):
         rr.read_run_record(tmp_path)
+    for bad in ("../x", "a/b", "", ".."):
+        with pytest.raises(ValueError, match="not a folder name"):
+            rr.recorded_assemblies({"assemblies": [{"name": bad, "fasta": "a.fa"}]})
 
 
 def test_choose_inputs(tmp_path):

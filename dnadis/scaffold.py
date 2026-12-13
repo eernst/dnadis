@@ -81,7 +81,10 @@ def choose_inputs(record: dict, results_dir: Path, fasta_overrides: Dict[str, Pa
     from dnadis.assess import broken_outputs
     from dnadis.utils.run_record import recorded_assemblies
 
-    assemblies = recorded_assemblies(record)
+    try:
+        assemblies = recorded_assemblies(record)
+    except ValueError as e:
+        sys.exit(f"[error] {e}")
     names = {name for _, name, _ in assemblies}
     unknown = sorted((set(fasta_overrides) | set(agp_overrides)) - names)
     if unknown:
@@ -178,6 +181,11 @@ def main(argv: List[str]) -> int:
     for c in changed:
         logger.warning(f"Option differs from the assessment's: {c}; the scaffold outputs "
                        "are not those of the assessed settings")
+    defaults = build_pipeline_parser("dnadis")
+    for dest in ("miniprot", "compleasm_path"):
+        value = getattr(args, dest, None)
+        if value and value != defaults.get_default(dest):
+            logger.info(f"Program from the run record: --{dest.replace('_', '-')} {value}")
     for si in inputs:
         logger.info(f"{si.name}: scaffolding {si.fasta}"
                     + (" (broken)" if si.broken else ""))

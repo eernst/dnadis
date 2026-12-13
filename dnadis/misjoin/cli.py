@@ -409,7 +409,10 @@ def _results_break_paths(args):
         record = read_run_record(args.results)
     except ValueError as e:
         raise SystemExit(f"[error] {e}")
-    fastas = {name: path for path, name, _ in recorded_assemblies(record)}
+    try:
+        fastas = {name: path for path, name, _ in recorded_assemblies(record)}
+    except ValueError as e:
+        raise SystemExit(f"[error] {e}")
     if args.assembly not in fastas:
         raise SystemExit(f"[error] {args.assembly} is not an assembly of {args.results} "
                          f"({', '.join(sorted(fastas))})")
