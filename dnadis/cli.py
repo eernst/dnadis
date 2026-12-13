@@ -2439,7 +2439,8 @@ def _run_fusion_misjoin_check(
 
     Runs ``dnadis misjoin identify`` on the contigs with a fusion call, with
     every other assembly of the run as a sister, and the reads of
-    ``assess.evidence_bams()``.  ``dnadis assess`` calls every contig instead
+    ``assess.evidence_bams()``; with the ``--misjoin-*`` settings of the
+    assessment where *args* has them (``dnadis scaffold``).  ``dnadis assess`` calls every contig instead
     (``assess.run_misjoin_calls()``); this check serves the bare command and
     ``dnadis scaffold``.  A failure is logged and leaves the columns empty.
     """
@@ -2462,11 +2463,17 @@ def _run_fusion_misjoin_check(
         if name in inputs:
             fastas[name] = inputs[name]
     bams = evidence_bams(results, assemblies, args.keep_depth_bam)
+    motif = telomere_motif if telomere_motif is not None else IdentifyParams().telomere_motif
+    if hasattr(args, "misjoin_min_block_bp"):
+        # dnadis scaffold: the misjoin settings of the assessment
+        from dnadis.misjoin.cli import identify_params_from_args
+        params = identify_params_from_args(args, motif, prefix="misjoin-")
+    else:
+        params = IdentifyParams(telomere_motif=motif)
     try:
         run_fusion_misjoin_check(
             outputs, rearr, output_dir / "misjoin_work", fastas=fastas, bams=bams,
-            params=(IdentifyParams(telomere_motif=telomere_motif)
-                    if telomere_motif is not None else IdentifyParams()),
+            params=params,
             threads=args.threads, executor=executor, cluster_config=cluster_config,
             run_paths=run_paths,
         )
@@ -3385,6 +3392,7 @@ def finish_assess_args(args) -> None:
     scaffolding; exits on misjoin settings the misjoin step would refuse, so
     the run stops before the pipeline rather than after it."""
     args.skip_misjoin = args.skip_misjoin or args.skip_fusion_misjoin_check
+    args.skip_fusion_misjoin_check = args.skip_misjoin   # recorded: scaffold skips it too
     _fill_pipeline_defaults(args)
     args.scaffold = False
     if not args.skip_misjoin:

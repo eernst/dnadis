@@ -89,7 +89,7 @@ def test_misjoin_parameters_match_identify_defaults():
 def test_dump_config_per_command(capsys):
     for command, present, absent in (
         ("assess", ["[misjoin]", "break_min_confidence", "min_identity"], ["scaffold_gap_size"]),
-        ("scaffold", ["scaffold_gap_size"], ["break_min_confidence", "\nref ="]),
+        ("scaffold", ["scaffold_gap_size"], ["break_min_confidence", "\nref =", "[misjoin]"]),
     ):
         with pytest.raises(SystemExit):
             cli.main([command, "--dump-config"])
@@ -549,3 +549,38 @@ def test_assess_misjoin_step_matches_fusion_check(tmp_path):
     assert break_assemblies(args, [r for r in results if r.assembly_name != "tgt"],
                             assemblies, tsvs, root) == {}
     assert not out["tgt"][0].exists() and not out["tgt"][1].exists()
+
+
+def test_scaffold_fusion_check_uses_the_assessed_misjoin_settings(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake(outputs, rearr, work, **kw):
+        seen.update(kw)
+        return {}
+
+    monkeypatch.setattr(fc, "run_fusion_misjoin_check", fake)
+    results = [SimpleNamespace(assembly_name="a", outprefix=tmp_path / "a" / "a",
+                               rearrangements_tsv=None, mean_chrom_depth=None)]
+    args = _defaults("assess")                       # the record holds the misjoin_* options
+    args.misjoin_flank = 123_000
+    cli._run_fusion_misjoin_check(args, results, [(tmp_path / "a.fa", "a", None)], tmp_path,
+                                  None, None, telomere_motif="TTAGGG",
+                                  run_paths={"a": tmp_path / "x.hap1.fa"})
+    assert seen["params"].sisters.flank == 123_000
+    assert seen["params"].telomere_motif == "TTAGGG"
+    assert seen["run_paths"] == {"a": tmp_path / "x.hap1.fa"}
+    bare = _defaults("dnadis")                       # the bare command: defaults
+    cli._run_fusion_misjoin_check(bare, results, [(tmp_path / "a.fa", "a", None)], tmp_path,
+                                  None, None)
+    assert seen["params"] == idf.IdentifyParams()
+
+
+def test_assess_skip_misjoin_is_recorded_for_scaffold():
+    args = _defaults("assess")
+    args.skip_misjoin = True
+    cli.finish_assess_args(args)
+    assert args.skip_fusion_misjoin_check is True    # scaffold skips its fusion check too
+    args = _defaults("assess")
+    args.skip_fusion_misjoin_check = True
+    cli.finish_assess_args(args)
+    assert args.skip_misjoin is True
