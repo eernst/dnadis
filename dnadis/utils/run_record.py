@@ -18,15 +18,15 @@ RUN_RECORD = "dnadis_run.json"
 RECORD_VERSION = 1
 
 # Options whose values are file or folder paths.  rdna_ref may also be a
-# preset name and miniprot a program on PATH: those two count as paths only
-# when they look like one (``absolute_path_value(guess=True)``).
+# preset name, and miniprot and compleasm_path programs on PATH: those count
+# as paths only when they look like one (``absolute_path_value(guess=True)``).
 PATH_DESTS = frozenset({
     "ref", "query", "output_dir", "ref_gff3", "fofn", "assembly_dir", "reads",
     "log_file", "config", "chrC_ref", "chrM_ref", "rdna_ref", "rdna_ref_features",
     "centrifuger_idx", "circular_fasta", "circular_list", "compleasm_library",
     "compleasm_path", "miniprot", "sister_results", "misjoin_sister_results",
 })
-GUESSED_PATH_DESTS = frozenset({"rdna_ref", "miniprot"})
+GUESSED_PATH_DESTS = frozenset({"rdna_ref", "miniprot", "compleasm_path"})
 
 
 def absolute_path_value(value: Any, guess: bool = False) -> Any:

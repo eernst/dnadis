@@ -100,6 +100,26 @@ def test_no_fusion_calls_runs_nothing(tmp_path, monkeypatch):
     assert fc.run_fusion_misjoin_check({}, {"a": path}, tmp_path / "w") == {}
 
 
+def test_same_run_groups_from_run_paths(tmp_path, monkeypatch):
+    """A broken FASTA's path has no hifiasm suffix: the run comes from run_paths."""
+    path = tmp_path / "r.tsv"
+    write_rearrangements_tsv(path, [_fusion("ptgX")])
+    seen = {}
+
+    def fake(inputs, *a, **k):
+        seen["derived"] = inputs.derived
+        return {}
+
+    monkeypatch.setattr(idf, "identify", fake)
+    outs = {n: sis.AssemblyOutputs(n, tmp_path / n) for n in ("h1", "h2")}
+    fastas = {"h1": tmp_path / "res/h1/h1.broken.fasta.gz", "h2": tmp_path / "in/x.hap2.fa"}
+    fc.run_fusion_misjoin_check(outs, {"h1": path}, tmp_path / "w", fastas=fastas)
+    assert seen["derived"] == {}
+    fc.run_fusion_misjoin_check(outs, {"h1": path}, tmp_path / "w", fastas=fastas,
+                                run_paths={"h1": tmp_path / "in/x.hap1.fa"})
+    assert seen["derived"] == {"h1": {"h2"}, "h2": {"h1"}}
+
+
 @pytest.mark.skipif(shutil.which("minimap2") is None, reason="minimap2 not installed")
 def test_fusion_check_end_to_end(tmp_path):
     rng = random.Random(7)

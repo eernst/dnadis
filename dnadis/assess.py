@@ -148,18 +148,29 @@ def run_misjoin_calls(
 
 def break_assemblies(
     args, results: list, assemblies: Sequence, misjoin_tsvs: Dict[str, Path],
+    output_dir: Optional[Path] = None,
 ) -> Dict[str, Tuple[Path, Path]]:
     """Split each assembly's input contigs at its accepted breaks (``--break``).
 
     Accepted: rows with action ``break`` at ``--break-min-confidence`` or
-    higher.  An assembly without accepted breaks gets no broken files (an
-    earlier run's are removed, so ``dnadis scaffold`` does not read them).
-    Returns name -> (broken FASTA, AGP).
+    higher.  An assembly without accepted breaks, or one that failed in this
+    run (``assemblies`` not in ``results``; their folders are under
+    ``output_dir``), gets no broken files: an earlier run's are removed, so
+    ``dnadis scaffold`` does not read them.  Returns name -> (broken FASTA, AGP).
     """
     from dnadis.misjoin import breaker
 
     min_conf = None if args.break_min_confidence == "any" else args.break_min_confidence
     fastas = {name: Path(path) for path, name, _ in assemblies}
+    done = {r.assembly_name for r in results}
+    if output_dir is not None:
+        for name in sorted(set(fastas) - done):
+            stale = [p for p in broken_outputs(Path(output_dir) / name, name) if p.exists()]
+            for p in stale:
+                p.unlink()
+            if stale:
+                logger.info(f"{name}: failed in this run; removed the broken FASTA of an "
+                            "earlier run")
     out: Dict[str, Tuple[Path, Path]] = {}
     for r in results:
         name = r.assembly_name

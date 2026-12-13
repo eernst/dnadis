@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from dnadis.misjoin import breaker
 from dnadis.misjoin import identify as idf
@@ -292,13 +292,20 @@ def derived_pairs(
             derived.setdefault(name, set()).update(others)
         for group in sorted({tuple(sorted(o | {n})) for n, o in derived.items()}):
             logger.info(f"One hifiasm run, not sisters of each other: {', '.join(group)}")
-    for item in items:
-        if "=" not in item:
-            raise SystemExit(f"--derived expects NAME=OF, got {item}")
-        a, b = item.split("=", 1)
+    for a, b in parse_derived(items):
         derived.setdefault(a, set()).add(b)
         derived.setdefault(b, set()).add(a)
     return derived
+
+
+def parse_derived(items: List[str], flag: str = "--derived") -> List[Tuple[str, str]]:
+    """``NAME=OF`` items as pairs; exits on an item without ``=``."""
+    pairs = []
+    for item in items:
+        if "=" not in item:
+            raise SystemExit(f"[error] {flag} expects NAME=OF, got {item}")
+        pairs.append(tuple(item.split("=", 1)))
+    return pairs
 
 
 def identify_params_from_args(args, telomere_motif: str, prefix: str = "") -> idf.IdentifyParams:
@@ -449,8 +456,13 @@ def run_break(args) -> int:
             agp = output.with_name(base + ".agp")
     breaks = breaker.read_breaks(tsv, actions, args.assembly, min_conf)
     if args.results is not None and not breaks:
-        logger.warning(f"No rows to apply in {tsv}; {output} not written"
-                       + ("; an earlier one is left in place" if output.exists() else ""))
+        # dnadis scaffold would otherwise read an earlier run's broken FASTA
+        stale = [p for p in (output, agp) if p.exists()]
+        for p in stale:
+            p.unlink()
+        logger.warning(f"No rows to apply in {tsv}; {output.name} not written"
+                       + ("; removed the one of an earlier run, so dnadis scaffold uses "
+                          "the input FASTA" if stale else ""))
         return 0
     breaker.break_fasta(fasta, breaks, output, agp, threads=args.threads)
     return 0

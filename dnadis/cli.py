@@ -2433,6 +2433,7 @@ def _run_fusion_misjoin_check(
     executor,
     cluster_config,
     telomere_motif: Optional[str] = None,
+    run_paths: Optional[Dict[str, Path]] = None,
 ) -> None:
     """Fill the ``misjoin_*`` columns of the fusion rows of each rearrangements.tsv.
 
@@ -2467,6 +2468,7 @@ def _run_fusion_misjoin_check(
             params=(IdentifyParams(telomere_motif=telomere_motif)
                     if telomere_motif is not None else IdentifyParams()),
             threads=args.threads, executor=executor, cluster_config=cluster_config,
+            run_paths=run_paths,
         )
     except Exception as e:
         logger.error(f"Misjoin check of fusion calls failed; misjoin_* columns left "
@@ -3379,10 +3381,17 @@ def _fill_pipeline_defaults(args) -> None:
 
 
 def finish_assess_args(args) -> None:
-    """``dnadis assess`` options after parsing: the old flag name, no scaffolding."""
+    """``dnadis assess`` options after parsing: the old flag name, no
+    scaffolding; exits on misjoin settings the misjoin step would refuse, so
+    the run stops before the pipeline rather than after it."""
     args.skip_misjoin = args.skip_misjoin or args.skip_fusion_misjoin_check
     _fill_pipeline_defaults(args)
     args.scaffold = False
+    if not args.skip_misjoin:
+        from dnadis.misjoin.cli import identify_params_from_args, parse_derived
+        from dnadis.misjoin.identify import IdentifyParams
+        identify_params_from_args(args, IdentifyParams().telomere_motif, prefix="misjoin-")
+        parse_derived(args.misjoin_derived, flag="--misjoin-derived")
 
 
 def _parse_pipeline_argv(p: argparse.ArgumentParser, argv: List[str]):
@@ -3405,7 +3414,8 @@ def _parse_pipeline_argv(p: argparse.ArgumentParser, argv: List[str]):
 
     # Required options may come from --config, so they are checked after the
     # config file is merged.
-    required = [a for a in p._actions if a.required]
+    # Required options may come from --config; positionals may not.
+    required = [a for a in p._actions if a.required and a.option_strings]
     for action in required:
         action.required = False
     args = p.parse_args(argv)
@@ -3527,11 +3537,14 @@ def _check_pipeline_args(p: argparse.ArgumentParser, args, required) -> bool:
     return is_multi
 
 
-def run_pipeline(args, is_multi: bool, command: str = "dnadis", assemblies: Optional[list] = None) -> None:
+def run_pipeline(args, is_multi: bool, command: str = "dnadis", assemblies: Optional[list] = None,
+                 run_paths: Optional[Dict[str, Path]] = None) -> None:
     """Run the pipeline on checked options.
 
     ``assemblies``: (FASTA, name, reads) per assembly; by default resolved from
-    ``-q``/``--fofn``/``--assembly-dir``.
+    ``-q``/``--fofn``/``--assembly-dir``.  ``run_paths``: assembly -> the FASTA
+    path that tells its hifiasm run, where it is not its FASTA (``dnadis
+    scaffold``: the input FASTA of a broken assembly).
     """
     # --- Logging setup ---
     output_dir = Path(args.output_dir).resolve()
@@ -3798,13 +3811,13 @@ def run_pipeline(args, is_multi: bool, command: str = "dnadis", assemblies: Opti
                 telomere_motif=ref_ctx.telomere_motif,
             )
             if args.break_misjoins:
-                break_assemblies(args, results, assemblies, misjoin_tsvs)
+                break_assemblies(args, results, assemblies, misjoin_tsvs, output_dir)
         elif command == "assess" and args.break_misjoins:
             logger.warning("--break: no misjoin calls (--skip-misjoin), nothing broken")
         elif command != "assess" and not args.skip_fusion_misjoin_check and len(results) >= 2:
             _run_fusion_misjoin_check(
                 args, results, assemblies, output_dir, executor, cluster_config,
-                telomere_motif=ref_ctx.telomere_motif,
+                telomere_motif=ref_ctx.telomere_motif, run_paths=run_paths,
             )
 
         # Sort `results` by AssemblyResult.ref_coverage_identity (descending)
