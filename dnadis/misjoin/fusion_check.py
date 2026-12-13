@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from dnadis.misjoin import identify as idf
 from dnadis.misjoin import sisters as sis
@@ -155,6 +155,7 @@ def run_fusion_misjoin_check(
     run_paths: Optional[Dict[str, Path]] = None,
     derived_pairs: Optional[List[Tuple[str, str]]] = None,
     same_run_sisters: bool = False,
+    exclude_sisters: Sequence[str] = (),
 ) -> Dict[str, List[Dict[str, str]]]:
     """Call the fusion junctions of every assembly and annotate its TSV.
 
@@ -172,6 +173,7 @@ def run_fusion_misjoin_check(
             since a broken FASTA's path has no hifiasm suffix).
         derived_pairs: ``NAME=OF`` pairs that are not sisters of each other.
         same_run_sisters: Keep assemblies of one hifiasm run as sisters.
+        exclude_sisters: Assemblies that are no assembly's sister.
 
     Returns:
         Assembly -> verdict fields of its fusion rows, in TSV order.
@@ -193,7 +195,8 @@ def run_fusion_misjoin_check(
         derived.setdefault(b, set()).add(a)
     inputs = idf.IdentifyInputs(
         targets={name: assemblies[name] for name in sorted(contigs)},
-        sisters=dict(assemblies), fastas=fastas, bams=dict(bams or {}), derived=derived,
+        sisters={n: a for n, a in assemblies.items() if n not in set(exclude_sisters)},
+        fastas=fastas, bams=dict(bams or {}), derived=derived,
     )
     n_calls = sum(len(c) for c in contigs.values())
     logger.info(f"Fusion misjoin check: {n_calls} fusion contigs in {len(contigs)} "
