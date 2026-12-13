@@ -8,6 +8,8 @@ centrifuger taxonomic classification.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
@@ -73,6 +75,42 @@ def _fasta_to_fastq_stream(fasta_path: Path, fastq_path: Path) -> None:
         if name is not None and seq_parts:
             seq = "".join(seq_parts)
             fh_out.write(f"@{name}\n{seq}\n+\n{'I' * len(seq)}\n")
+
+
+def _file_sha1(path: Path) -> str:
+    h = hashlib.sha1()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 22), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _inputs_record(output_path: Path) -> Path:
+    return output_path.with_name(output_path.name + ".inputs")
+
+
+def _centrifuger_cache_matches(output_path: Path, inputs: dict,
+                               query_lengths: Dict[str, int]) -> bool:
+    """Whether cached centrifuger results are for these sequences and index.
+
+    The screened FASTA is written anew by every run, so the record holds its
+    digest.  Results from before the record count when they name exactly the
+    contigs screened now (centrifuger writes a line for every sequence).
+    """
+    if not output_path.exists():
+        return False
+    record = _inputs_record(output_path)
+    if record.exists():
+        try:
+            return json.loads(record.read_text()) == inputs
+        except (OSError, json.JSONDecodeError):
+            return False
+    names = set()
+    with output_path.open() as fh:
+        for line in fh:
+            if line.strip() and not line.startswith(("#", "readID")):
+                names.add(line.split("\t", 1)[0])
+    return names == set(query_lengths)
 
 
 def _validate_centrifuger_index(idx_prefix: str) -> bool:
@@ -508,15 +546,21 @@ def detect_cobionts(
 
     # Convert FASTA to FASTQ (centrifuger requires FASTQ)
     fastq_path = work_dir / "contigs.fq"
+    output_path = work_dir / "centrifuger_results.tsv"
+    err_path = work_dir / "centrifuger.err"
+    inputs = {"query_sha1": _file_sha1(query_fasta),
+              "index": str(Path(centrifuger_idx).resolve())}
+    if not _centrifuger_cache_matches(output_path, inputs, query_lengths):
+        for stale in (fastq_path, output_path):
+            stale.unlink(missing_ok=True)
     if not fastq_path.exists():
         logger.info("Converting FASTA to FASTQ for centrifuger")
         _fasta_to_fastq_stream(query_fasta, fastq_path)
 
     # Run centrifuger
-    output_path = work_dir / "centrifuger_results.tsv"
-    err_path = work_dir / "centrifuger.err"
-
-    if not output_path.exists():
+    if output_path.exists():
+        logger.info(f"Reusing cached centrifuger results: {output_path}")
+    else:
         cmd = [
             "centrifuger",
             "-x", centrifuger_idx,
@@ -532,7 +576,9 @@ def detect_cobionts(
 
         if ret.returncode != 0:
             logger.warning(f"centrifuger failed with return code {ret.returncode}")
+            output_path.unlink(missing_ok=True)
             return {}
+    _inputs_record(output_path).write_text(json.dumps(inputs, indent=1) + "\n")
 
     # Parse results
     cobionts: Dict[str, CobiontHitExtended] = {}

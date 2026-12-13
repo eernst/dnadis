@@ -6,8 +6,10 @@ gene completeness metrics based on BUSCO orthologs.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Optional
@@ -217,11 +219,18 @@ def run_compleasm(
         return None
 
     summary_path = output_dir / "summary.txt"
+    inputs = _compleasm_inputs(fasta, lineage, library_path)
 
     # Re-use cached result if available
     if file_exists_and_valid(summary_path):
-        logger.info(f"Reusing cached compleasm result: {summary_path}")
-        return parse_compleasm_summary(summary_path)
+        if _compleasm_cache_matches(output_dir, summary_path, fasta, inputs):
+            logger.info(f"Reusing cached compleasm result: {summary_path}")
+            _write_compleasm_inputs(output_dir, inputs)
+            return parse_compleasm_summary(summary_path)
+        # compleasm reuses intermediate files of an earlier run in its output folder
+        logger.info(f"Cached compleasm result in {output_dir} is for another FASTA or "
+                    "lineage: rerunning")
+        shutil.rmtree(output_dir)
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -256,7 +265,47 @@ def run_compleasm(
         logger.warning(f"compleasm error: {e}")
         return None
 
-    return parse_compleasm_summary(summary_path)
+    result = parse_compleasm_summary(summary_path)
+    if result is not None:
+        _write_compleasm_inputs(output_dir, inputs)
+    return result
+
+
+COMPLEASM_INPUTS = "compleasm.inputs.json"
+
+
+def _compleasm_inputs(fasta: Path, lineage: str, library_path: Optional[str]) -> dict:
+    from dnadis.analysis.read_depth import assembly_fingerprint
+    return {
+        "fasta": str(Path(fasta).resolve()),
+        "fasta_fingerprint": assembly_fingerprint(Path(fasta)),
+        "lineage": lineage,
+        "library": str(Path(library_path).resolve()) if library_path else None,
+    }
+
+
+def _compleasm_cache_matches(output_dir: Path, summary_path: Path, fasta: Path,
+                             inputs: dict) -> bool:
+    """Whether the compleasm result in *output_dir* is for these inputs.
+
+    A result from before the inputs record counts when it is newer than the
+    FASTA (one overwritten since is not).
+    """
+    record = output_dir / COMPLEASM_INPUTS
+    if not record.exists():
+        return summary_path.stat().st_mtime >= Path(fasta).stat().st_mtime
+    try:
+        recorded = json.loads(record.read_text())
+    except (OSError, json.JSONDecodeError):
+        return False
+    return all(recorded.get(k) == inputs[k] for k in ("fasta_fingerprint", "lineage"))
+
+
+def _write_compleasm_inputs(output_dir: Path, inputs: dict) -> None:
+    try:
+        (output_dir / COMPLEASM_INPUTS).write_text(json.dumps(inputs, indent=1) + "\n")
+    except OSError as e:
+        logger.warning(f"Could not write {output_dir / COMPLEASM_INPUTS}: {e}")
 
 
 def _write_derived_summary(

@@ -258,7 +258,7 @@ def test_contig_orientation_detection(tmp_path):
     import sys
 
     cmd = [
-        sys.executable, "-m", "dnadis",
+        sys.executable, "-m", "dnadis", "assess",
         "--query", str(query_fasta),
         "--ref", str(subset_ref_fasta),
         "--ref-gff3", str(subset_gff3),
@@ -287,6 +287,18 @@ def test_contig_orientation_detection(tmp_path):
 
     chrs_fasta = Path(f"{output_prefix}.chrs.fasta.gz")
     assert chrs_fasta.exists(), "chrs.fasta.gz not created"
+    assert (output_dir / "dnadis_run.json").exists(), "run record not written"
+    assert Path(f"{output_prefix}.misjoins.tsv").exists(), "misjoins.tsv not written"
+
+    # dnadis scaffold: the recorded settings, in output_dir/scaffold/
+    result = subprocess.run(
+        [sys.executable, "-m", "dnadis", "scaffold", str(output_dir), "-t", "4"],
+        capture_output=True, text=True, timeout=600,
+    )
+    assert result.returncode == 0, f"dnadis scaffold failed with stderr:\n{result.stderr}"
+    scaffold_prefix = output_dir / "scaffold" / asm_name / asm_name
+    assert Path(f"{scaffold_prefix}.chrs.scaffolds.fasta.gz").exists()
+    assert Path(f"{scaffold_prefix}.contig_summary.tsv").exists()
 
     # Parse the contig_summary.tsv to check orientation detection
     classifications = {}

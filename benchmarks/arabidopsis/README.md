@@ -82,9 +82,9 @@ md5 published by GWH or computed on the first download for TAIR, GitHub and
 sbatch -c 4 --mem 32G -t 12:00:00 --wrap "benchmarks/arabidopsis/run_dnadis.sh DATA_DIR OUT_DIR --cluster --partition cpuq --max-threads-dist 16 --max-mem-dist 64"
 ```
 
-`run_dnadis.sh` runs nucleotide mode with the plant telomere repeat
+`run_dnadis.sh` runs `dnadis assess` in nucleotide mode with the plant telomere repeat
 (`TTTAGGG`) and the bundled Arabidopsis 45S rDNA unit, and skips compleasm
-and the HTML report. Extra arguments go to dnadis.
+and the HTML report. Extra arguments go to `dnadis assess`.
 
 ```bash
 python benchmarks/arabidopsis/evaluate.py OUT_DIR
