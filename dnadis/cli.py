@@ -775,6 +775,7 @@ def _run_assembly_phases(
     from dnadis.utils.haplotypes import haplotype_groups
     hap_groups = haplotype_groups(
         qry_lengths, getattr(args, "haplotype_pattern", DEFAULT_HAPLOTYPE_PATTERN))
+    hap_mode = getattr(args, "haplotype_alignment", "off")
     if hap_groups:
         logger.info("Haplotypes in the assembly (contig names): " + ", ".join(
             f"{g} {len(n)} contigs" for g, n in hap_groups.items()))
@@ -842,7 +843,6 @@ def _run_assembly_phases(
     if reads and not args.skip_depth:
         logger.phase("Phase 2: Read depth analysis")
         from dnadis.analysis.read_depth import calculate_depth_metrics
-        hap_mode = getattr(args, "haplotype_alignment", "off")
 
         if use_cluster:
             from dnadis.utils.resource_estimation import estimate_depth_resources
@@ -1651,19 +1651,19 @@ def _run_assembly_phases(
     het_contigs = [c.original_name for c in classifications if c.classification == "chrom_assigned"]
     het_bam, het_scale = depth_bam, 1.0
     if hap_groups:
+        from dnadis.analysis.heterozygosity import haplotype_for_heterozygosity
         het_bam, het_scale = (hap_bam if depth_baseline else None), 2.0
-        by_group = {g: [c for c in het_contigs if c in set(names)]
-                    for g, names in hap_groups.items()}
-        het_group = max(by_group, key=lambda g: sum(qry_lengths[c] for c in by_group[g]))
-        het_contigs = by_group[het_group]
+        het_group, het_contigs = haplotype_for_heterozygosity(het_contigs, hap_groups, qry_lengths)
         if het_bam is not None and het_contigs:
             logger.info(f"Heterozygosity counted on haplotype {het_group} "
                         f"({len(het_contigs)} chrom_assigned contigs)")
         elif het_bam is None and depth_bam is not None:
+            why = ("--haplotype-alignment off" if hap_mode == "off"
+                   else "the per-haplotype alignment failed (see phase 2)")
             logger.warning(
-                "No heterozygosity estimate: the assembly holds both haplotypes (contig "
-                "names), and reads aligned to both at once split by haplotype; it needs "
-                "the per-haplotype alignment (--haplotype-alignment)")
+                f"No heterozygosity estimate: the assembly holds both haplotypes (contig "
+                f"names), reads aligned to both at once split by haplotype, and there is "
+                f"no per-haplotype alignment ({why})")
     if use_cluster:
         from dnadis.utils.resource_estimation import estimate_read_test_resources
         read_test_spec = estimate_read_test_resources(cluster_config)
@@ -1751,7 +1751,8 @@ def _run_assembly_phases(
                 # The reason is in the job's log with --cluster.
                 logger.info("No heterozygosity estimate (no qualifying window or "
                             "unreadable alignment)")
-    elif depth_baseline and (depth_bam is None if not hap_groups else hap_bam is None):
+    elif depth_baseline and (depth_bam is None if not hap_groups
+                             else hap_bam is None and hap_mode != "off"):
         from dnadis.analysis.heterozygosity import cached_heterozygosity
         heterozygosity = cached_heterozygosity(depth_dir / "heterozygosity.json",
                                                haplotypes=bool(hap_groups))

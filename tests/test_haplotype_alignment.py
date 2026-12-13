@@ -177,6 +177,9 @@ def test_per_haplotype_alignment(tmp_path):
     assert not set(other) & set(names1)
     # per-group scratch removed (mapper logs kept, as alignment.err)
     assert not [p for p in work.glob("hap_*") if not p.name.endswith(".err")]
+    with pysam.AlignmentFile(str(hap)) as f:      # unmapped records from one pass only
+        unmapped = Counter(r.query_name for r in f.fetch(until_eof=True) if r.is_unmapped)
+    assert not unmapped or max(unmapped.values()) == 1
 
     # cached: reused; removed with the alignment but its record kept, a rerun
     # after the read tests does not realign
@@ -327,3 +330,29 @@ def test_low_mapq_hint_names_haplotype_alignment(tmp_path, caplog):
         assert _haplotypes_in_one_alignment(f)
     with pysam.AlignmentFile(str(hap)) as f:
         assert not _haplotypes_in_one_alignment(f)
+
+
+def test_haplotype_for_heterozygosity():
+    from dnadis.analysis.heterozygosity import haplotype_for_heterozygosity
+    groups = {"1": ["h1a", "h1b"], "2": ["h2a"]}
+    lengths = {"h1a": 100, "h1b": 50, "h2a": 200, "u": 999}
+    assert haplotype_for_heterozygosity(["h1a", "h1b", "h2a", "u"], groups, lengths) == ("2", ["h2a"])
+    assert haplotype_for_heterozygosity(["h1b", "h1a"], groups, lengths) == ("1", ["h1b", "h1a"])
+    # a tie, or no chromosome contigs: the first group
+    assert haplotype_for_heterozygosity([], groups, lengths) == ("1", [])
+    assert haplotype_for_heterozygosity(["x"], {}, lengths) == (None, [])
+
+
+def test_haplotype_record_follows_assembly_file(tmp_path):
+    reads, asm = tmp_path / "r.fq.gz", tmp_path / "a.fa"
+    asm.write_text(">h1tg1\nACGT\n")
+    groups = {"1": ["h1tg1"], "2": ["h2tg1"]}
+
+    def record():
+        return rd._haplotype_record(reads, asm, "lrhq", None, "bernoulli", True,
+                                    rd.DEFAULT_HAPLOTYPE_PATTERN, groups, [], None)
+
+    first = record()
+    assert rd._record_matches(first, record())
+    asm.write_text(">h1tg1\nACGTACGT\n")      # rewritten in place, same names
+    assert not rd._record_matches(first, record())
