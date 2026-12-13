@@ -214,6 +214,15 @@ def test_auto_skips_haplotypes_whose_reads_place(tmp_path):
     assert not (work / rd.HAPLOTYPE_RECORD).exists()
     rec = json.loads((work / rd.SPLIT_RECORD).read_text())
     assert rec["mapq20_share"] > 0.9 and rd.reads_split_by_haplotype(work) is False
+    # aligned reads as CRAM: decoded with the assembly
+    bam = work / "aligned_reads.sorted.bam"
+    cram = tmp_path / "aligned.cram"
+    subprocess.run(["samtools", "view", "-C", "-T", str(asm), "-o", str(cram), str(bam)],
+                   check=True)
+    subprocess.run(["samtools", "index", str(cram)], check=True)
+    groups = haplotype_groups(lengths)
+    assert (rd.measure_mapq_share(cram, lengths, groups, reference=asm)
+            == rd.measure_mapq_share(bam, lengths, groups))
     # the record serves after the alignment is removed; on still aligns
     rd.mark_read_tests_done(work)
     rd.remove_depth_alignment(work)
@@ -235,18 +244,16 @@ def test_mapq_share_measure_and_record(tmp_path, monkeypatch):
     recs = []
     for tid in (0, 1):
         for start in range(0, L - 1_000, 100):
-            recs.append((tid, start, 60 if start % 400 == 0 else 0))   # 25% at MAPQ 60
+            recs.append((tid, start, 60 if start % 400 == 0 else 0, 0))   # 25% at MAPQ 60
+            if start == 20_000:
+                recs.append((tid, start, 0, 256))                      # secondary: not counted
     with pysam.AlignmentFile(str(bam), "wb", header=header) as out:
-        for i, (tid, start, q) in enumerate(recs):
+        for i, (tid, start, q, flag) in enumerate(recs):
             a = pysam.AlignedSegment()
             a.query_name, a.query_sequence = f"r{i}", "A" * 1_000
-            a.flag, a.reference_id, a.reference_start = 0, tid, start
+            a.flag, a.reference_id, a.reference_start = flag, tid, start
             a.cigartuples, a.mapping_quality = [(0, 1_000)], q
             out.write(a)
-        sec = pysam.AlignedSegment()                       # not counted
-        sec.query_name, sec.query_sequence, sec.flag = "s", "A" * 1_000, 256
-        sec.reference_id, sec.reference_start = 0, 20_000
-        sec.cigartuples, sec.mapping_quality = [(0, 1_000)], 0
     pysam.index(str(bam))
     lengths = {"h1tg1": L, "h2tg1": L}
     groups = {"1": ["h1tg1"], "2": ["h2tg1"]}
@@ -264,9 +271,29 @@ def test_mapq_share_measure_and_record(tmp_path, monkeypatch):
     assert not calls                                        # reused: same BAM stamp
     monkeypatch.setattr(rd, "depth_alignment", lambda reads, wd: None)
     assert rd.haplotype_split_share(fq, work, lengths, groups) == pytest.approx(0.25)
+    # other groups (another pattern): the record does not serve them
+    assert rd.haplotype_split_share(fq, work, lengths, {"1": ["h1tg1"]}) is None
     (work / rd.SPLIT_RECORD).unlink()
     assert rd.haplotype_split_share(fq, work, lengths, groups) is None
     assert rd.reads_split_by_haplotype(work) is None
+    # an aligned-reads input without an index: read from its start
+    monkeypatch.undo()
+    unindexed = tmp_path / "unindexed.bam"
+    unindexed.write_bytes(bam.read_bytes())
+    n2, share2 = rd.measure_mapq_share(unindexed, lengths, groups)
+    assert n2 == len(recs) - 2 and share2 == pytest.approx(0.25, abs=0.01)
+    # short contigs: the windows do not overlap, so no read counts twice
+    n3, _ = rd.measure_mapq_share(bam, {"h1tg1": 30_000, "h2tg1": 30_000}, groups)
+    assert n3 <= 2 * 30_000 // 100
+
+
+def test_no_haplotype_alignment_reason():
+    from dnadis import cli
+    assert cli.no_haplotype_alignment_reason("off", True) == "--haplotype-alignment off"
+    assert "place uniquely" in cli.no_haplotype_alignment_reason("auto", False)
+    assert "not measured" in cli.no_haplotype_alignment_reason("auto", None)
+    assert "failed" in cli.no_haplotype_alignment_reason("auto", True)
+    assert "failed" in cli.no_haplotype_alignment_reason("on", False)
 
 
 @_needs_tools

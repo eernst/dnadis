@@ -1009,7 +1009,8 @@ def calculate_depth_metrics(
         # Reads split between the haplotypes only where both copies are
         # assembled and nearly identical; an assembly that kept one copy of
         # such regions (purged) carries the names but places its reads.
-        share = (haplotype_split_share(reads, work_dir, contig_lengths, name_groups)
+        share = (haplotype_split_share(reads, work_dir, contig_lengths, name_groups,
+                                       reference=assembly)
                  if name_groups else None)
         hap_groups = groups
         if groups and haplotype_alignment == "auto":
@@ -1286,28 +1287,50 @@ SPLIT_WINDOW_BP = 10_000
 SPLIT_MIN_READS = 50
 
 
+SPLIT_UNINDEXED_RECORDS = 200_000
+
+
 def measure_mapq_share(
     bam: Path,
     contig_lengths: Dict[str, int],
     groups: Dict[str, List[str]],
+    reference: Optional[Path] = None,
 ) -> Tuple[int, Optional[float]]:
     """Primary alignments starting in windows spread over the largest contigs
     of the haplotype groups, and the share of them at MAPQ >= 20 (None with
     fewer than ``SPLIT_MIN_READS``).  Counting by start position counts a
-    long read once."""
+    long read once; windows on a contig never overlap.  An alignment without
+    an index (aligned reads given as input) is read from its start instead:
+    the primary alignments on group contigs among its first
+    ``SPLIT_UNINDEXED_RECORDS`` records.  *reference* decodes CRAM."""
     import pysam
     names = sorted((c for g in groups.values() for c in g),
                    key=lambda c: -contig_lengths.get(c, 0))[:SPLIT_CONTIGS]
+    kwargs = ({"reference_filename": str(reference)}
+              if reference is not None and str(bam).endswith(".cram") else {})
     n = good = 0
-    with pysam.AlignmentFile(str(bam)) as fh:
+    with pysam.AlignmentFile(str(bam), **kwargs) as fh:
+        if not fh.has_index():
+            wanted = {c for g in groups.values() for c in g}
+            for i, r in enumerate(fh.fetch(until_eof=True)):
+                if i >= SPLIT_UNINDEXED_RECORDS:
+                    break
+                if (r.is_unmapped or r.is_secondary or r.is_supplementary
+                        or r.reference_name not in wanted):
+                    continue
+                n += 1
+                good += r.mapping_quality >= SPLIT_MIN_MAPQ
+            return n, (good / n if n >= SPLIT_MIN_READS else None)
         present = set(fh.references)
         for c in names:
             length = contig_lengths.get(c, 0)
             if c not in present or length <= 0:
                 continue
-            for i in range(SPLIT_WINDOWS):
-                lo = int((i + 0.5) * length / SPLIT_WINDOWS)
-                hi = min(length, lo + SPLIT_WINDOW_BP)
+            starts = [int((i + 0.5) * length / SPLIT_WINDOWS) for i in range(SPLIT_WINDOWS)]
+            for lo, nxt in zip(starts, starts[1:] + [length]):
+                hi = min(nxt, lo + SPLIT_WINDOW_BP)
+                if hi <= lo:
+                    continue
                 for r in fh.fetch(c, lo, hi):
                     if r.is_unmapped or r.is_secondary or r.is_supplementary:
                         continue
@@ -1327,29 +1350,34 @@ def haplotype_split_share(
     work_dir: Path,
     contig_lengths: Dict[str, int],
     groups: Dict[str, List[str]],
+    reference: Optional[Path] = None,
 ) -> Optional[float]:
     """The MAPQ >= 20 share of :func:`measure_mapq_share` on the depth
-    alignment, recorded in ``haplotype_split.json`` (reused while the
-    alignment is unchanged, or after it was removed).  None without an
+    alignment, recorded in ``haplotype_split.json`` with the groups' contig
+    digest (reused while the alignment and the groups are unchanged, or for
+    the same groups after the alignment was removed).  None without an
     alignment or record, or with too few reads."""
     record_path = work_dir / SPLIT_RECORD
     try:
         stored = json.loads(record_path.read_text())
     except (OSError, ValueError):
         stored = {}
+    digest = _groups_digest(groups, [])
+    same_groups = stored.get("contigs_digest") == digest
     bam = depth_alignment(reads, work_dir)
     if bam is None:
-        return stored.get("mapq20_share")
-    if stored.get("bam") == str(bam) and stored.get("bam_stamp") == _bam_stamp(bam):
+        return stored.get("mapq20_share") if same_groups else None
+    if (same_groups and stored.get("bam") == str(bam)
+            and stored.get("bam_stamp") == _bam_stamp(bam)):
         return stored.get("mapq20_share")
     try:
-        n, share = measure_mapq_share(bam, contig_lengths, groups)
+        n, share = measure_mapq_share(bam, contig_lengths, groups, reference=reference)
     except (OSError, ValueError) as e:
         logger.warning(f"Could not read {bam} to measure read MAPQ: {e}")
         return None
     record_path.write_text(json.dumps(
-        {"bam": str(bam), "bam_stamp": _bam_stamp(bam), "reads_counted": n,
-         "mapq20_share": share}, indent=2) + "\n")
+        {"bam": str(bam), "bam_stamp": _bam_stamp(bam), "contigs_digest": digest,
+         "reads_counted": n, "mapq20_share": share}, indent=2) + "\n")
     return share
 
 
