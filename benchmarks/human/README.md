@@ -54,10 +54,10 @@ size and md5 are skipped on reruns. Writes
 sbatch -c 4 --mem 128G -t 2-0 --wrap "benchmarks/human/run_dnadis.sh DATA_DIR OUT_DIR --cluster --partition cpuq --max-threads-dist 32 --max-mem-dist 128"
 ```
 
-`run_dnadis.sh` runs nucleotide mode with the vertebrate telomere motif
+`run_dnadis.sh` runs `dnadis assess` in nucleotide mode with the vertebrate telomere motif
 (`TTAGGG`) and the bundled human 45S rDNA unit (`--rdna-ref human`), and
 skips compleasm, rDNA consensus and the HTML report. Extra arguments go to
-dnadis. Each query is a whole-genome alignment of 3–6 Gb,
+`dnadis assess`. Each query is a whole-genome alignment of 3–6 Gb,
 so do not run it on a login node.
 
 ```bash

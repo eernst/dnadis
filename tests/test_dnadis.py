@@ -3703,20 +3703,20 @@ def test_scaffold_names_carry_query_set_suffix(tmp_path):
 
 
 def test_dump_config_lists_every_schema_key(monkeypatch, capsys):
-    """Every config key maps to a CLI option and appears in the template."""
+    """Every config key maps to an option of some command and appears in its template."""
     from dnadis import cli
     from dnadis.utils.config import CONFIG_SCHEMA
 
-    monkeypatch.setattr(sys, "argv", ["dnadis.py", "--dump-config"])
-    with pytest.raises(SystemExit):
-        cli.main()
-    template = capsys.readouterr().out
-    keys = {
-        line.split(" = ")[0] for line in template.splitlines() if " = " in line
-    }
+    keys = set()
+    for argv in (["--dump-config"], ["assess", "--dump-config"], ["scaffold", "--dump-config"]):
+        monkeypatch.setattr(sys, "argv", ["dnadis.py", *argv])
+        with pytest.raises(SystemExit):
+            cli.main()
+        template = capsys.readouterr().out
+        keys |= {line.split(" = ")[0] for line in template.splitlines() if " = " in line}
+        assert "telomere_min_bp = 200" in template
     expected = {k for section in CONFIG_SCHEMA.values() for k in section}
     assert expected <= keys, sorted(expected - keys)
-    assert "telomere_min_bp = 200" in template
 
 
 def _config_test_parser():

@@ -35,7 +35,7 @@ import traceback
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Dict, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 
 class _TeeWriter:
@@ -2425,12 +2425,6 @@ def _run_sister_pass(
     return [replaced.get(r.assembly_name, r) for r in results]
 
 
-def _bam_indexed(bam: Path) -> bool:
-    """True when *bam* exists with a .bai or .csi index beside it."""
-    return bam.exists() and any(
-        Path(str(bam) + ext).exists() or bam.with_suffix(ext).exists() for ext in (".bai", ".csi"))
-
-
 def _run_fusion_misjoin_check(
     args,
     results: list,
@@ -2443,16 +2437,12 @@ def _run_fusion_misjoin_check(
     """Fill the ``misjoin_*`` columns of the fusion rows of each rearrangements.tsv.
 
     Runs ``dnadis misjoin identify`` on the contigs with a fusion call, with
-    every other assembly of the run as a sister.  Reads are used where an
-    indexed alignment to the input contigs exists: the per-haplotype
-    alignment of an assembly holding both haplotypes, reads given as an
-    aligned BAM, or the depth alignment kept with ``--keep-depth-bam``; the
-    depth step's alignments only when this run's depth step made or
-    validated them (``mean_chrom_depth`` set; with ``--skip-depth`` or a
-    failed depth step, a BAM on disk may be from an earlier run).  A failure
-    is logged and leaves the columns empty.
+    every other assembly of the run as a sister, and the reads of
+    ``assess.evidence_bams()``.  ``dnadis assess`` calls every contig instead
+    (``assess.run_misjoin_calls()``); this check serves the bare command and
+    ``dnadis scaffold``.  A failure is logged and leaves the columns empty.
     """
-    from dnadis.analysis.read_depth import HAPLOTYPE_BAM, ReadFormat, detect_read_format
+    from dnadis.assess import evidence_bams
     from dnadis.misjoin import sisters as sis
     from dnadis.misjoin.fusion_check import run_fusion_misjoin_check
     from dnadis.misjoin.identify import IdentifyParams
@@ -2461,32 +2451,16 @@ def _run_fusion_misjoin_check(
     clear_assembly_context()
     logger.phase("Misjoin check of fusion calls (sister assemblies)")
 
-    inputs = {name: (Path(path), reads) for path, name, reads in assemblies}
-    outputs, rearr, fastas, bams = {}, {}, {}, {}
+    inputs = {name: Path(path) for path, name, _ in assemblies}
+    outputs, rearr, fastas = {}, {}, {}
     for r in results:
         name = r.assembly_name
         outputs[name] = sis.AssemblyOutputs(name, Path(r.outprefix).parent)
         if r.rearrangements_tsv:
             rearr[name] = Path(r.rearrangements_tsv)
         if name in inputs:
-            fastas[name] = inputs[name][0]
-            reads = inputs[name][1]
-            depth_dir = Path(r.outprefix).parent / f"{name}_classification" / "read_depth"
-            depth_bam = depth_dir / "aligned_reads.sorted.bam"
-            hap_bam = depth_dir / HAPLOTYPE_BAM
-            current = getattr(r, "mean_chrom_depth", None) is not None
-            fmt = None
-            if reads:
-                try:
-                    fmt = detect_read_format(Path(reads))
-                except Exception:  # unreadable or unknown format: no reads
-                    fmt = None
-            if reads and current and _bam_indexed(hap_bam):
-                bams[name] = hap_bam
-            elif fmt == ReadFormat.ALIGNED_BAM and _bam_indexed(Path(reads)):
-                bams[name] = Path(reads)
-            elif reads and args.keep_depth_bam and current and _bam_indexed(depth_bam):
-                bams[name] = depth_bam
+            fastas[name] = inputs[name]
+    bams = evidence_bams(results, assemblies, args.keep_depth_bam)
     try:
         run_fusion_misjoin_check(
             outputs, rearr, output_dir / "misjoin_work", fastas=fastas, bams=bams,
@@ -2500,24 +2474,47 @@ def _run_fusion_misjoin_check(
 
 
 # ---------------------------------------------------------------------------
-# main: argument parsing, validation, dispatch
+# Pipeline parser, argument checks, run
 # ---------------------------------------------------------------------------
-def main():
-    # Subcommands are dispatched before the main parser, whose -r/-o are required.
-    if len(sys.argv) > 1 and sys.argv[1] == "cleanup":
-        from dnadis.cleanup import main as cleanup_main
-        sys.exit(cleanup_main(sys.argv[2:]))
-    if len(sys.argv) > 1 and sys.argv[1] == "misjoin":
-        from dnadis.misjoin.cli import main as misjoin_main
-        sys.exit(misjoin_main(sys.argv[2:]))
+def build_pipeline_parser(command: str = "dnadis") -> argparse.ArgumentParser:
+    """Parser of the pipeline options.
 
+    ``command`` is ``assess``, ``scaffold`` or ``dnadis`` (the bare command,
+    deprecated): ``assess`` has no scaffolding options and adds the misjoin
+    step's, ``scaffold`` takes its inputs from an assessment's results folder.
+    """
+    descriptions = {
+        "assess": (
+            "Classify the contigs of one or more assemblies against a reference "
+            "(synteny, organelles, rDNA, cobionts, read depth, telomeres), call misjoins "
+            "with the other assemblies and the reads, and with --break split the contigs "
+            "at the confirmed ones. The run record RESULTS/dnadis_run.json is what "
+            "'dnadis scaffold RESULTS' reads."
+        ),
+        "scaffold": (
+            "Scaffold the chromosome contigs of an assessed results folder against the "
+            "reference, in RESULTS/scaffold/: the pipeline runs again with the "
+            "assessment's settings, on each assembly's broken FASTA (assess --break or "
+            "misjoin break --results) where it has one, else on its input FASTA. "
+            "Pipeline options given here override the recorded ones."
+        ),
+        "dnadis": (
+            "Genome assembly comprehension and curation tool for contig classification "
+            "using synteny evidence (protein-anchored or nucleotide whole-genome "
+            "alignment). Running it without a subcommand is deprecated: use "
+            "'dnadis assess' (and 'dnadis scaffold' instead of --scaffold)."
+        ),
+    }
     p = argparse.ArgumentParser(
-        description="Genome assembly comprehension and curation tool for contig classification using synteny evidence (protein-anchored or nucleotide whole-genome alignment).",
+        prog=None if command == "dnadis" else f"dnadis {command}",
+        description=descriptions[command],
         epilog=(
             "Subcommands:\n"
-            "  dnadis.py cleanup RESULTS_DIR            remove bulky intermediates after a run (see cleanup --help)\n"
-            "  dnadis.py misjoin identify RESULTS_DIR   find contigs joining two reference chromosomes and call misjoins\n"
-            "  dnadis.py misjoin break FASTA TSV -o OUT split contigs at the called breaks (see misjoin --help)"
+            "  dnadis.py assess -r REF (-q FASTA | --fofn TSV) -o RESULTS  classify contigs, call misjoins\n"
+            "  dnadis.py scaffold RESULTS                    scaffold the assessed assemblies (RESULTS/scaffold/)\n"
+            "  dnadis.py misjoin identify RESULTS            call misjoins in a results folder\n"
+            "  dnadis.py misjoin break --results RESULTS -a NAME  split contigs at the called breaks\n"
+            "  dnadis.py cleanup RESULTS                     remove bulky intermediates after a run"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -3287,10 +3284,118 @@ def main():
         "--phylo-iqtree-time-minutes", type=int, default=720, metavar="MIN",
         help="In --cluster mode, SLURM --time request for the IQ-TREE job. IQ-TREE with -B 1000 on a large supermatrix can run for hours. [720]",
     )
+    _command_arguments(p, command)
+    return p
 
+
+# Pipeline inputs: a scaffold run takes them from the assessment's run record.
+RECORDED_INPUT_DESTS = frozenset({
+    "ref", "query", "output_dir", "ref_gff3", "fofn", "assembly_dir", "reads",
+    "assembly_name",
+})
+SCAFFOLD_OPTION_DESTS = frozenset({"scaffold", "scaffold_gap_size", "scaffold_rdna_contigs"})
+
+
+def _drop_arguments(p: argparse.ArgumentParser, dests) -> None:
+    """Remove the options with these dests from *p* (and groups left empty)."""
+    for action in [a for a in p._actions if a.dest in dests]:
+        p._remove_action(action)
+        for opt in action.option_strings:
+            p._option_string_actions.pop(opt, None)
+        for group in p._action_groups:
+            if action in group._group_actions:
+                group._group_actions.remove(action)
+    p._action_groups = [g for g in p._action_groups
+                        if g._group_actions or g.title in ("positional arguments", "options")]
+
+
+def _group(p: argparse.ArgumentParser, title: str):
+    return next(g for g in p._action_groups if g.title == title)
+
+
+def _command_arguments(p: argparse.ArgumentParser, command: str) -> None:
+    """Options of ``dnadis assess`` / ``dnadis scaffold`` beyond the shared ones."""
+    if command == "dnadis":
+        return
+    drop = {"scaffold", "keep_depth_bam"}
+    drop |= SCAFFOLD_OPTION_DESTS if command == "assess" else RECORDED_INPUT_DESTS
+    if command == "assess":
+        drop.add("skip_fusion_misjoin_check")
+    _drop_arguments(p, drop)
+    _group(p, "Read depth analysis").add_argument(
+        "--keep-depth-bam", action=argparse.BooleanOptionalAction, default=True,
+        help="Keep the read alignments in <name>_classification/read_depth/ (the "
+             "per-haplotype one too, when made): the misjoin calls read them, and "
+             "dnadis scaffold reuses them; dnadis cleanup removes them [on]",
+    )
+    if command == "assess":
+        from dnadis.misjoin.breaker import DEFAULT_MIN_CONFIDENCE
+        from dnadis.misjoin.cli import (
+            add_identify_parameter_arguments, add_sister_source_arguments,
+        )
+        g = p.add_argument_group(
+            "Misjoin calls",
+            "After the per-assembly pipeline, dnadis misjoin identify runs on every "
+            "assembly, with the other assemblies as sisters and its reads where they "
+            "were aligned, and writes <name>/<name>.misjoins.tsv; the fusion rows of "
+            "rearrangements.tsv get the verdicts of their junctions.",
+        )
+        g.add_argument("--skip-misjoin", action="store_true",
+                       help="Do not call misjoins (the misjoin_* columns of "
+                            "rearrangements.tsv stay empty)")
+        g.add_argument("--skip-fusion-misjoin-check", action="store_true",
+                       help="Old name of --skip-misjoin")
+        g.add_argument("--break", dest="break_misjoins", action="store_true",
+                       help="Split each assembly's contigs at its accepted breaks into "
+                            "<name>/<name>.broken.fasta.gz (with an AGP to the input "
+                            "contigs), which dnadis scaffold uses")
+        g.add_argument("--break-min-confidence", choices=["high", "medium", "low", "any"],
+                       default=DEFAULT_MIN_CONFIDENCE,
+                       help="Apply break rows of this confidence or higher with --break: "
+                            "'high' breaks are confirmed by reads, 'medium' adds breaks "
+                            "that rest on sister assemblies alone [%(default)s]")
+        add_sister_source_arguments(g, prefix="misjoin-")
+        add_identify_parameter_arguments(p, prefix="misjoin-", telomere_motif=False)
+    else:
+        p.add_argument("results_dir", type=_validate_input_dir, metavar="RESULTS",
+                       help="Results folder of dnadis assess (-o of that run)")
+        g = p.add_argument_group("Scaffold inputs")
+        g.add_argument("--fasta", action="append", default=[], metavar="NAME=PATH",
+                       help="Scaffold this FASTA for assembly NAME, e.g. one broken by hand "
+                            "(repeatable; give its AGP to the input contigs with --agp so "
+                            "the read alignments can be carried over)")
+        g.add_argument("--agp", action="append", default=[], metavar="NAME=PATH",
+                       help="AGP of a --fasta FASTA to the assembly's input contigs (repeatable)")
+        g.add_argument("--no-breaks", action="store_true",
+                       help="Scaffold the input FASTAs, not the broken ones")
+
+
+def _fill_pipeline_defaults(args) -> None:
+    """Give *args* every pipeline option it lacks, at its default, so the
+    pipeline code reads the same namespace for every command."""
+    for a in build_pipeline_parser("dnadis")._actions:
+        if a.dest != argparse.SUPPRESS and not hasattr(args, a.dest):
+            setattr(args, a.dest, a.default)
+
+
+def finish_assess_args(args) -> None:
+    """``dnadis assess`` options after parsing: the old flag name, no scaffolding."""
+    args.skip_misjoin = args.skip_misjoin or args.skip_fusion_misjoin_check
+    _fill_pipeline_defaults(args)
+    args.scaffold = False
+
+
+def _parse_pipeline_argv(p: argparse.ArgumentParser, argv: List[str]):
+    """Parse *argv* with *p* and merge ``--config`` (command line > config > default).
+
+    ``--dump-config`` prints the template and exits.  Returns the namespace, the
+    dests set on the command line or in the config file, and the actions that
+    are required (checked by ``_check_pipeline_args()``, since they may come
+    from the config file).
+    """
     # --dump-config prints the parser's defaults before parse_args() enforces
     # the required arguments.
-    if '--dump-config' in sys.argv:
+    if '--dump-config' in argv:
         from dnadis.utils.config import dump_config_template
         defaults = argparse.Namespace(**{
             a.dest: a.default for a in p._actions if a.dest != argparse.SUPPRESS
@@ -3303,19 +3408,20 @@ def main():
     required = [a for a in p._actions if a.required]
     for action in required:
         action.required = False
-    args = p.parse_args()
+    args = p.parse_args(argv)
 
+    from dnadis.utils.config import command_line_dests
+    explicit = command_line_dests(p, argv)
     # Load config file if provided (command line > config file > default)
     if args.config:
         from dnadis.utils.config import (
-            check_config_choices, command_line_dests, load_config,
-            merge_config_with_args,
+            check_config_choices, load_config, merge_config_with_args,
         )
         try:
             config = load_config(args.config)
         except Exception as e:
             sys.exit(f"[error] Failed to load config file: {e}")
-        given = command_line_dests(p, sys.argv[1:])
+        given = set(explicit)
         list_dests = {
             a.dest for a in p._actions
             if isinstance(a, argparse._AppendAction) or a.nargs in ("*", "+")
@@ -3325,7 +3431,14 @@ def main():
             check_config_choices(p, args, config, given=given)
         except ValueError as e:
             sys.exit(f"[error] Invalid value in config file {args.config}: {e}")
+        explicit |= {k for k in config if hasattr(args, k)}
 
+    return args, explicit, required
+
+
+def _check_pipeline_args(p: argparse.ArgumentParser, args, required) -> bool:
+    """Check the merged options; exits on an error.  Returns whether this is
+    multi-assembly mode."""
     missing = [
         "/".join(a.option_strings) for a in required
         if getattr(args, a.dest, None) is None
@@ -3335,7 +3448,6 @@ def main():
             "the following arguments are required (on the command line or "
             f"in --config): {', '.join(missing)}"
         )
-
     # --- Mode detection and validation ---
     is_multi = bool(getattr(args, 'fofn', None) or getattr(args, 'assembly_dir', None))
 
@@ -3412,7 +3524,15 @@ def main():
                 "[error] --phylo-outgroup-only requires --compleasm-lineage "
                 "(and not --skip-compleasm); the outgroup is used only for the species tree"
             )
+    return is_multi
 
+
+def run_pipeline(args, is_multi: bool, command: str = "dnadis", assemblies: Optional[list] = None) -> None:
+    """Run the pipeline on checked options.
+
+    ``assemblies``: (FASTA, name, reads) per assembly; by default resolved from
+    ``-q``/``--fofn``/``--assembly-dir``.
+    """
     # --- Logging setup ---
     output_dir = Path(args.output_dir).resolve()
     log_file = args.log_file
@@ -3427,6 +3547,18 @@ def main():
 
     import shlex
     logger.info(f"Command: {shlex.join(sys.argv)}")
+    if command == "dnadis":
+        logger.warning(
+            "Running dnadis without a subcommand is deprecated and will be removed: use "
+            "'dnadis assess' with the same options (misjoin calls included), then "
+            "'dnadis scaffold RESULTS' for scaffolds"
+        )
+        if args.scaffold:
+            logger.warning(
+                "--scaffold is deprecated and will be removed: run 'dnadis assess', then "
+                "'dnadis scaffold RESULTS', which scaffolds the broken FASTAs and reuses "
+                "the assessment's alignments"
+            )
     if args.chr_debris_min_identity < 0.98:
         # Config files written by --dump-config before the gate measured
         # gap-compressed identity pin the old 0.90 BLAST-identity floor.
@@ -3501,13 +3633,17 @@ def main():
     )
 
     # --- Resolve assembly list (single-assembly is a 1-element list) ---
-    if is_multi:
+    if assemblies is None and is_multi:
         from dnadis.utils.multi_assembly import resolve_assemblies
         assemblies = resolve_assemblies(args)
-    else:
+    elif assemblies is None:
         from dnadis.utils.multi_assembly import _strip_fasta_extension
         name = args.assembly_name if args.assembly_name else _strip_fasta_extension(args.query.name)
         assemblies = [(args.query, name, args.reads)]
+    all_assemblies = list(assemblies)    # outgroups are partitioned off below
+    if command == "assess":
+        from dnadis.utils.run_record import write_run_record
+        write_run_record(output_dir, args, all_assemblies, status="running")
 
     # --- Partition off phylogeny-only outgroups ---
     # Outgroup-only assemblies run a minimal compleasm-only path and are kept
@@ -3652,10 +3788,20 @@ def main():
                 executor, cluster_config,
             )
 
-        # --- Misjoin check of fusion calls ---
+        # --- Misjoin calls (assess) / misjoin check of fusion calls ---
         # Needs every assembly's outputs as sisters; after sister anchoring,
         # whose reruns rewrite rearrangements.tsv.
-        if not args.skip_fusion_misjoin_check and len(results) >= 2:
+        if command == "assess" and not args.skip_misjoin and results:
+            from dnadis.assess import break_assemblies, run_misjoin_calls
+            misjoin_tsvs = run_misjoin_calls(
+                args, results, assemblies, output_dir, executor, cluster_config,
+                telomere_motif=ref_ctx.telomere_motif,
+            )
+            if args.break_misjoins:
+                break_assemblies(args, results, assemblies, misjoin_tsvs)
+        elif command == "assess" and args.break_misjoins:
+            logger.warning("--break: no misjoin calls (--skip-misjoin), nothing broken")
+        elif command != "assess" and not args.skip_fusion_misjoin_check and len(results) >= 2:
             _run_fusion_misjoin_check(
                 args, results, assemblies, output_dir, executor, cluster_config,
                 telomere_motif=ref_ctx.telomere_motif,
@@ -4057,8 +4203,40 @@ def main():
         f"(finished {datetime.now().isoformat(timespec='seconds')})"
     )
 
+    if command == "assess":
+        from dnadis.utils.run_record import write_run_record
+        write_run_record(output_dir, args, all_assemblies,
+                         status="failed" if failures else "complete",
+                         failed=[name for name, _ in failures])
+
     if failures:
         sys.exit(1)
+
+
+def main(argv: Optional[List[str]] = None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    # Subcommands are dispatched before the pipeline parser.
+    if argv and argv[0] == "cleanup":
+        from dnadis.cleanup import main as cleanup_main
+        sys.exit(cleanup_main(argv[1:]))
+    if argv and argv[0] == "misjoin":
+        from dnadis.misjoin.cli import main as misjoin_main
+        sys.exit(misjoin_main(argv[1:]))
+    if argv and argv[0] == "assess":
+        p = build_pipeline_parser("assess")
+        args, _, required = _parse_pipeline_argv(p, argv[1:])
+        finish_assess_args(args)
+        run_pipeline(args, _check_pipeline_args(p, args, required), command="assess")
+        return
+    if argv and argv[0] == "scaffold":
+        from dnadis.scaffold import main as scaffold_main
+        sys.exit(scaffold_main(argv[1:]))
+
+    p = build_pipeline_parser("dnadis")
+    args, _, required = _parse_pipeline_argv(p, argv)
+    run_pipeline(args, _check_pipeline_args(p, args, required), command="dnadis")
+
+
 
 
 if __name__ == "__main__":

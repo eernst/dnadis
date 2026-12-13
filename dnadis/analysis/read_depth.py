@@ -36,6 +36,7 @@ Caching and cleanup:
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
 import statistics
@@ -663,6 +664,19 @@ def stream_map(
         _stop(p_src)
 
 
+def index_bam(bam: Path, threads: int = 1) -> None:
+    """Index *bam* (.bai), removing any index file first.
+
+    samtools writes the index in place, and in a ``dnadis scaffold`` folder an
+    index may be a hard link to the assessment's (``scaffold.py``), which
+    rewriting in place would change too.
+    """
+    for ext in (".bai", ".csi"):
+        Path(str(bam) + ext).unlink(missing_ok=True)
+    subprocess.run(["samtools", "index", "-@", str(threads), str(bam)], check=True,
+                   stderr=subprocess.DEVNULL)
+
+
 def align_reads_to_assembly(
     reads: Path,
     assembly: Path,
@@ -741,8 +755,7 @@ def align_reads_to_assembly(
                 logger.error(f"samtools sort failed (code {sort_rc.get('rc')}, see {err_file})")
                 return False, None
 
-        subprocess.run(["samtools", "index", "-@", str(threads), str(output_bam)],
-                       check=True, stderr=subprocess.DEVNULL)
+        index_bam(output_bam, threads)
         logger.done(f"Alignment complete: {output_bam}")
         return True, stats
 
@@ -761,6 +774,26 @@ def align_reads_to_assembly(
 # Cache metadata
 # ---------------------------------------------------------------------------
 
+def assembly_fingerprint(path: Path, chunk: int = 1 << 20) -> Optional[str]:
+    """File size and a digest of the first and last *chunk* bytes of *path*
+    (None when it cannot be read).
+
+    Tells an assembly file overwritten in place from the one a cache was made
+    from, without reading it whole; a copy or a touched file keeps it.
+    """
+    h = hashlib.sha1()
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            h.update(fh.read(chunk))
+            if size > chunk:
+                fh.seek(max(chunk, size - chunk))
+                h.update(fh.read(chunk))
+    except OSError:
+        return None
+    return f"{size}:{h.hexdigest()[:16]}"
+
+
 def _run_settings(
     original_reads: Path,
     assembly: Path,
@@ -775,6 +808,7 @@ def _run_settings(
         "original_reads_name": original_reads.name,
         "assembly": str(assembly.resolve()),
         "assembly_name": assembly.name,
+        "assembly_fingerprint": assembly_fingerprint(assembly),
         "reads_type": reads_type,
         "target_coverage": target_coverage,
         "sampling": sampling if target_coverage else None,
@@ -846,6 +880,11 @@ def _metadata_matches(
             metadata.get("sampling"), metadata.get("requested_sampling")):
         return False
     if "map_args" in metadata and metadata["map_args"] != wanted["map_args"]:
+        return False
+    # Records from before the fingerprint serve the assembly path alone.
+    if ("assembly_fingerprint" in metadata
+            and metadata["assembly_fingerprint"] != wanted["assembly_fingerprint"]):
+        logger.info("The assembly file changed since the cached alignment was made")
         return False
     if check_window and metadata.get("window_size") != wanted["window_size"]:
         logger.info(f"Window size changed: cached={metadata.get('window_size')}, "
@@ -1612,8 +1651,7 @@ def ensure_haplotype_alignment(
         subprocess.run(["samtools", "merge", "-f", "-@", str(threads), "-o", str(tmp),
                         *map(str, parts)], check=True, stderr=subprocess.DEVNULL)
         tmp.replace(bam)
-        subprocess.run(["samtools", "index", "-@", str(threads), str(bam)], check=True,
-                       stderr=subprocess.DEVNULL)
+        index_bam(bam, threads)
         record_path.write_text(json.dumps(wanted, indent=2))
         ok = True
         logger.done(f"Per-haplotype alignment complete: {bam}")

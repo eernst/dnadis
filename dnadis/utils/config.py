@@ -210,6 +210,48 @@ CONFIG_SCHEMA: Dict[str, Dict[str, str]] = {
         "sister_min_votes": "sister_min_votes",
         "sister_min_ref_bp": "sister_min_ref_bp",
     },
+    "misjoin": {
+        "skip_misjoin": "skip_misjoin",
+        "break": "break_misjoins",
+        "break_min_confidence": "break_min_confidence",
+        "min_block_bp": "misjoin_min_block_bp",
+        "min_side_bp": "misjoin_min_side_bp",
+        "min_copy_repeat_bp": "misjoin_min_copy_repeat_bp",
+        "min_copy_side_bp": "misjoin_min_copy_side_bp",
+        "flank": "misjoin_flank",
+        "min_identity": "misjoin_min_identity",
+        "same_genotype_identity": "misjoin_same_genotype_identity",
+        "close_identity_delta": "misjoin_close_identity_delta",
+        "min_extend": "misjoin_min_extend",
+        "min_contradict": "misjoin_min_contradict",
+        "repeat_min_copies": "misjoin_repeat_min_copies",
+        "min_chrom_frac": "misjoin_min_chrom_frac",
+        "min_genotype_carriers": "misjoin_min_genotype_carriers",
+        "min_side_density": "misjoin_min_side_density",
+        "ref_span_gate": "misjoin_ref_span_gate",
+        "max_insert_bp": "misjoin_max_insert_bp",
+        "telomere_min_bp": "misjoin_telomere_min_bp",
+        "telomere_window": "misjoin_telomere_window",
+        "min_mapq": "misjoin_min_mapq",
+        "min_clip": "misjoin_min_clip",
+        "min_split": "misjoin_min_split",
+        "min_split_share": "misjoin_min_split_share",
+        "min_spanning": "misjoin_min_spanning",
+        "rejoin_max_gap": "misjoin_rejoin_max_gap",
+        "read_partner_max_ref_dist": "misjoin_read_partner_max_ref_dist",
+        "read_partners": "misjoin_read_partners",
+        "break_scaffold_gaps": "misjoin_break_scaffold_gaps",
+        "low_mapq_hold": "misjoin_low_mapq_hold",
+        "min_expected_reads": "misjoin_min_expected_reads",
+        "absence_max_p": "misjoin_absence_max_p",
+        "anchor_min_ratio": "misjoin_anchor_min_ratio",
+        "power_windows": "misjoin_power_windows",
+        "power_reach": "misjoin_power_reach",
+        "sister_results": "misjoin_sister_results",
+        "exclude_sister": "misjoin_exclude_sister",
+        "derived": "misjoin_derived",
+        "same_run_sisters": "misjoin_same_run_sisters",
+    },
     "distributed": {
         "cluster": "cluster",
         "max_threads_dist": "max_threads_dist",
@@ -219,6 +261,12 @@ CONFIG_SCHEMA: Dict[str, Dict[str, str]] = {
         "qos": "qos",
         "keep_executor_cache": "keep_executor_cache",
     },
+}
+
+
+# Keys of older config files that load_config() handles itself.
+_RETIRED_KEYS: Dict[str, Set[str]] = {
+    "thresholds_organelle": {"chrC_len_tolerance", "chrM_len_tolerance"},
 }
 
 
@@ -257,6 +305,19 @@ def load_config(path: Path) -> Dict[str, Any]:
                 f"Config key thresholds_organelle.{old_key} is no longer used; "
                 f"set {old_key[:4]}_min_len_ratio / {old_key[:4]}_max_len_ratio instead"
             )
+
+    # Sections and keys dnadis does not read (a misspelt key would otherwise
+    # pass silently).
+    for section, data in raw_config.items():
+        if section not in CONFIG_SCHEMA:
+            logger.warning(f"Config section [{section}] in {path} is not a dnadis section; ignored")
+            continue
+        if not isinstance(data, dict):
+            continue
+        for key in data:
+            if key not in CONFIG_SCHEMA[section] and key not in _RETIRED_KEYS.get(section, ()):
+                logger.warning(f"Config key {section}.{key} in {path} is not a dnadis option; "
+                               "ignored")
 
     # Flatten TOML structure to argparse dest names
     flat_config: Dict[str, Any] = {}
