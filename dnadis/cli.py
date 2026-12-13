@@ -2440,7 +2440,8 @@ def _run_fusion_misjoin_check(
     Runs ``dnadis misjoin identify`` on the contigs with a fusion call, with
     every other assembly of the run as a sister, and the reads of
     ``assess.evidence_bams()``; with the ``--misjoin-*`` settings of the
-    assessment where *args* has them (``dnadis scaffold``).  ``dnadis assess`` calls every contig instead
+    assessment where *args* has them (``dnadis scaffold``: identify parameters,
+    ``--misjoin-derived``, ``--misjoin-same-run-sisters``).  ``dnadis assess`` calls every contig instead
     (``assess.run_misjoin_calls()``); this check serves the bare command and
     ``dnadis scaffold``.  A failure is logged and leaves the columns empty.
     """
@@ -2464,20 +2465,23 @@ def _run_fusion_misjoin_check(
             fastas[name] = inputs[name]
     bams = evidence_bams(results, assemblies, args.keep_depth_bam)
     motif = telomere_motif if telomere_motif is not None else IdentifyParams().telomere_motif
-    if hasattr(args, "misjoin_min_block_bp"):
-        # dnadis scaffold: the misjoin settings of the assessment
-        from dnadis.misjoin.cli import identify_params_from_args
-        params = identify_params_from_args(args, motif, prefix="misjoin-")
-    else:
-        params = IdentifyParams(telomere_motif=motif)
     try:
+        pairs, same_run_sisters = [], False
+        if hasattr(args, "misjoin_min_block_bp"):
+            # dnadis scaffold: the misjoin settings of the assessment
+            from dnadis.misjoin.cli import identify_params_from_args, parse_derived
+            params = identify_params_from_args(args, motif, prefix="misjoin-")
+            pairs = parse_derived(args.misjoin_derived, flag="--misjoin-derived")
+            same_run_sisters = args.misjoin_same_run_sisters
+        else:
+            params = IdentifyParams(telomere_motif=motif)
         run_fusion_misjoin_check(
             outputs, rearr, output_dir / "misjoin_work", fastas=fastas, bams=bams,
             params=params,
             threads=args.threads, executor=executor, cluster_config=cluster_config,
-            run_paths=run_paths,
+            run_paths=run_paths, derived_pairs=pairs, same_run_sisters=same_run_sisters,
         )
-    except Exception as e:
+    except (Exception, SystemExit) as e:
         logger.error(f"Misjoin check of fusion calls failed; misjoin_* columns left "
                      f"empty: {e}\n{traceback.format_exc()}")
 

@@ -118,6 +118,10 @@ def test_same_run_groups_from_run_paths(tmp_path, monkeypatch):
     fc.run_fusion_misjoin_check(outs, {"h1": path}, tmp_path / "w", fastas=fastas,
                                 run_paths={"h1": tmp_path / "in/x.hap1.fa"})
     assert seen["derived"] == {"h1": {"h2"}, "h2": {"h1"}}
+    fc.run_fusion_misjoin_check(outs, {"h1": path}, tmp_path / "w", fastas=fastas,
+                                run_paths={"h1": tmp_path / "in/x.hap1.fa"},
+                                same_run_sisters=True, derived_pairs=[("h1", "h3")])
+    assert seen["derived"] == {"h1": {"h3"}, "h3": {"h1"}}
 
 
 @pytest.mark.skipif(shutil.which("minimap2") is None, reason="minimap2 not installed")
