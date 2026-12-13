@@ -153,6 +153,8 @@ def run_fusion_misjoin_check(
     cluster_config=None,
     params: Optional[idf.IdentifyParams] = None,
     run_paths: Optional[Dict[str, Path]] = None,
+    derived_pairs: Optional[List[Tuple[str, str]]] = None,
+    same_run_sisters: bool = False,
 ) -> Dict[str, List[Dict[str, str]]]:
     """Call the fusion junctions of every assembly and annotate its TSV.
 
@@ -168,6 +170,8 @@ def run_fusion_misjoin_check(
         run_paths: Assembly -> the FASTA path that tells its hifiasm run
             (default: ``fastas``; ``dnadis scaffold`` gives the input FASTAs,
             since a broken FASTA's path has no hifiasm suffix).
+        derived_pairs: ``NAME=OF`` pairs that are not sisters of each other.
+        same_run_sisters: Keep assemblies of one hifiasm run as sisters.
 
     Returns:
         Assembly -> verdict fields of its fusion rows, in TSV order.
@@ -181,8 +185,12 @@ def run_fusion_misjoin_check(
     derived: Dict[str, Set[str]] = {}
     runs = dict(fastas, **(run_paths or {}))
     paths = {name: (str(runs[name]) if name in runs else None) for name in assemblies}
-    for name, others in sis.same_run_groups(paths).items():
-        derived.setdefault(name, set()).update(others)
+    if not same_run_sisters:
+        for name, others in sis.same_run_groups(paths).items():
+            derived.setdefault(name, set()).update(others)
+    for a, b in derived_pairs or ():
+        derived.setdefault(a, set()).add(b)
+        derived.setdefault(b, set()).add(a)
     inputs = idf.IdentifyInputs(
         targets={name: assemblies[name] for name in sorted(contigs)},
         sisters=dict(assemblies), fastas=fastas, bams=dict(bams or {}), derived=derived,

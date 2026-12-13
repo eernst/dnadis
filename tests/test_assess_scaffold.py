@@ -563,16 +563,23 @@ def test_scaffold_fusion_check_uses_the_assessed_misjoin_settings(tmp_path, monk
                                rearrangements_tsv=None, mean_chrom_depth=None)]
     args = _defaults("assess")                       # the record holds the misjoin_* options
     args.misjoin_flank = 123_000
+    args.misjoin_derived = ["a=b"]
     cli._run_fusion_misjoin_check(args, results, [(tmp_path / "a.fa", "a", None)], tmp_path,
                                   None, None, telomere_motif="TTAGGG",
                                   run_paths={"a": tmp_path / "x.hap1.fa"})
     assert seen["params"].sisters.flank == 123_000
     assert seen["params"].telomere_motif == "TTAGGG"
     assert seen["run_paths"] == {"a": tmp_path / "x.hap1.fa"}
+    assert seen["derived_pairs"] == [("a", "b")] and seen["same_run_sisters"] is False
     bare = _defaults("dnadis")                       # the bare command: defaults
     cli._run_fusion_misjoin_check(bare, results, [(tmp_path / "a.fa", "a", None)], tmp_path,
                                   None, None)
-    assert seen["params"] == idf.IdentifyParams()
+    assert seen["params"] == idf.IdentifyParams() and seen["derived_pairs"] == []
+    seen.clear()
+    args.misjoin_derived = ["no-equals"]             # refused: logged, the run goes on
+    cli._run_fusion_misjoin_check(args, results, [(tmp_path / "a.fa", "a", None)], tmp_path,
+                                  None, None)
+    assert not seen
 
 
 def test_assess_skip_misjoin_is_recorded_for_scaffold():
