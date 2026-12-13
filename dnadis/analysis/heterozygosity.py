@@ -82,6 +82,26 @@ class HeterozygosityEstimate:
         return self.het_sites / self.callable_bp if self.callable_bp else None
 
 
+def haplotype_for_heterozygosity(
+    contigs: Iterable[str],
+    groups: Dict[str, List[str]],
+    lengths: Dict[str, int],
+) -> Tuple[Optional[str], List[str]]:
+    """The haplotype group holding the most bp of *contigs* (the
+    ``chrom_assigned`` contigs), and its contigs among them, in order; the
+    first group on a tie, (None, []) without groups."""
+    wanted = list(contigs)
+    best: Tuple[Optional[str], List[str]] = (None, [])
+    best_bp = -1
+    for g, names in groups.items():
+        members = set(names)
+        mine = [c for c in wanted if c in members]
+        bp = sum(lengths.get(c, 0) for c in mine)
+        if bp > best_bp:
+            best, best_bp = (g, mine), bp
+    return best
+
+
 def single_copy_windows(
     regions_bed_gz: Path,
     contigs: Iterable[str],

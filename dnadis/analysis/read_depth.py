@@ -977,7 +977,8 @@ def calculate_depth_metrics(
         target_coverage: Sample reads to this coverage of the assembly before
             mapping. None or 0 maps every read. Pre-aligned BAM/CRAM files
             are used as they are.
-        keep_bam: Keep the aligned BAM.
+        keep_bam: Keep the aligned BAMs made by this call (a cached
+            depth output returns before any removal).
         sampling: "bernoulli" (each read with a fixed probability; any file
             order) or "head" (first reads up to the target; only for a single
             run's basecaller output).
@@ -1310,9 +1311,15 @@ def _haplotype_record(
     unmatched: List[str],
     depth_sample: Optional[Dict[str, object]],
 ) -> Dict[str, object]:
+    try:
+        st = assembly.stat()
+        stamp = [st.st_size, st.st_mtime_ns]
+    except OSError:
+        stamp = None
     return {
         "settings": _run_settings(reads, assembly, reads_type, target_coverage,
                                   sampling, 0, fast_chaining),
+        "assembly_stamp": stamp,
         "pattern": pattern,
         "groups": {g: len(names) for g, names in groups.items()},
         "unmatched": len(unmatched),
@@ -1331,7 +1338,7 @@ def _depth_record(work_dir: Path) -> Dict[str, object]:
 def _record_matches(stored: Dict[str, object], wanted: Dict[str, object]) -> bool:
     """Whether the stored per-haplotype record serves *wanted*: the same
     groups, sample and mapper settings (sampling as :func:`_metadata_matches`)."""
-    for key in ("pattern", "contigs_digest", "depth_sample"):
+    for key in ("assembly_stamp", "pattern", "contigs_digest", "depth_sample"):
         if stored.get(key) != wanted[key]:
             return False
     s, w = stored.get("settings"), wanted["settings"]
@@ -1399,8 +1406,8 @@ def ensure_haplotype_alignment(
         logger.info(f"Reusing cached per-haplotype alignment: {bam}")
         return bam
     if current and (work_dir / READ_TESTS_MARKER).exists() and not bam.exists():
-        logger.info("Per-haplotype alignment removed after the read tests ran on it; "
-                    "not realigned")
+        logger.info(f"Per-haplotype alignment removed after the read tests ran on it; not "
+                    f"realigned (remove {work_dir / READ_TESTS_MARKER} to realign the reads)")
         return None
     remove_haplotype_alignment(work_dir)
 
@@ -1426,8 +1433,10 @@ def ensure_haplotype_alignment(
     ok = False
     try:
         for i, (g, names) in enumerate(groups.items()):
-            fasta = work_dir / f"hap_{g}.fa"
-            part = work_dir / f"hap_{g}.sorted.bam"
+            # files by group number: a label from --haplotype-pattern can hold
+            # characters a file name cannot
+            fasta = work_dir / f"hap_{i + 1}.fa"
+            part = work_dir / f"hap_{i + 1}.sorted.bam"
             scratch += [fasta, part, Path(str(part) + ".bai")]
             for p in (part, Path(str(part) + ".bai")):
                 if p.exists():
@@ -1437,21 +1446,25 @@ def ensure_haplotype_alignment(
             done, _ = align_reads_to_assembly(
                 reads=reads, assembly=fasta, output_bam=part, threads=threads,
                 reads_type=reads_type, work_dir=work_dir,
-                err_path=work_dir / f"hap_{g}.alignment.err", plan=plan,
+                err_path=work_dir / f"hap_{i + 1}.alignment.err", plan=plan,
                 fast_chaining=fast_chaining,
                 source_reference=assembly if read_format == ReadFormat.ALIGNED_CRAM else None)
             if not done:
                 logger.error(f"Per-haplotype alignment failed for haplotype {g}; "
                              f"read evidence comes from the whole-assembly alignment")
                 return None
-            if i > 0 and unmatched:
-                kept = work_dir / f"hap_{g}.kept.bam"
+            if i > 0:
+                # unmapped records (minimap2 -a writes them) and records on
+                # contigs of no group come from the first group only
+                kept = work_dir / f"hap_{i + 1}.kept.bam"
                 scratch.append(kept)
-                bed = work_dir / f"hap_{g}.contigs.bed"
-                scratch.append(bed)
-                bed.write_text("".join(f"{n}\t0\t{contig_lengths[n]}\n" for n in names))
-                subprocess.run(["samtools", "view", "-b", "-@", str(threads), "-L", str(bed),
-                                "-o", str(kept), str(part)], check=True,
+                view = ["samtools", "view", "-b", "-@", str(threads), "-F", "4"]
+                if unmatched:
+                    bed = work_dir / f"hap_{i + 1}.contigs.bed"
+                    scratch.append(bed)
+                    bed.write_text("".join(f"{n}\t0\t{contig_lengths[n]}\n" for n in names))
+                    view += ["-L", str(bed)]
+                subprocess.run(view + ["-o", str(kept), str(part)], check=True,
                                stderr=subprocess.DEVNULL)
                 part = kept
             parts.append(part)
