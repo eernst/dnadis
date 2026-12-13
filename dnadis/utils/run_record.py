@@ -125,8 +125,16 @@ def read_run_record(results_dir: Path) -> Dict[str, Any]:
 
 
 def recorded_assemblies(record: Dict[str, Any]) -> List[Tuple[Path, str, Optional[Path]]]:
-    """(FASTA, name, reads) per assembly of a run record, in input order."""
-    return [
-        (Path(a["fasta"]), a["name"], Path(a["reads"]) if a.get("reads") else None)
-        for a in record["assemblies"]
-    ]
+    """(FASTA, name, reads) per assembly of a run record, in input order.
+
+    Raises:
+        ValueError: an assembly name that is not a plain folder name (names
+            become folders under the results and scaffold folders).
+    """
+    out = []
+    for a in record["assemblies"]:
+        name = a["name"]
+        if not name or name in (".", "..") or Path(name).name != name or "\0" in name:
+            raise ValueError(f"run record: assembly name {name!r} is not a folder name")
+        out.append((Path(a["fasta"]), name, Path(a["reads"]) if a.get("reads") else None))
+    return out
