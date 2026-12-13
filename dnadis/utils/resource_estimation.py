@@ -460,15 +460,21 @@ def estimate_depth_resources(
     reads_path: Path,
     assembly_path: Path,
     config: ClusterConfig,
+    haplotypes: int = 0,
 ) -> ResourceSpec:
-    """Estimate resources for read depth analysis (phase 2)."""
+    """Estimate resources for read depth analysis (phase 2).
+
+    *haplotypes*: haplotype groups the reads are also aligned to one by one
+    (``read_depth.ensure_haplotype_alignment``); each pass adds about the
+    time of the whole-assembly alignment, and none needs more memory.
+    """
     asm_bp = estimate_fasta_bp(assembly_path)
     reads_bytes = _file_size_bytes(reads_path)
 
     # Memory: index + sort buffer (8 GB sort budget to reduce NFS spill)
     mem_gb = max(32.0, asm_bp * 8 / 1e9 + 8.0)
     # Time scales with reads file size (alignment dominates)
-    time_min = _scale_time(60, reads_bytes, scale_bp=2_000_000_000)
+    time_min = _scale_time(60, reads_bytes, scale_bp=2_000_000_000) * (1 + max(0, haplotypes))
 
     spec = ResourceSpec(
         cores=min(32, config.max_threads),

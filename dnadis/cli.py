@@ -118,6 +118,7 @@ def _nonneg_int(value: str) -> int:
         raise argparse.ArgumentTypeError(f"Value must be 0 or more, got {value}")
     return ivalue
 
+from dnadis.utils.haplotypes import DEFAULT_HAPLOTYPE_PATTERN, compile_haplotype_pattern
 from dnadis.utils.io_utils import file_exists_and_valid, output_is_current, replace_if_changed
 from dnadis.utils.sequence_utils import (
     calculate_gc_content_fasta,
@@ -769,6 +770,14 @@ def _run_assembly_phases(
 
     qry_lengths = read_fasta_lengths(qry)
     logger.info(f"Query contigs: {len(qry_lengths)}")
+    # Both haplotypes in one FASTA (contig names): read evidence then comes
+    # from reads aligned to each haplotype separately (phase 2).
+    from dnadis.utils.haplotypes import haplotype_groups
+    hap_groups = haplotype_groups(
+        qry_lengths, getattr(args, "haplotype_pattern", DEFAULT_HAPLOTYPE_PATTERN))
+    if hap_groups:
+        logger.info("Haplotypes in the assembly (contig names): " + ", ".join(
+            f"{g} {len(n)} contigs" for g, n in hap_groups.items()))
 
     # Scaffold gaps (N runs) inside the input sequences
     qry_gaps = scan_fasta_gaps(qry)
@@ -833,10 +842,13 @@ def _run_assembly_phases(
     if reads and not args.skip_depth:
         logger.phase("Phase 2: Read depth analysis")
         from dnadis.analysis.read_depth import calculate_depth_metrics
+        hap_mode = getattr(args, "haplotype_alignment", "off")
 
         if use_cluster:
             from dnadis.utils.resource_estimation import estimate_depth_resources
-            depth_spec = estimate_depth_resources(reads, qry, cluster_config)
+            depth_spec = estimate_depth_resources(
+                reads, qry, cluster_config,
+                haplotypes=len(hap_groups) if hap_groups and hap_mode != "off" else 0)
         else:
             depth_spec = ResourceSpec()
 
@@ -856,6 +868,8 @@ def _run_assembly_phases(
             keep_bam=True,
             sampling=args.depth_sampling,
             fast_chaining=args.depth_fast_chaining,
+            haplotype_alignment=hap_mode,
+            haplotype_pattern=getattr(args, "haplotype_pattern", DEFAULT_HAPLOTYPE_PATTERN),
             resource_spec=depth_spec if use_cluster else None,
         )
         if use_cluster:
@@ -1617,7 +1631,7 @@ def _run_assembly_phases(
     # copy evidence, read depth and the reads at the bases where the copies
     # differ.
     from dnadis.analysis.read_depth import (
-        depth_alignment, mark_read_tests_done, remove_depth_alignment,
+        depth_alignment, haplotype_alignment, mark_read_tests_done, remove_depth_alignment,
     )
     from dnadis.classification.copies import (
         apply_copy_classes, COPY_CLASSES, host_depth_ratios,
@@ -1629,6 +1643,27 @@ def _run_assembly_phases(
     depth_dir = work_dir / "read_depth"
     alignment = depth_alignment(reads, depth_dir) if reads else None
     depth_bam = alignment if depth_baseline else None
+    hap_bam = haplotype_alignment(depth_dir) if reads and hap_groups else None
+    # Heterozygosity of an assembly holding both haplotypes: on the haplotype
+    # with the most chrom_assigned bp, from reads aligned to each haplotype
+    # (that haplotype gets the reads of both: depth_scale 2).  The
+    # whole-assembly alignment splits the reads by haplotype there.
+    het_contigs = [c.original_name for c in classifications if c.classification == "chrom_assigned"]
+    het_bam, het_scale = depth_bam, 1.0
+    if hap_groups:
+        het_bam, het_scale = (hap_bam if depth_baseline else None), 2.0
+        by_group = {g: [c for c in het_contigs if c in set(names)]
+                    for g, names in hap_groups.items()}
+        het_group = max(by_group, key=lambda g: sum(qry_lengths[c] for c in by_group[g]))
+        het_contigs = by_group[het_group]
+        if het_bam is not None and het_contigs:
+            logger.info(f"Heterozygosity counted on haplotype {het_group} "
+                        f"({len(het_contigs)} chrom_assigned contigs)")
+        elif het_bam is None and depth_bam is not None:
+            logger.warning(
+                "No heterozygosity estimate: the assembly holds both haplotypes (contig "
+                "names), and reads aligned to both at once split by haplotype; it needs "
+                "the per-haplotype alignment (--haplotype-alignment)")
     if use_cluster:
         from dnadis.utils.resource_estimation import estimate_read_test_resources
         read_test_spec = estimate_read_test_resources(cluster_config)
@@ -1638,16 +1673,18 @@ def _run_assembly_phases(
     # Heterozygosity reads chrom_assigned contigs only, which the copy classes
     # do not change: submitted first, beside the copy read test.
     heterozygosity_future = None
-    if depth_bam is not None:
+    if het_bam is not None and het_contigs:
         from dnadis.analysis.heterozygosity import estimate_heterozygosity_cached
         heterozygosity_future = executor.submit(
             estimate_heterozygosity_cached,
-            depth_bam,
+            het_bam,
             depth_dir / "depth.regions.bed.gz",
-            [c.original_name for c in classifications if c.classification == "chrom_assigned"],
+            het_contigs,
             depth_baseline,
             cache_path=depth_dir / "heterozygosity.json",
             reference=qry,
+            depth_scale=het_scale,
+            haplotypes=bool(hap_groups),
             resource_spec=read_test_spec,
         )
 
@@ -1714,9 +1751,10 @@ def _run_assembly_phases(
                 # The reason is in the job's log with --cluster.
                 logger.info("No heterozygosity estimate (no qualifying window or "
                             "unreadable alignment)")
-    elif depth_baseline:
+    elif depth_baseline and (depth_bam is None if not hap_groups else hap_bam is None):
         from dnadis.analysis.heterozygosity import cached_heterozygosity
-        heterozygosity = cached_heterozygosity(depth_dir / "heterozygosity.json")
+        heterozygosity = cached_heterozygosity(depth_dir / "heterozygosity.json",
+                                               haplotypes=bool(hap_groups))
     if heterozygosity is not None and heterozygosity.rate is not None:
         logger.done(
             f"Heterozygosity: {heterozygosity.rate * 1000:.2f} sites/kb over "
@@ -1724,7 +1762,7 @@ def _run_assembly_phases(
             f"({heterozygosity.strand_biased:,} two-base sites left out: both bases not "
             f"on reads of both strands alike)"
         )
-    if alignment is not None:
+    if alignment is not None or hap_bam is not None:
         # A rerun reuses this depth output (and the cached test results)
         # without the alignment; without this record it realigns the reads.
         # Also without a single-copy baseline, when there was nothing to test.
@@ -2389,13 +2427,15 @@ def _run_fusion_misjoin_check(
 
     Runs ``dnadis misjoin identify`` on the contigs with a fusion call, with
     every other assembly of the run as a sister.  Reads are used where an
-    indexed alignment to the input contigs exists: reads given as an aligned
-    BAM, or the depth alignment kept with ``--keep-depth-bam`` when this
-    run's depth step made or validated it (``mean_chrom_depth`` set; with
-    ``--skip-depth`` or a failed depth step, a BAM on disk may be from an
-    earlier run).  A failure is logged and leaves the columns empty.
+    indexed alignment to the input contigs exists: the per-haplotype
+    alignment of an assembly holding both haplotypes, reads given as an
+    aligned BAM, or the depth alignment kept with ``--keep-depth-bam``; the
+    depth step's alignments only when this run's depth step made or
+    validated them (``mean_chrom_depth`` set; with ``--skip-depth`` or a
+    failed depth step, a BAM on disk may be from an earlier run).  A failure
+    is logged and leaves the columns empty.
     """
-    from dnadis.analysis.read_depth import ReadFormat, detect_read_format
+    from dnadis.analysis.read_depth import HAPLOTYPE_BAM, ReadFormat, detect_read_format
     from dnadis.misjoin import sisters as sis
     from dnadis.misjoin.fusion_check import run_fusion_misjoin_check
     from dnadis.misjoin.identify import IdentifyParams
@@ -2414,18 +2454,21 @@ def _run_fusion_misjoin_check(
         if name in inputs:
             fastas[name] = inputs[name][0]
             reads = inputs[name][1]
-            depth_bam = (Path(r.outprefix).parent / f"{name}_classification"
-                         / "read_depth" / "aligned_reads.sorted.bam")
+            depth_dir = Path(r.outprefix).parent / f"{name}_classification" / "read_depth"
+            depth_bam = depth_dir / "aligned_reads.sorted.bam"
+            hap_bam = depth_dir / HAPLOTYPE_BAM
+            current = getattr(r, "mean_chrom_depth", None) is not None
             fmt = None
             if reads:
                 try:
                     fmt = detect_read_format(Path(reads))
                 except Exception:  # unreadable or unknown format: no reads
                     fmt = None
-            if fmt == ReadFormat.ALIGNED_BAM and _bam_indexed(Path(reads)):
+            if reads and current and _bam_indexed(hap_bam):
+                bams[name] = hap_bam
+            elif fmt == ReadFormat.ALIGNED_BAM and _bam_indexed(Path(reads)):
                 bams[name] = Path(reads)
-            elif (reads and args.keep_depth_bam and getattr(r, "mean_chrom_depth", None) is not None
-                  and _bam_indexed(depth_bam)):
+            elif reads and args.keep_depth_bam and current and _bam_indexed(depth_bam):
                 bams[name] = depth_bam
     try:
         run_fusion_misjoin_check(
@@ -2636,7 +2679,27 @@ def main():
     depth_grp.add_argument(
         "--keep-depth-bam",
         action="store_true",
-        help="Keep aligned BAM file after depth analysis (default: no BAM kept)",
+        help="Keep the read alignments after depth analysis (the alignment to the "
+             "assembly and, with --haplotype-alignment, the per-haplotype one); "
+             "default: removed once the copy read test and heterozygosity have run",
+    )
+    depth_grp.add_argument(
+        "--haplotype-alignment", choices=["auto", "on", "off"], default="auto",
+        help="For an assembly holding both haplotypes in one FASTA (contig names "
+             "matching --haplotype-pattern give two or more haplotypes, each with "
+             ">= 10%% of the bp), also align the reads to each haplotype's contigs "
+             "separately and merge them (each read once per haplotype): reads that "
+             "align with MAPQ 0 where the haplotypes are nearly identical then place "
+             "uniquely. That alignment gives the read evidence for misjoin calls and "
+             "heterozygosity; depth comes from the alignment to the whole assembly. "
+             "Each haplotype is another alignment pass over the reads. auto: when "
+             "haplotypes are found; on: required (error without them); off: never, "
+             "and heterozygosity of such an assembly is left empty [auto]",
+    )
+    depth_grp.add_argument(
+        "--haplotype-pattern", default=DEFAULT_HAPLOTYPE_PATTERN, metavar="REGEX",
+        help="Regex searched in contig names whose one capture group is the haplotype "
+             f"(hifiasm h1tg.../h2tg...) [{DEFAULT_HAPLOTYPE_PATTERN}]",
     )
 
     # =========================================================================
@@ -3281,6 +3344,10 @@ def main():
 
     if not 0.0 <= args.cobiont_min_coverage <= 1.0:
         sys.exit(f"[error] --cobiont-min-coverage must be between 0.0 and 1.0, got {args.cobiont_min_coverage}")
+    try:
+        compile_haplotype_pattern(args.haplotype_pattern)
+    except ValueError as e:
+        sys.exit(f"[error] --haplotype-pattern: {e}")
 
     if args.phylo_skip_reference and args.phylo_outgroup == "reference":
         sys.exit(

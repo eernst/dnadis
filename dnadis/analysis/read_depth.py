@@ -53,6 +53,9 @@ from dnadis.analysis.read_stream import (
     sample_fastq,
 )
 from dnadis.models import DepthStats
+from dnadis.utils.haplotypes import (
+    DEFAULT_HAPLOTYPE_PATTERN, haplotype_groups, unmatched_contigs,
+)
 from dnadis.utils.io_utils import file_exists_and_valid, have_exe
 from dnadis.utils.logging_config import get_logger
 
@@ -419,12 +422,23 @@ def find_mapper() -> Optional[str]:
 # Read source and base estimates
 # ---------------------------------------------------------------------------
 
-def read_source_command(reads: Path, read_format: ReadFormat, threads: int) -> Optional[List[str]]:
-    """Command writing the reads as FASTQ to stdout; None for plain FASTQ."""
+def read_source_command(reads: Path, read_format: ReadFormat, threads: int,
+                        reference: Optional[Path] = None) -> Optional[List[str]]:
+    """Command writing the reads as FASTQ to stdout; None for plain FASTQ.
+
+    Aligned BAM/CRAM gives each read once (primary records; secondary and
+    supplementary ones left out), in its sequenced orientation; *reference*
+    is the FASTA an aligned CRAM was written against.
+    """
     if read_format == ReadFormat.FASTQ_GZ:
         return decompress_command(reads, threads=max(1, min(threads // 4, 8)))
     if read_format in (ReadFormat.UNALIGNED_BAM, ReadFormat.UNALIGNED_CRAM):
         return ["samtools", "fastq", "-@", "2", str(reads)]
+    if read_format in (ReadFormat.ALIGNED_BAM, ReadFormat.ALIGNED_CRAM):
+        cmd = ["samtools", "fastq", "-@", "2", "-F", "0x900"]
+        if read_format == ReadFormat.ALIGNED_CRAM and reference is not None:
+            cmd += ["--reference", str(reference)]
+        return cmd + [str(reads)]
     return None
 
 
@@ -573,6 +587,7 @@ def stream_map(
     threads: int,
     err_fh,
     consume: Callable[[subprocess.Popen], None],
+    source_reference: Optional[Path] = None,
 ) -> Tuple[bool, Optional[SampleStats]]:
     """Run reads -> [sampler] -> mapper (reading stdin) -> ``consume``.
 
@@ -581,8 +596,9 @@ def stream_map(
     mapper's stdout to its end (a ``samtools sort`` process it waits
     on). With ``head`` sampling the source is stopped once the
     target is reached; its exit status is then not an error.
+    *source_reference*: the FASTA of an aligned CRAM *reads*.
     """
-    src_cmd = read_source_command(reads, read_format, threads)
+    src_cmd = read_source_command(reads, read_format, threads, source_reference)
     p_src = p_map = None
     src_fh = None
     stats_box: Dict[str, object] = {}
@@ -657,9 +673,12 @@ def align_reads_to_assembly(
     err_path: Optional[Path] = None,
     plan: Optional[SamplePlan] = None,
     fast_chaining: bool = False,
+    source_reference: Optional[Path] = None,
 ) -> Tuple[bool, Optional[SampleStats]]:
     """Align reads with base-level alignment, sort and index the BAM.
 
+    *reads* may also be an aligned BAM/CRAM (its reads are realigned;
+    *source_reference* is the FASTA of an aligned CRAM).
     Returns (success, sampling stats or None).
     """
     if file_exists_and_valid(output_bam, min_size=100):
@@ -713,7 +732,8 @@ def align_reads_to_assembly(
                 p_map.stdout.close()
                 sort_rc["rc"] = p_sort.wait()
 
-            ok, stats = stream_map(reads, read_format, mm2_cmd, plan, threads, err_fh, consume)
+            ok, stats = stream_map(reads, read_format, mm2_cmd, plan, threads, err_fh, consume,
+                                   source_reference=source_reference)
             if not ok:
                 logger.error(f"Read alignment failed (see {err_file})")
                 return False, None
@@ -933,6 +953,8 @@ def calculate_depth_metrics(
     keep_bam: bool = False,
     sampling: str = DEFAULT_SAMPLING,
     fast_chaining: bool = True,
+    haplotype_alignment: str = "off",
+    haplotype_pattern: str = DEFAULT_HAPLOTYPE_PATTERN,
 ) -> Dict[str, DepthStats]:
     """Calculate read depth metrics for an assembly.
 
@@ -962,6 +984,13 @@ def calculate_depth_metrics(
         fast_chaining: For lrhq reads (default), align with plain
             DP chaining and a lower minimizer occurrence cap (2-2.75x less
             mapping CPU in maize; see BAM_FAST_CHAIN_ARGS). False: lr:hqae as is.
+        haplotype_alignment: "auto" also aligns the reads to each haplotype
+            group of contigs (:func:`ensure_haplotype_alignment`) when the
+            contig names give two or more groups; "on" requires groups
+            (ValueError otherwise); "off" does not (and removes an earlier
+            one). Depth always comes from the alignment to the whole assembly.
+        haplotype_pattern: regex whose one capture group is a contig's
+            haplotype label (hifiasm ``h1tg``/``h2tg`` by default).
 
     Returns:
         Dictionary mapping contig names to DepthStats objects
@@ -969,15 +998,22 @@ def calculate_depth_metrics(
     work_dir.mkdir(parents=True, exist_ok=True)
     if target_coverage is not None and target_coverage <= 0:
         target_coverage = None
+    groups = haplotype_groups_for(contig_lengths, haplotype_alignment, haplotype_pattern)
 
     regions_file = work_dir / "depth.regions.bed.gz"
     metadata_path = work_dir / "alignment_metadata.json"
+
+    def _haplotypes() -> None:
+        ensure_haplotype_alignment(
+            reads, assembly, contig_lengths, groups, work_dir, threads, reads_type,
+            target_coverage, sampling, fast_chaining, haplotype_pattern)
 
     if check_depth_cache(regions_file, metadata_path, reads, assembly, reads_type,
                          target_coverage, window_size, sampling=sampling,
                          fast_chaining=fast_chaining):
         if read_tests_available(reads, work_dir):
             logger.info(f"Reusing cached depth output: {regions_file}")
+            _haplotypes()
             return parse_mosdepth_regions(regions_file, contig_lengths)
         logger.info(
             "Cached depth output has no read alignment, and the copy read test "
@@ -1095,7 +1131,10 @@ def calculate_depth_metrics(
             fast_chaining=fast_chaining, requested_sampling=requested_sampling,
             cached_sample=cached_sample.get("record"))
     logger.info(f"Computed depth stats for {len(depth_stats)} contigs")
+    _haplotypes()
 
+    if not keep_bam:
+        remove_haplotype_alignment(work_dir, keep_record=True)
     if not keep_bam and not pre_aligned and bam_path.exists():
         try:
             bam_path.unlink()
@@ -1154,7 +1193,10 @@ def clear_read_tests_marker(work_dir: Path) -> None:
 
 
 def remove_depth_alignment(work_dir: Path) -> None:
-    """Remove the depth step's own BAM and index (never a pre-aligned input)."""
+    """Remove the depth step's own BAMs and indexes (never a pre-aligned
+    input): the alignment to the whole assembly and the per-haplotype one
+    (whose record stays, so a rerun does not realign it)."""
+    remove_haplotype_alignment(work_dir, keep_record=True)
     bam = work_dir / "aligned_reads.sorted.bam"
     existed = bam.exists()
     for p in (bam, Path(str(bam) + ".bai"), Path(str(bam) + ".csi")):
@@ -1165,3 +1207,275 @@ def remove_depth_alignment(work_dir: Path) -> None:
             logger.warning(f"Could not remove {p}: {e}")
     if existed and not bam.exists():
         logger.info(f"Removed the read alignment: {bam.name}")
+
+
+# ---------------------------------------------------------------------------
+# Per-haplotype alignment (both haplotypes in one FASTA)
+# ---------------------------------------------------------------------------
+# Reads aligned to an assembly holding both haplotypes split between them and
+# align with MAPQ 0 wherever the haplotypes are nearly identical, so read
+# evidence (split and spanning reads at misjoins, heterozygous sites) comes
+# from reads aligned to each haplotype's contigs separately, merged into one
+# BAM: each read appears once per haplotype.  Depth stays from the alignment
+# to the whole assembly, where each read lands on one haplotype.
+
+HAPLOTYPE_BAM = "aligned_reads.haplotypes.sorted.bam"
+HAPLOTYPE_RECORD = "haplotype_alignment.json"
+HAPLOTYPE_MODES = ("auto", "on", "off")
+
+
+def haplotype_groups_for(
+    contig_lengths: Dict[str, int],
+    mode: str,
+    pattern: str = DEFAULT_HAPLOTYPE_PATTERN,
+) -> Optional[Dict[str, List[str]]]:
+    """Haplotype groups to align to under *mode* (None: no per-haplotype
+    alignment).  ValueError for an unknown mode, a bad pattern, or ``on``
+    without two groups."""
+    if mode not in HAPLOTYPE_MODES:
+        raise ValueError(f"haplotype alignment mode {mode!r}: use one of {HAPLOTYPE_MODES}")
+    if mode == "off":
+        return None
+    groups = haplotype_groups(contig_lengths, pattern)
+    if groups is None and mode == "on":
+        raise ValueError(
+            f"--haplotype-alignment on: the contig names give fewer than two haplotype "
+            f"groups each holding 10% of the assembly (pattern {pattern!r})")
+    return groups
+
+
+def haplotype_alignment(work_dir: Path) -> Optional[Path]:
+    """The per-haplotype BAM in *work_dir*, if present and indexed."""
+    bam = work_dir / HAPLOTYPE_BAM
+    if bam.exists() and (Path(str(bam) + ".bai").exists() or Path(str(bam) + ".csi").exists()):
+        return bam
+    return None
+
+
+def evidence_alignment(reads: Path, work_dir: Path) -> Optional[Path]:
+    """The alignment to take read evidence from: the per-haplotype BAM when
+    there is one, else the alignment behind the depth step."""
+    return haplotype_alignment(work_dir) or depth_alignment(reads, work_dir)
+
+
+def alignment_assembly(bam: Path) -> Optional[str]:
+    """The assembly FASTA (resolved path) the depth step aligned *bam* to,
+    from its record beside it; None when unknown."""
+    record = bam.parent / (HAPLOTYPE_RECORD if bam.name == HAPLOTYPE_BAM
+                           else "alignment_metadata.json")
+    try:
+        d = json.loads(record.read_text())
+    except (OSError, ValueError):
+        return None
+    settings = d.get("settings", d)
+    value = settings.get("assembly") if isinstance(settings, dict) else None
+    return str(value) if value else None
+
+
+def remove_haplotype_alignment(work_dir: Path, keep_record: bool = False) -> None:
+    """Remove the per-haplotype BAM (and its record unless *keep_record*)."""
+    bam = work_dir / HAPLOTYPE_BAM
+    existed = bam.exists()
+    paths = [bam, Path(str(bam) + ".bai"), Path(str(bam) + ".csi")]
+    if not keep_record:
+        paths.append(work_dir / HAPLOTYPE_RECORD)
+    for p in paths:
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError as e:
+            logger.warning(f"Could not remove {p}: {e}")
+    if existed and not bam.exists():
+        logger.info(f"Removed the per-haplotype read alignment: {bam.name}")
+
+
+def _groups_digest(groups: Dict[str, List[str]], unmatched: List[str]) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    for g, names in groups.items():
+        h.update(f"{g}:{','.join(names)}\n".encode())
+    h.update(f"unmatched:{','.join(unmatched)}\n".encode())
+    return h.hexdigest()
+
+
+def _haplotype_record(
+    reads: Path,
+    assembly: Path,
+    reads_type: str,
+    target_coverage: Optional[float],
+    sampling: Optional[str],
+    fast_chaining: bool,
+    pattern: str,
+    groups: Dict[str, List[str]],
+    unmatched: List[str],
+    depth_sample: Optional[Dict[str, object]],
+) -> Dict[str, object]:
+    return {
+        "settings": _run_settings(reads, assembly, reads_type, target_coverage,
+                                  sampling, 0, fast_chaining),
+        "pattern": pattern,
+        "groups": {g: len(names) for g, names in groups.items()},
+        "unmatched": len(unmatched),
+        "contigs_digest": _groups_digest(groups, unmatched),
+        "depth_sample": depth_sample,
+    }
+
+
+def _depth_record(work_dir: Path) -> Dict[str, object]:
+    try:
+        return json.loads((work_dir / "alignment_metadata.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _record_matches(stored: Dict[str, object], wanted: Dict[str, object]) -> bool:
+    """Whether the stored per-haplotype record serves *wanted*: the same
+    groups, sample and mapper settings (sampling as :func:`_metadata_matches`)."""
+    for key in ("pattern", "contigs_digest", "depth_sample"):
+        if stored.get(key) != wanted[key]:
+            return False
+    s, w = stored.get("settings"), wanted["settings"]
+    return isinstance(s, dict) and _metadata_matches(s, w, check_window=False)
+
+
+def _sample_plan(depth_sample: Optional[Dict[str, object]], target_coverage: Optional[float],
+                 assembly_size: int) -> Optional[SamplePlan]:
+    """The sampling plan that drew the depth step's reads, from its record
+    (the sampler is seeded, so the same plan draws the same reads)."""
+    if not depth_sample or not target_coverage:
+        return None
+    target_bases = int(target_coverage * assembly_size)
+    if depth_sample.get("mode") == "head":
+        return SamplePlan("head", target_bases)
+    fraction = depth_sample.get("fraction")
+    if depth_sample.get("mode") == "bernoulli" and fraction:
+        return SamplePlan("bernoulli", target_bases, fraction=float(fraction))
+    return None
+
+
+def ensure_haplotype_alignment(
+    reads: Path,
+    assembly: Path,
+    contig_lengths: Dict[str, int],
+    groups: Optional[Dict[str, List[str]]],
+    work_dir: Path,
+    threads: int,
+    reads_type: str,
+    target_coverage: Optional[float],
+    sampling: Optional[str],
+    fast_chaining: bool,
+    pattern: str = DEFAULT_HAPLOTYPE_PATTERN,
+) -> Optional[Path]:
+    """The per-haplotype BAM for *groups*, aligned unless a current one exists.
+
+    The reads drawn for the depth step (the same sampling record) are aligned
+    to each group's contigs plus the contigs of no group, with the depth
+    step's mapper settings, and the sorted BAMs merged; records on contigs of
+    no group are kept from the first group only, so every read appears once
+    per haplotype.  Without *groups*, an earlier per-haplotype alignment is
+    removed.  Not realigned when the record matches and the BAM was removed
+    after the read tests ran on it (``read_tests.done``).  Returns the BAM,
+    or None (no groups, tests done, or alignment failed: logged, the run
+    goes on without per-haplotype evidence).
+    """
+    if not groups:
+        remove_haplotype_alignment(work_dir)
+        return None
+    unmatched = unmatched_contigs(contig_lengths, groups)
+    depth_rec = _depth_record(work_dir)
+    depth_sample = depth_rec.get("sample")
+    if target_coverage and depth_rec.get("requested_sampling") == sampling:
+        sampling = depth_rec.get("sampling")   # a head sample redone per read
+    wanted = _haplotype_record(reads, assembly, reads_type, target_coverage, sampling,
+                               fast_chaining, pattern, groups, unmatched, depth_sample)
+    record_path = work_dir / HAPLOTYPE_RECORD
+    try:
+        stored = json.loads(record_path.read_text())
+    except (OSError, ValueError):
+        stored = {}
+    current = bool(stored) and _record_matches(stored, wanted)
+    bam = work_dir / HAPLOTYPE_BAM
+    if current and haplotype_alignment(work_dir) is not None:
+        logger.info(f"Reusing cached per-haplotype alignment: {bam}")
+        return bam
+    if current and (work_dir / READ_TESTS_MARKER).exists() and not bam.exists():
+        logger.info("Per-haplotype alignment removed after the read tests ran on it; "
+                    "not realigned")
+        return None
+    remove_haplotype_alignment(work_dir)
+
+    labels = ", ".join(f"{g} ({len(names)} contigs)" for g, names in groups.items())
+    logger.info(f"Aligning reads to each haplotype separately: {labels}"
+                + (f"; {len(unmatched)} contigs of no group aligned with each" if unmatched else ""))
+    try:
+        read_format = detect_read_format(reads)
+    except ValueError as e:
+        logger.error(f"Per-haplotype alignment skipped: {e}")
+        return None
+    plan = None
+    if read_format not in (ReadFormat.ALIGNED_BAM, ReadFormat.ALIGNED_CRAM):
+        plan = _sample_plan(depth_sample, target_coverage, sum(contig_lengths.values()))
+    if not have_exe("samtools"):
+        logger.error("Per-haplotype alignment skipped: samtools not found in PATH")
+        return None
+
+    from dnadis.utils.sequence_utils import write_filtered_fasta
+
+    parts: List[Path] = []
+    scratch: List[Path] = []
+    ok = False
+    try:
+        for i, (g, names) in enumerate(groups.items()):
+            fasta = work_dir / f"hap_{g}.fa"
+            part = work_dir / f"hap_{g}.sorted.bam"
+            scratch += [fasta, part, Path(str(part) + ".bai")]
+            for p in (part, Path(str(part) + ".bai")):
+                if p.exists():
+                    p.unlink()
+            write_filtered_fasta(assembly, fasta, set(names) | set(unmatched))
+            logger.info(f"Haplotype {g}: aligning reads")
+            done, _ = align_reads_to_assembly(
+                reads=reads, assembly=fasta, output_bam=part, threads=threads,
+                reads_type=reads_type, work_dir=work_dir,
+                err_path=work_dir / f"hap_{g}.alignment.err", plan=plan,
+                fast_chaining=fast_chaining,
+                source_reference=assembly if read_format == ReadFormat.ALIGNED_CRAM else None)
+            if not done:
+                logger.error(f"Per-haplotype alignment failed for haplotype {g}; "
+                             f"read evidence comes from the whole-assembly alignment")
+                return None
+            if i > 0 and unmatched:
+                kept = work_dir / f"hap_{g}.kept.bam"
+                scratch.append(kept)
+                bed = work_dir / f"hap_{g}.contigs.bed"
+                scratch.append(bed)
+                bed.write_text("".join(f"{n}\t0\t{contig_lengths[n]}\n" for n in names))
+                subprocess.run(["samtools", "view", "-b", "-@", str(threads), "-L", str(bed),
+                                "-o", str(kept), str(part)], check=True,
+                               stderr=subprocess.DEVNULL)
+                part = kept
+            parts.append(part)
+        tmp = work_dir / (HAPLOTYPE_BAM + ".tmp")
+        scratch.append(tmp)
+        subprocess.run(["samtools", "merge", "-f", "-@", str(threads), "-o", str(tmp),
+                        *map(str, parts)], check=True, stderr=subprocess.DEVNULL)
+        tmp.replace(bam)
+        subprocess.run(["samtools", "index", "-@", str(threads), str(bam)], check=True,
+                       stderr=subprocess.DEVNULL)
+        record_path.write_text(json.dumps(wanted, indent=2))
+        ok = True
+        logger.done(f"Per-haplotype alignment complete: {bam}")
+        return bam
+    except (OSError, subprocess.CalledProcessError) as e:
+        logger.error(f"Per-haplotype alignment failed: {e}; read evidence comes from "
+                     f"the whole-assembly alignment")
+        return None
+    finally:
+        for p in scratch:
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+        if not ok:
+            remove_haplotype_alignment(work_dir)

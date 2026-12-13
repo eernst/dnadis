@@ -1169,6 +1169,44 @@ class IdentifyInputs:
     derived: Dict[str, Set[str]] = field(default_factory=dict)   # assembly -> assemblies sharing its contigs
 
 
+def discover_read_alignments(
+    targets: Dict[str, sis.AssemblyOutputs],
+    fastas: Dict[str, Path],
+    given: Dict[str, Path],
+) -> Dict[str, Path]:
+    """Read alignments the dnadis run kept for targets without one in *given*.
+
+    Per target, the per-haplotype alignment (both haplotypes in one FASTA),
+    else the depth alignment, kept in ``<name>_classification/read_depth/``
+    (``--keep-depth-bam``), indexed.  With a FASTA for the target in *fastas*,
+    only an alignment the run's record ties to that FASTA is used; without
+    one, ``identify()`` still drops an alignment whose contig lengths differ.
+    """
+    from dnadis.analysis.read_depth import (
+        HAPLOTYPE_BAM, alignment_assembly,
+    )
+    found: Dict[str, Path] = {}
+    for name, a in targets.items():
+        if name in given:
+            continue
+        d = a.directory / f"{name}_classification" / "read_depth"
+        for bam in (d / HAPLOTYPE_BAM, d / "aligned_reads.sorted.bam"):
+            if not (bam.exists() and (Path(str(bam) + ".bai").exists()
+                                      or Path(str(bam) + ".csi").exists())):
+                continue
+            if name in fastas:
+                recorded = alignment_assembly(bam)
+                if recorded != str(Path(fastas[name]).resolve()):
+                    logger.info(f"{name}: {bam} was aligned to "
+                                f"{recorded or 'an unrecorded FASTA'}, not {fastas[name]}; "
+                                f"not used")
+                    continue
+            logger.info(f"{name}: reads from the dnadis run's alignment {bam}")
+            found[name] = bam
+            break
+    return found
+
+
 def _run_alignments(
     plan: List[Tuple[str, Path, Path]],
     sisters: Dict[str, sis.SisterAssembly],
@@ -1437,18 +1475,38 @@ def _other_intervals(jc: JunctionCall, calls: Sequence[JunctionCall]) -> List[Tu
     return out
 
 
-def _warn_low_mapq(name: str, calls: Sequence[JunctionCall], floor: float = 0.2) -> None:
+def _warn_low_mapq(name: str, calls: Sequence[JunctionCall], floor: float = 0.2,
+                   haplotypes: bool = False) -> None:
     """Warn when reads place with a low MAPQ around the breaks generally (two
     haplotypes in one FASTA, say): expected read counts are then near 0 and
-    every such break is ``reads_uninformative``."""
+    every such break is ``reads_uninformative``.  *haplotypes*: the contig
+    names give haplotypes and the reads were aligned to all of them at once."""
     shares = sorted(w.control_share for jc in calls for w in jc.power
                     if w is not None and w.control_share is not None)
     if len(shares) >= 3 and shares[len(shares) // 2] < floor:
+        hint = ("; the contig names give two haplotypes: align the reads to each "
+                "haplotype separately (dnadis --haplotype-alignment, whose alignment "
+                "misjoin identify finds in the results folder)" if haplotypes else "")
         logger.warning(
             f"{name}: around the breaks, a median {shares[len(shares) // 2]:.0%} of reads "
             f"align with MAPQ >= the read threshold; reads cannot test these joins (two "
             f"copies of the sequence in the assembly, such as both haplotypes in one "
-            f"FASTA, put reads at MAPQ 0)")
+            f"FASTA, put reads at MAPQ 0){hint}")
+
+
+def _haplotypes_in_one_alignment(bam) -> bool:
+    """Whether *bam*'s contig names give two or more haplotypes (default
+    pattern) while it is not a per-haplotype alignment (each read aligned once
+    over all of them)."""
+    from dnadis.analysis.read_depth import HAPLOTYPE_BAM
+    from dnadis.utils.haplotypes import haplotype_groups
+    try:
+        fn = bam.filename
+        if Path(fn.decode() if isinstance(fn, bytes) else fn).name == HAPLOTYPE_BAM:
+            return False
+        return haplotype_groups(dict(zip(bam.references, bam.lengths))) is not None
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 def _copy_switch_hits(
@@ -1672,7 +1730,7 @@ def identify(
                         bam, jc, seqs.get((name, jc.junction.contig)),
                         gaps[name].get(jc.junction.contig, []),
                         _other_intervals(jc, calls), params, name)
-            _warn_low_mapq(name, calls)
+            _warn_low_mapq(name, calls, haplotypes=_haplotypes_in_one_alignment(bam))
             bam.close()
         for jc in calls:
             apply_read_power(jc, with_reads, params)
