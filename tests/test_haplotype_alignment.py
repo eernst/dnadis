@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Per-haplotype read alignment for assemblies holding both haplotypes in one FASTA."""
+import gzip
+import json
+import random
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from dnadis.analysis import read_depth as rd  # noqa: E402
+from dnadis.utils.haplotypes import (  # noqa: E402
+    compile_haplotype_pattern, haplotype_groups, unmatched_contigs,
+)
+from dnadis.utils.io_utils import have_exe  # noqa: E402
+
+_needs_tools = pytest.mark.skipif(
+    not ((have_exe("mm2plus") or have_exe("minimap2")) and have_exe("samtools")
+         and have_exe("mosdepth")),
+    reason="needs mm2plus or minimap2, samtools and mosdepth")
+
+
+# ---------------------------------------------------------------------------
+# Groups from contig names
+# ---------------------------------------------------------------------------
+
+def test_haplotype_groups_from_hifiasm_names():
+    lengths = {"h1tg000001l": 500, "h2tg000001l": 480, "h1tg000002c": 20,
+               "h10tg000001l": 400, "ctg_x": 10}
+    groups = haplotype_groups(lengths)
+    # numeric label order; contigs of no group left out
+    assert list(groups) == ["1", "2", "10"]
+    assert groups["1"] == ["h1tg000001l", "h1tg000002c"]
+    assert unmatched_contigs(lengths, groups) == ["ctg_x"]
+
+
+def test_haplotype_groups_need_two_large_groups():
+    # a primary assembly: no haplotype names
+    assert haplotype_groups({"ptg000001l": 100, "ptg000002l": 50}) is None
+    # one haplotype only
+    assert haplotype_groups({"h1tg000001l": 100, "h1tg000002l": 50}) is None
+    # a second group under 10% of the bp is not a haplotype; its contigs are unmatched
+    lengths = {"h1tg000001l": 500, "h2tg000001l": 480, "h3tg000001l": 50}
+    groups = haplotype_groups(lengths)
+    assert list(groups) == ["1", "2"]
+    assert unmatched_contigs(lengths, groups) == ["h3tg000001l"]
+    assert haplotype_groups({"h1tg000001l": 950, "h2tg000001l": 50}) is None
+
+
+def test_custom_haplotype_pattern():
+    lengths = {"chr1_hapA": 100, "chr1_hapB": 100, "chr2_hapA": 80}
+    assert haplotype_groups(lengths) is None
+    groups = haplotype_groups(lengths, r"_hap([AB])$")
+    assert groups == {"A": ["chr1_hapA", "chr2_hapA"], "B": ["chr1_hapB"]}
+    with pytest.raises(ValueError):
+        compile_haplotype_pattern(r"_hap[AB]$")        # no capture group
+    with pytest.raises(ValueError):
+        compile_haplotype_pattern(r"(h)(\d+)tg")       # two
+    with pytest.raises(ValueError):
+        compile_haplotype_pattern(r"(h")
+
+
+def test_haplotype_modes():
+    split = {"h1tg000001l": 100, "h2tg000001l": 100}
+    single = {"ptg000001l": 100}
+    assert rd.haplotype_groups_for(split, "off") is None
+    assert rd.haplotype_groups_for(single, "auto") is None
+    assert list(rd.haplotype_groups_for(split, "auto")) == ["1", "2"]
+    with pytest.raises(ValueError):
+        rd.haplotype_groups_for(single, "on")
+    with pytest.raises(ValueError):
+        rd.haplotype_groups_for(split, "maybe")
+
+
+def test_sample_plan_from_depth_record():
+    assert rd._sample_plan(None, 20.0, 1000) is None
+    assert rd._sample_plan({"mode": "bernoulli", "fraction": 0.25}, None, 1000) is None
+    p = rd._sample_plan({"mode": "bernoulli", "fraction": 0.25}, 20.0, 1000)
+    assert (p.mode, p.fraction, p.target_bases, p.seed) == ("bernoulli", 0.25, 20_000, 42)
+    p = rd._sample_plan({"mode": "head", "fraction": None}, 20.0, 1000)
+    assert (p.mode, p.target_bases) == ("head", 20_000)
+
+
+def test_haplotype_record_rules(tmp_path):
+    reads, asm = tmp_path / "r.fq.gz", tmp_path / "a.fa"
+    groups = {"1": ["h1tg1"], "2": ["h2tg1"]}
+
+    def record(sample=None, fast=True, groups=groups, unmatched=(), sampling="bernoulli",
+               target=None):
+        return rd._haplotype_record(reads, asm, "lrhq", target, sampling, fast,
+                                    rd.DEFAULT_HAPLOTYPE_PATTERN, groups, list(unmatched), sample)
+
+    base = record()
+    assert rd._record_matches(base, record())
+    assert not rd._record_matches(base, record(fast=False))
+    assert not rd._record_matches(base, record(groups={"1": ["h1tg1", "h1tg2"], "2": ["h2tg1"]}))
+    assert not rd._record_matches(base, record(unmatched=["ctg"]))
+    s1 = {"mode": "bernoulli", "fraction": 0.5, "reads": 10}
+    assert not rd._record_matches(record(sample=s1, target=10.0),
+                                  record(sample={**s1, "fraction": 0.4}, target=10.0))
+    assert rd._record_matches(record(sample=s1, target=10.0), record(sample=s1, target=10.0))
+
+
+# ---------------------------------------------------------------------------
+# Alignment (tool-gated)
+# ---------------------------------------------------------------------------
+
+def _mutate(seq, rng, rate):
+    out = list(seq)
+    for i in range(len(out)):
+        if rng.random() < rate:
+            out[i] = rng.choice([b for b in "ACGT" if b != out[i]])
+    return "".join(out)
+
+
+def _hap_synthetic(tmp_path, coverage=12, read_len=8_000):
+    """hap1/hap2 copies of one chromosome, identical over the first half and
+    1% divergent over the second, plus a contig of neither haplotype."""
+    rng = random.Random(11)
+    n = 300_000
+    hap1 = "".join(rng.choice("ACGT") for _ in range(n))
+    hap2 = hap1[: n // 2] + _mutate(hap1[n // 2:], rng, 0.01)
+    other = "".join(rng.choice("ACGT") for _ in range(120_000))
+    seqs = {"h1tg000001l": hap1, "h2tg000001l": hap2, "ctg_other": other}
+    asm = tmp_path / "asm.fa"
+    asm.write_text("".join(f">{c}\n{s}\n" for c, s in seqs.items()))
+    reads = []
+    for c, s in seqs.items():
+        for _ in range(coverage * len(s) // read_len):
+            st = rng.randrange(len(s) - read_len)
+            reads.append(s[st:st + read_len])
+    rng.shuffle(reads)
+    fq = tmp_path / "reads.fq"
+    fq.write_text("".join(f"@r{i}\n{r}\n+\n{'I' * len(r)}\n" for i, r in enumerate(reads)))
+    return asm, {c: len(s) for c, s in seqs.items()}, fq
+
+
+def _primaries(pysam, bam, contig, start=None, end=None):
+    with pysam.AlignmentFile(str(bam)) as f:
+        return [r for r in f.fetch(contig, start, end)
+                if not (r.is_secondary or r.is_supplementary or r.is_unmapped)]
+
+
+@_needs_tools
+def test_per_haplotype_alignment(tmp_path):
+    pysam = pytest.importorskip("pysam")
+    asm, lengths, fq = _hap_synthetic(tmp_path)
+    work = tmp_path / "depth"
+    stats = rd.calculate_depth_metrics(fq, asm, lengths, work, threads=4, keep_bam=True,
+                                       haplotype_alignment="auto")
+    # depth from the whole-assembly alignment: each read on one haplotype
+    assert 8 <= stats["h1tg000001l"].median_depth <= 16
+    combined = work / "aligned_reads.sorted.bam"
+    hap = rd.haplotype_alignment(work)
+    assert hap == work / rd.HAPLOTYPE_BAM
+    assert rd.evidence_alignment(fq, work) == hap
+    assert rd.alignment_assembly(hap) == str(asm.resolve())
+    with pysam.AlignmentFile(str(hap)) as f:
+        assert sorted(f.references) == sorted(lengths)
+    # the identical half: MAPQ 0 in the combined alignment, unique per haplotype
+    ident = (20_000, 130_000)
+    low = [r.mapping_quality for r in _primaries(pysam, combined, "h1tg000001l", *ident)]
+    assert sum(q < 20 for q in low) > 0.8 * len(low)
+    for c in ("h1tg000001l", "h2tg000001l"):
+        q = [r.mapping_quality for r in _primaries(pysam, hap, c, *ident)]
+        assert len(q) > 2 * len(low) * 0.6          # reads of both haplotypes
+        assert sum(x >= 20 for x in q) > 0.9 * len(q)
+    # every read once per haplotype; once on the contig of neither
+    names1 = Counter(r.query_name for r in _primaries(pysam, hap, "h1tg000001l"))
+    names2 = Counter(r.query_name for r in _primaries(pysam, hap, "h2tg000001l"))
+    other = Counter(r.query_name for r in _primaries(pysam, hap, "ctg_other"))
+    assert max(names1.values()) == max(names2.values()) == max(other.values()) == 1
+    assert not set(other) & set(names1)
+    # per-group scratch removed (mapper logs kept, as alignment.err)
+    assert not [p for p in work.glob("hap_*") if not p.name.endswith(".err")]
+
+    # cached: reused; removed with the alignment but its record kept, a rerun
+    # after the read tests does not realign
+    mtime = hap.stat().st_mtime_ns
+    rd.calculate_depth_metrics(fq, asm, lengths, work, threads=4, keep_bam=True,
+                               haplotype_alignment="auto")
+    assert hap.stat().st_mtime_ns == mtime
+    rd.mark_read_tests_done(work)
+    rd.remove_depth_alignment(work)
+    assert not hap.exists() and (work / rd.HAPLOTYPE_RECORD).exists()
+    rd.calculate_depth_metrics(fq, asm, lengths, work, threads=4, keep_bam=True,
+                               haplotype_alignment="auto")
+    assert not hap.exists()
+    # off: no per-haplotype alignment, its record removed
+    rd.calculate_depth_metrics(fq, asm, lengths, work, threads=4, keep_bam=True,
+                               haplotype_alignment="off")
+    assert not (work / rd.HAPLOTYPE_RECORD).exists()
+
+
+@_needs_tools
+def test_per_haplotype_alignment_from_aligned_bam(tmp_path):
+    pysam = pytest.importorskip("pysam")
+    asm, lengths, fq = _hap_synthetic(tmp_path, coverage=6)
+    first = tmp_path / "first"
+    rd.calculate_depth_metrics(fq, asm, lengths, first, threads=4, keep_bam=True)
+    aligned = first / "aligned_reads.sorted.bam"
+    work = tmp_path / "from_bam"
+    rd.calculate_depth_metrics(aligned, asm, lengths, work, threads=4, keep_bam=True,
+                               haplotype_alignment="on")
+    hap = rd.haplotype_alignment(work)
+    assert hap is not None
+    with pysam.AlignmentFile(str(aligned)) as f:
+        n_reads = len({r.query_name for r in f.fetch(until_eof=True)})
+    names = Counter(r.query_name for r in _primaries(pysam, hap, "h1tg000001l"))
+    names.update(r.query_name for r in _primaries(pysam, hap, "ctg_other"))
+    assert len(names) == n_reads and max(names.values()) == 1
+
+
+# ---------------------------------------------------------------------------
+# Heterozygosity on one haplotype
+# ---------------------------------------------------------------------------
+
+def _write_bam(pysam, path, contig_len, reads):
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"},
+              "SQ": [{"SN": "chr1", "LN": contig_len}]}
+    with pysam.AlignmentFile(str(path), "wb", header=header) as out:
+        for i, (seq, flag) in enumerate(reads):
+            a = pysam.AlignedSegment()
+            a.query_name = f"r{i}"
+            a.query_sequence = seq
+            a.flag = flag
+            a.reference_id = 0
+            a.reference_start = 0
+            a.cigartuples = [(0, len(seq))]
+            a.mapping_quality = 60
+            a.query_qualities = pysam.qualitystring_to_array("I" * len(seq))
+            out.write(a)
+    pysam.index(str(path))
+
+
+def test_heterozygosity_depth_scale(tmp_path):
+    pysam = pytest.importorskip("pysam")
+    from dnadis.analysis import heterozygosity as H
+    rng = random.Random(5)
+    ref = "".join(rng.choice("ACGT") for _ in range(1_000))
+    alt = ref[:300] + ("A" if ref[300] != "A" else "C") + ref[301:]
+    # 9 reads: callable at a single-copy depth of 10, not at twice that
+    reads = [(sq, f) for sq in (ref, alt) for f in (0, 0x10) for _ in range(2)] + [(ref, 0)]
+    bam = tmp_path / "r.bam"
+    _write_bam(pysam, bam, len(ref), reads)
+    bed = tmp_path / "depth.regions.bed.gz"
+    with gzip.open(bed, "wt") as fh:
+        fh.write("chr1\t0\t1000\t10\n")
+    est = H.estimate_heterozygosity(bam, bed, ["chr1"], 10.0)
+    assert (est.het_sites, est.callable_bp) == (1, 1_000)
+    est = H.estimate_heterozygosity(bam, bed, ["chr1"], 10.0, depth_scale=2.0)
+    assert est.callable_bp == 0
+    # the per-haplotype record is kept apart
+    rec = tmp_path / "heterozygosity.json"
+    H.estimate_heterozygosity_cached(bam, bed, ["chr1"], 10.0, rec)
+    assert H.cached_heterozygosity(rec) is not None
+    assert H.cached_heterozygosity(rec, haplotypes=True) is None
+    bed5 = tmp_path / "depth5.regions.bed.gz"
+    with gzip.open(bed5, "wt") as fh:
+        fh.write("chr1\t0\t1000\t5\n")
+    H.estimate_heterozygosity_cached(bam, bed5, ["chr1"], 5.0, rec, depth_scale=2.0,
+                                     haplotypes=True)
+    assert json.loads(rec.read_text())["haplotypes"] is True
+    assert H.cached_heterozygosity(rec, haplotypes=True).callable_bp == 1_000
+    assert H.cached_heterozygosity(rec) is None
+
+
+# ---------------------------------------------------------------------------
+# misjoin identify: alignments found in the results folder
+# ---------------------------------------------------------------------------
+
+def _results(tmp_path, name, asm, which):
+    from dnadis.misjoin import sisters as sis
+    d = tmp_path / name
+    work = d / f"{name}_classification" / "read_depth"
+    work.mkdir(parents=True)
+    for bam_name, record in which:
+        bam = work / bam_name
+        bam.write_bytes(b"x")
+        Path(str(bam) + ".bai").write_bytes(b"x")
+        if record == "depth":
+            (work / "alignment_metadata.json").write_text(
+                json.dumps({"assembly": str(asm.resolve())}))
+        elif record == "hap":
+            (work / rd.HAPLOTYPE_RECORD).write_text(
+                json.dumps({"settings": {"assembly": str(asm.resolve())}}))
+    return sis.AssemblyOutputs(name, d)
+
+
+def test_misjoin_finds_kept_alignments(tmp_path):
+    from dnadis.misjoin.identify import discover_read_alignments
+    asm = tmp_path / "a.fa"
+    asm.write_text(">x\nA\n")
+    other = tmp_path / "b.fa"
+    other.write_text(">x\nA\n")
+    both = _results(tmp_path, "both", asm, [("aligned_reads.sorted.bam", "depth"),
+                                             (rd.HAPLOTYPE_BAM, "hap")])
+    depth_only = _results(tmp_path, "depth_only", asm, [("aligned_reads.sorted.bam", "depth")])
+    none = _results(tmp_path, "none", asm, [])
+    targets = {"both": both, "depth_only": depth_only, "none": none}
+    got = discover_read_alignments(targets, {}, {})
+    assert got["both"].name == rd.HAPLOTYPE_BAM
+    assert got["depth_only"].name == "aligned_reads.sorted.bam"
+    assert "none" not in got
+    # an alignment recorded for another FASTA is not used; --bam wins
+    got = discover_read_alignments(targets, {"both": other, "depth_only": asm},
+                                   {"none": tmp_path / "given.bam"})
+    assert "both" not in got and "none" not in got
+    assert got["depth_only"].name == "aligned_reads.sorted.bam"
+
+
+def test_low_mapq_hint_names_haplotype_alignment(tmp_path, caplog):
+    pysam = pytest.importorskip("pysam")
+    from dnadis.misjoin.identify import _haplotypes_in_one_alignment
+    header = {"HD": {"VN": "1.6"}, "SQ": [{"SN": "h1tg000001l", "LN": 1000},
+                                          {"SN": "h2tg000001l", "LN": 1000}]}
+    combined = tmp_path / "aligned_reads.sorted.bam"
+    hap = tmp_path / rd.HAPLOTYPE_BAM
+    for p in (combined, hap):
+        with pysam.AlignmentFile(str(p), "wb", header=header):
+            pass
+    with pysam.AlignmentFile(str(combined)) as f:
+        assert _haplotypes_in_one_alignment(f)
+    with pysam.AlignmentFile(str(hap)) as f:
+        assert not _haplotypes_in_one_alignment(f)

@@ -187,6 +187,17 @@ def test_cli_pass_uses_aligned_bams_and_current_depth_alignments(tmp_path, monke
     cli._run_fusion_misjoin_check(args, results, assemblies, tmp_path, None, None)
     assert seen["bams"] == {"a": tmp_path / "aligned.bam"}
 
+    # A per-haplotype alignment of this run comes first, also over aligned
+    # reads; one on disk without this run's depth step is not used.
+    for n in ("a", "b", "d"):
+        hap = tmp_path / n / f"{n}_classification" / "read_depth" / rdepth.HAPLOTYPE_BAM
+        hap.touch()
+        Path(str(hap) + ".bai").touch()
+    args.keep_depth_bam = True
+    cli._run_fusion_misjoin_check(args, results, assemblies, tmp_path, None, None)
+    hap_bam = lambda n: depth_bam(n).with_name(rdepth.HAPLOTYPE_BAM)  # noqa: E731
+    assert seen["bams"] == {"a": hap_bam("a"), "b": hap_bam("b"), "c": depth_bam("c")}
+
 
 def test_two_break_fields_are_semicolon_lists():
     from dnadis.misjoin import reads as rd

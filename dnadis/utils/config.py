@@ -66,6 +66,8 @@ CONFIG_SCHEMA: Dict[str, Dict[str, str]] = {
         "depth_target_coverage": "depth_target_coverage",
         "depth_sampling": "depth_sampling",
         "keep_depth_bam": "keep_depth_bam",
+        "haplotype_alignment": "haplotype_alignment",
+        "haplotype_pattern": "haplotype_pattern",
     },
     "synteny": {
         "synteny_mode": "synteny_mode",

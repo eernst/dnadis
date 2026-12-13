@@ -6,7 +6,12 @@ in windows of the chromosome contigs at single-copy depth.  Where an assembly
 holds both haplotypes of a region, the reads split by haplotype between the two
 copies and neither copy shows heterozygous sites, so the estimate covers the
 single-copy part of the assembly: collapsed haplotypes, or every region of a
-haplotype-resolved assembly aligned with one haplotype's contigs only.  In an
+haplotype-resolved assembly aligned with one haplotype's contigs only.  For an
+assembly holding both haplotypes in one FASTA, the sites are counted on one
+haplotype's contigs in the per-haplotype alignment
+(``read_depth.ensure_haplotype_alignment``), where that haplotype gets the
+reads of both (``depth_scale`` 2), in windows at single-copy depth in the
+alignment to the whole assembly (both haplotypes assembled there).  In an
 allopolyploid with subgenomes assembled apart, it is heterozygosity within
 subgenomes.  Substitutions only: indels (mostly homopolymer length errors in
 long reads) are not counted.
@@ -167,13 +172,17 @@ def estimate_heterozygosity(
     baseline: float,
     target_bp: int = TARGET_BP,
     reference: Optional[Path] = None,
+    depth_scale: float = 1.0,
 ) -> Optional[HeterozygosityEstimate]:
     """Heterozygous sites per callable base in single-copy chromosome windows.
 
     *contigs* are the chromosome contigs (input names), *baseline* their
-    single-copy depth, *reference* the FASTA for a CRAM.  ``windows`` in the
-    result counts the stretches sampled.  Returns None when pysam is
-    missing, the alignment cannot be read, or no window qualifies.
+    single-copy depth in *regions_bed_gz* (which picks the windows),
+    *depth_scale* the depth in *bam_path* relative to it (2 for one
+    haplotype in a per-haplotype alignment), *reference* the FASTA for a
+    CRAM.  ``windows`` in the result counts the stretches sampled.  Returns
+    None when pysam is missing, the alignment cannot be read, or no window
+    qualifies.
     """
     try:
         import pysam
@@ -185,8 +194,9 @@ def estimate_heterozygosity(
     windows = single_copy_windows(regions_bed_gz, contigs, baseline)
     if not windows:
         return None
-    chosen = sample_blocks(windows, int(target_bp * min(1.0, TARGET_DEPTH / baseline)))
-    min_depth = max(MIN_DEPTH, 0.5 * baseline)
+    depth = baseline * depth_scale
+    chosen = sample_blocks(windows, int(target_bp * min(1.0, TARGET_DEPTH / depth)))
+    min_depth = max(MIN_DEPTH, 0.5 * depth)
     het = callable_bp = strand_biased = 0
     kwargs = {"reference_filename": str(reference)} if reference else {}
     try:
@@ -223,10 +233,12 @@ def estimate_heterozygosity(
     return HeterozygosityEstimate(het, callable_bp, len(chosen), strand_biased)
 
 
-def _cache_key(bam_path: Path, contigs: List[str], baseline: float) -> str:
+def _cache_key(bam_path: Path, contigs: List[str], baseline: float,
+               depth_scale: float = 1.0) -> str:
     st = bam_path.stat()
+    scale = "" if depth_scale == 1.0 else f"x{depth_scale:g}"
     return (f"{bam_path.resolve()}:{st.st_size}:{int(st.st_mtime)}|"
-            f"{','.join(sorted(contigs))}|{baseline:.3f}|{TARGET_BP},{TARGET_DEPTH},{BLOCK_BP}|"
+            f"{','.join(sorted(contigs))}|{baseline:.3f}{scale}|{TARGET_BP},{TARGET_DEPTH},{BLOCK_BP}|"
             f"{MIN_DEPTH},{MIN_MINOR_READS},{MIN_MINOR_FRAC}|{SINGLE_COPY_DEPTH}|"
             f"{MIN_MAPQ},{READ_FLAG_FILTER},{STRAND_MIN_P}|"
             f"v{RULES_VERSION}")
@@ -237,12 +249,23 @@ def _from_record(d: dict) -> HeterozygosityEstimate:
                                   d.get("strand_biased", 0))
 
 
-def cached_heterozygosity(cache_path: Path) -> Optional[HeterozygosityEstimate]:
+def cached_heterozygosity(cache_path: Path,
+                          haplotypes: bool = False) -> Optional[HeterozygosityEstimate]:
     """The estimate recorded by an earlier run (its alignment since removed),
-    if it was made under the current rules."""
+    if it was made under the current rules, from the per-haplotype alignment
+    when *haplotypes* (both haplotypes in one FASTA) and from the whole
+    assembly's otherwise."""
     import json
     try:
         d = json.loads(cache_path.read_text())
+        if bool(d.get("haplotypes", False)) != haplotypes:
+            if haplotypes:
+                logger.warning(
+                    f"No heterozygosity estimate: {cache_path} was made from reads aligned "
+                    f"to both haplotypes at once, and the read alignment is gone; to "
+                    f"recompute it from reads aligned to each haplotype, remove "
+                    f"{cache_path.with_name('read_tests.done')} so the next run aligns them")
+            return None
         if d.get("rules") != RULES_VERSION:
             logger.warning(
                 f"No heterozygosity estimate: {cache_path} was made under older site "
@@ -262,11 +285,15 @@ def estimate_heterozygosity_cached(
     baseline: float,
     cache_path: Path,
     reference: Optional[Path] = None,
+    depth_scale: float = 1.0,
+    haplotypes: bool = False,
 ) -> Optional[HeterozygosityEstimate]:
     """:func:`estimate_heterozygosity`, reused while alignment, contigs and
-    baseline are unchanged; the record outlives the alignment."""
+    baseline are unchanged; the record outlives the alignment.  *haplotypes*:
+    *bam_path* is the per-haplotype alignment (recorded for
+    :func:`cached_heterozygosity`)."""
     import json
-    key = _cache_key(bam_path, contigs, baseline)
+    key = _cache_key(bam_path, contigs, baseline, depth_scale)
     try:
         d = json.loads(cache_path.read_text())
         if d.get("key") == key:
@@ -274,10 +301,10 @@ def estimate_heterozygosity_cached(
     except (OSError, ValueError, KeyError, TypeError):
         pass
     est = estimate_heterozygosity(bam_path, regions_bed_gz, contigs, baseline,
-                                  reference=reference)
+                                  reference=reference, depth_scale=depth_scale)
     if est is not None:
         tmp = cache_path.with_name(cache_path.name + ".tmp")
-        tmp.write_text(json.dumps({"key": key, "rules": RULES_VERSION,
+        tmp.write_text(json.dumps({"key": key, "rules": RULES_VERSION, "haplotypes": haplotypes,
                                    "het_sites": est.het_sites, "callable_bp": est.callable_bp,
                                    "windows": est.windows,
                                    "strand_biased": est.strand_biased}))

@@ -87,7 +87,13 @@ def _identify_parser(sub) -> None:
                         ".hap1/.hap2/.p_ctg suffix) as sisters of each other")
     p.add_argument("--no-sisters", action="store_true", help="reference evidence only")
     p.add_argument("--bam", action="append", metavar="NAME=PATH",
-                   help="reads aligned to an assembly's input contigs (indexed BAM/CRAM)")
+                   help="reads aligned to an assembly's input contigs (indexed BAM/CRAM); "
+                        "without it, the alignment the dnadis run kept (--keep-depth-bam) "
+                        "in the assembly's results folder is used: the per-haplotype one "
+                        "when the run made one (both haplotypes in one FASTA), else the "
+                        "depth alignment")
+    p.add_argument("--no-bam-discovery", action="store_true",
+                   help="use reads only from --bam, not the alignments kept in the results folder")
     p.add_argument("--cram-reference", type=Path, default=None, help="reference FASTA for CRAM input")
     p.add_argument("-t", "--threads", type=int, default=8)
     p.add_argument("--jobs", type=int, default=1,
@@ -273,9 +279,12 @@ def run_identify(args) -> int:
         a, b = item.split("=", 1)
         derived.setdefault(a, set()).add(b)
         derived.setdefault(b, set()).add(a)
+    bams = _name_path_pairs(args.bam, "bam")
+    if not args.no_bam_discovery:
+        bams.update(idf.discover_read_alignments(targets, fastas, bams))
     inputs = idf.IdentifyInputs(
         targets=targets, sisters=sisters, fastas=fastas,
-        bams=_name_path_pairs(args.bam, "bam"), cram_reference=args.cram_reference,
+        bams=bams, cram_reference=args.cram_reference,
         derived=derived,
     )
     params = idf.IdentifyParams(
