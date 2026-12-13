@@ -13,12 +13,15 @@ Configuration files allow users to:
 The CONFIG_SCHEMA defines the mapping between TOML sections/keys
 and argparse argument names, ensuring proper validation and type conversion.
 
+One file serves every command; each reads the keys it takes and skips the
+others. ``--dump-config`` writes only the calling command's keys.
+
 Usage:
     # Generate template
-    ./dnadis.py --dump-config > config.toml
+    ./dnadis.py assess --dump-config > config.toml
 
     # Use config file (CLI args override config values)
-    ./dnadis.py --config config.toml -t 64
+    ./dnadis.py assess --config config.toml -t 64
 """
 from __future__ import annotations
 
