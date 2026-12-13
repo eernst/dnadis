@@ -20,7 +20,8 @@
 - **Orientation determination** for chromosome-assigned contigs
 - **Contig renaming** to reference-based names following the scheme `chr<ref>(_s<set>)?(_c<copy>)?(_p<piece>)?` for chromosome-scale contigs and `chr<ref>(_s<set>)?_f<frag>` for fragments — for example: `chr1A` (chromosome-scale, single copy), `chr1A_s1`/`chr1A_s2` (chromosome-scale, query subgenome sets 1 and 2), `chr1A_f1`/`chr1A_f2` (chromosome fragments by descending length), `chr1A_c1`/`chr1A_c2` (rare duplicate chromosome-scale copies), `chr1A_p1`/`chr1A_p2` (the two complete chromosomes of a fission), `chr1A_s2_f1` (fragment from set 2); non-chromosome contigs are named `contig_1`, `contig_2`, etc. by descending length (see [Contig Naming Scheme](#contig-naming-scheme))
 - **BUSCO completeness evaluation** (optional) via compleasm, reported separately for chromosome-length contigs and all other contigs
-- **Reference-guided scaffolding** (optional) producing chromosome-scale pseudomolecules with AGP output (uses RagTag if available, otherwise built-in scaffolder)
+- **Misjoin calls** (`dnadis assess`): contigs that join two reference chromosomes, or two copies of one, are tested against the other assemblies of the run and against reads; with `--break` they are split at the confirmed breaks
+- **Reference-guided scaffolding** (`dnadis scaffold`) producing chromosome-scale pseudomolecules with AGP output (uses RagTag if available, otherwise built-in scaffolder), on the broken contigs where the assessment made breaks
 - **Read depth analysis** (optional) with automated downsampling and caching
 - **Multi-assembly mode**: analyze multiple assemblies concurrently against a shared reference via `--fofn` (file-of-filenames TSV) or `--assembly-dir` (directory scan)
 - **Cross-assembly comparison reports**: interactive HTML tables (via gt) aggregating classification and BUSCO completeness results across all assemblies
@@ -104,7 +105,7 @@ No user configuration is required. The feature runs automatically whenever multi
 - [tidk](https://github.com/tolkit/telomeric-identifier) ≥ 0.5.0 - telomere calls (`tidk ends`) and finding the telomere repeat from the reference sequence ends; without it, a built-in caller with the same rules is used and `--telomere-motif` defaults to TTTAGGG
 - [centrifuger](https://github.com/mourisl/centrifuger) - cobiont detection
 - [taxonkit](https://github.com/shenwei356/taxonkit) + NCBI taxonomy database - taxonomic lineage for cobiont table (see below)
-- [RagTag](https://github.com/malonge/RagTag) - improved reference-guided scaffolding (for `--scaffold`; built-in scaffolder used as fallback)
+- [RagTag](https://github.com/malonge/RagTag) - improved reference-guided scaffolding (for `dnadis scaffold`; built-in scaffolder used as fallback)
 - [executorlib](https://github.com/pyiron/executorlib) + [pysqa](https://github.com/pyiron/pysqa) + [h5py](https://github.com/h5py/h5py) - distributed SLURM job submission (required for `--cluster`; pysqa and h5py are optional executorlib dependencies not pulled in by default)
 - [infernal](http://eddylab.org/infernal/) - structure-based rRNA annotation with Rfam covariance models (for rDNA consensus building; enabled by default, skip with `--skip-rdna-consensus`; bundled Rfam database)
 - [cd-hit](https://github.com/weizhongli/cdhit) - sequence clustering for rDNA consensus building (provides `cd-hit-est`; for rDNA consensus; enabled by default, skip with `--skip-rdna-consensus`; falls back to a BLAST-based representative when absent)
@@ -196,16 +197,31 @@ Latest tested conda package versions (CI):
 ## Quick Start
 
 ```bash
-./dnadis.py \
+./dnadis.py assess \
     -r reference.fasta \
     -q assembly.fasta \
     -o output/ \
     --ref-gff3 reference.gff3
 ```
 
+To scaffold the assessed assembly afterwards: `./dnadis.py scaffold output/` (see [Scaffolding options](#scaffolding-options)).
+
 ## Usage
 
+### Commands
+
+| Command | Description |
+|---------|-------------|
+| `dnadis assess` | Classify the contigs of one or more assemblies against a reference, then call misjoins (and with `--break` split the contigs at the confirmed ones). Takes every pipeline option below except the scaffolding ones (`--scaffold`, `--scaffold-gap-size`, `--scaffold-rdna-contigs`). Writes the run record `RESULTS/dnadis_run.json` |
+| `dnadis scaffold RESULTS` | Scaffold the assemblies of an `assess` results folder, in `RESULTS/scaffold/` (see [Scaffolding options](#scaffolding-options)) |
+| `dnadis misjoin identify` / `break` | Call misjoins in a results folder; split contigs at the calls (see [Finding and breaking misjoins](#finding-and-breaking-misjoins)) |
+| `dnadis cleanup RESULTS` | Remove bulky intermediates (see [Cleaning up after a run](#cleaning-up-after-a-run)) |
+
+Running `dnadis` without a subcommand (`./dnadis.py -r reference.fasta -q assembly.fasta -o output/`) still works with the same options, including `--scaffold`, and logs a deprecation warning: it will be removed. Use `dnadis assess` and `dnadis scaffold` instead. Examples below use `./dnadis.py assess`; `./dnadis.py assess --help` lists its options.
+
 ### Required arguments
+
+For `dnadis assess` (and the bare command); `dnadis scaffold` takes them from the run record.
 
 | Argument | Description |
 |----------|-------------|
@@ -222,7 +238,7 @@ Latest tested conda package versions (CI):
 |----------|-------------|
 | `--fofn` | Tab-separated file-of-filenames with column `path` and optional columns `name` and `reads`. The header row is optional — without a header, columns are read positionally as `path`, `name`, `reads`. One assembly per row. |
 | `--assembly-dir` | Directory to scan for FASTA files (`.fasta`, `.fa`, `.fna`, `.fasta.gz`, `.fa.gz`, `.fna.gz`). Assembly names are derived from filenames. |
-| `--skip-fusion-misjoin-check` | Skip the misjoin check of fusion calls against the other assemblies (see [Finding and breaking misjoins](#finding-and-breaking-misjoins)). |
+| `--skip-misjoin` | `dnadis assess` only: skip the misjoin calls, which include the verdicts for fusion calls in `rearrangements.tsv` (see [Finding and breaking misjoins](#finding-and-breaking-misjoins)). `--skip-fusion-misjoin-check` is the old name of this option in `assess`; in `dnadis scaffold` and the bare command it skips the fusion-only check against the other assemblies (`dnadis scaffold` also skips it after `assess --skip-misjoin`, which the run record carries). |
 | `--assembly-name` | Override the assembly name for the single-assembly (`-q`) case (default: derived from query filename stem). |
 
 `--fofn` and `--assembly-dir` are mutually exclusive and cannot be combined with `-q`. When ≥2 assemblies complete, cross-assembly comparison outputs (summary TSV, chromosome completeness TSV, and an interactive comparison HTML report) are written to the top-level output directory (see [Multi-assembly outputs](#multi-assembly-outputs)).
@@ -231,7 +247,7 @@ Latest tested conda package versions (CI):
 
 Contigs with few reference anchors, such as transposon-dense sequence that the reference lacks or has diverged from, may be assigned to the wrong chromosome or not at all. With `--sister-anchoring`, a second pass aligns them to the confidently assigned contigs of the other assemblies in the run ("sisters"), which vote for the chromosome. Assemblies whose assignments change are rerun with the sister assignments applied. Off by default.
 
-A call needs at least `--sister-min-votes` agreeing sisters making up `--sister-min-agree` of the votes, including the sister most similar to the contig. When the contig has reference evidence, the call must share a chromosome number with one of the chromosomes that evidence supports (the subgenome may differ); otherwise the reference result is kept and the conflict is reported. This keeps structural variants shared by the sisters, but absent from the assembly being placed, from moving its contigs. Sisters do not promote a contig that is a second copy of sequence in its own assembly's chromosome contigs: one that aligns over at least half its length to one of them (the `redundancy_*` columns) either at ≥ 99.9% identity, or at ≥ 98% with the contig and the matched region both at ≤ 0.75 of the chromosomal read depth (a haplotig; needs `--reads`). A sister call gives the chromosome but not the position on it, so with `--scaffold` sister-placed contigs are not joined to other contigs; each is written as its own sequence in `chrs.scaffolds`, oriented by the sisters.
+A call needs at least `--sister-min-votes` agreeing sisters making up `--sister-min-agree` of the votes, including the sister most similar to the contig. When the contig has reference evidence, the call must share a chromosome number with one of the chromosomes that evidence supports (the subgenome may differ); otherwise the reference result is kept and the conflict is reported. This keeps structural variants shared by the sisters, but absent from the assembly being placed, from moving its contigs. Sisters do not promote a contig that is a second copy of sequence in its own assembly's chromosome contigs: one that aligns over at least half its length to one of them (the `redundancy_*` columns) either at ≥ 99.9% identity, or at ≥ 98% with the contig and the matched region both at ≤ 0.75 of the chromosomal read depth (a haplotig; needs `--reads`). A sister call gives the chromosome but not the position on it, so when scaffolding (`dnadis scaffold`) sister-placed contigs are not joined to other contigs; each is written as its own sequence in `chrs.scaffolds`, oriented by the sisters.
 
 | Argument | Default | Description |
 |----------|---------|-------------|
@@ -258,7 +274,7 @@ Gap-compressed identity (minimap2 `de`) is used because accessions differ by ins
 | `--quiet` | Suppress INFO messages (only warnings and errors) | off |
 | `--log-file` | Write logs to file (in addition to stderr) | none |
 | `--config` | Load configuration from TOML file (CLI args override) | none |
-| `--dump-config` | Print TOML config template and exit | off |
+| `--dump-config` | Print TOML config template and exit (`dnadis assess --dump-config` and `dnadis scaffold --dump-config` print the keys of that command) | off |
 | `-C, --chr-like-minlen` | Min contig length for chromosome classification | 25% of smallest nuclear ref chromosome |
 | `--add-subgenome-suffix` | Suffix for non-polyploid references (e.g., 'A') | none |
 
@@ -284,7 +300,7 @@ Gap-compressed identity (minimap2 `de`) is used because accessions differ by ins
 | `--depth-fast-chaining` / `--no-depth-fast-chaining` | With `lrhq` reads, align with `-x lr:hqae --rmq=no -U50,200` (2–2.75× less mapping CPU in maize), or with `-x lr:hqae` unchanged | on |
 | `--depth-target-coverage` | Sample reads to this coverage of the assembly while streaming them to the mapper (0: all reads) | 0 |
 | `--depth-sampling` | `bernoulli` (each read with a fixed probability) or `head` (reads from the start of the file) | bernoulli |
-| `--keep-depth-bam` | Keep the read alignments after depth analysis (the per-haplotype one too) | off |
+| `--keep-depth-bam` / `--no-keep-depth-bam` | Keep the read alignments after depth analysis (the per-haplotype one too): the misjoin calls read them and `dnadis scaffold` reuses them | on in `assess` and `scaffold`; off in the bare command |
 | `--haplotype-alignment` | `auto`: for an assembly holding both haplotypes in one FASTA whose reads split between them (under half at MAPQ ≥ 20), also align the reads to each haplotype separately (read evidence for misjoin calls and heterozygosity); `on`: required; `off`: never | auto |
 | `--haplotype-pattern` | Regex on contig names whose one capture group is the haplotype | `^h(\d+)tg` (hifiasm) |
 
@@ -298,7 +314,7 @@ Read type to mapper settings:
 - `r9` → `-x map-ont` (ONT R9 reads, standard accuracy)
 - `sr` → `-x sr` (Illumina short reads)
 
-**Depth**: reads are aligned (`-a`), sorted, and mosdepth computes window depth (`read_depth/depth.regions.bed.gz`); the BAM is kept with `--keep-depth-bam` (read evidence for the fusion misjoin check). Depth from chaining-only mapping (PAF, no base-level alignment or sort) was benchmarked and not adopted: on a maize assembly it matched on chromosomes but was off by −20% to +50% (10th–90th percentile) on repeat-rich unplaced scaffolds.
+**Depth**: reads are aligned (`-a`), sorted, and mosdepth computes window depth (`read_depth/depth.regions.bed.gz`); the BAM is kept with `--keep-depth-bam` (read evidence for the misjoin calls). Depth from chaining-only mapping (PAF, no base-level alignment or sort) was benchmarked and not adopted: on a maize assembly it matched on chromosomes but was off by −20% to +50% (10th–90th percentile) on repeat-rich unplaced scaffolds.
 
 **Collapsed copies**: an assembler can treat two copies of a chromosome a percent or so apart (homeologs, or the haplotypes of a heterozygous lineage) as alleles and keep one of them in the primary contigs, which then carries the reads of both. Read depth shows it: `depth_ratio` divides each contig's median depth by single-copy depth, the lowest group of chromosome-scale contig depths (holding at least a quarter of their sequence; all chromosome contigs when none is chromosome-scale; sex chromosomes left out), so chromosomes assembled once stay at ~1× and collapsed ones are at ~2×. `collapsed_bp` gives each contig's sequence at ≥ 1.5× single-copy depth (10 kb bins), and a chromosome copy with at least half its length there is counted in `n_collapsed` (`chromosome_completeness.tsv`) and marked `+Nc` in the reports; the run log names the chromosomes with collapsed copies. `collapsed_bp` is computed from the mosdepth window file (`read_depth/depth.regions.bed.gz`) and stays empty without it, as does `n_collapsed`. Sequence at that depth without a collapsed copy (repeats, or stretches of every chromosome where two haplotypes are identical and both map to one) counts in `collapsed_bp` only. The haplotype assemblies (hifiasm `hap1`/`hap2`) of such a sample may hold the copies separately.
 
@@ -306,9 +322,9 @@ Read type to mapper settings:
 
 **Read sampling**: reads are read once and streamed to the mapper (BGZF with `bgzip -@`, other gzip with `igzip`/`pigz`/`gzip`, BAM/CRAM with `samtools fastq`); nothing is written to disk. With `--depth-target-coverage` (e.g. 20), only enough reads for that coverage of the assembly are mapped. `--depth-sampling bernoulli` (default) keeps each read with probability target bases ÷ estimated total bases (from the first 5,000 reads' bases per file byte times the file size; seeded, so reruns pick the same reads) and reads the whole file; decompression runs alongside the mapper and adds little wall time. `head` takes reads from the start of the file and stops reading there. It is only safe when file order is unrelated to anything that changes depth: a file joining several runs or plants is in run order, and on a merged maize ONT file the first reads put unplaced scaffolds at ~30% lower depth than the whole set. It is wrong for reads in genome order: a BAM/CRAM declaring `SO:coordinate` is sampled with `bernoulli` instead, and a head sample that covers under half of the contigs ≥ 1 Mb is redone with `bernoulli`. Sampling trades accuracy for time: at 15–25× a few `target_depth_ratio` values near 0.75 cross it compared with all reads. Depth columns reflect the sampled coverage; `depth_ratio` and `target_depth_ratio` are relative and do not depend on it. Pre-aligned BAM/CRAM files are used as they are. Default: 0 (all reads).
 
-**Both haplotypes in one FASTA**: reads aligned to an assembly that holds the contigs of both haplotypes (hifiasm `h1tg…`/`h2tg…` joined into one file) split between the two haplotypes, and where the haplotypes are nearly identical they align with MAPQ 0. Depth is right there (each read lands on one haplotype, so each is at single-copy depth), but the reads say nothing about joins (no read counts at MAPQ ≥ 20, so every misjoin read rule is silent) and they split by haplotype at heterozygous sites. When the contig names (`--haplotype-pattern`; the pattern's capture group is the haplotype) give two or more haplotypes, each with at least 10% of the bp, the depth step measures how the reads place: the share of primary alignments at MAPQ ≥ 20 among reads starting in five 10 kb windows on each of the 40 largest haplotype contigs (`read_depth/haplotype_split.json`). Names alone do not decide it: an assembly that kept one copy of each region (duplicates purged from both haplotypes) carries both haplotypes' names, but its reads place. When under half place at MAPQ ≥ 20, the depth step also aligns the reads to each haplotype's contigs separately, with the same mapper settings and the same sampled reads, and merges the alignments (`read_depth/aligned_reads.haplotypes.sorted.bam`: every contig, each read once per haplotype). Contigs that match no haplotype are aligned with each haplotype, and their reads kept from the first. Each haplotype is another pass over the reads (about three times the alignment time for two haplotypes). Depth, the copy classes and the copy read test stay on the alignment to the whole assembly, whose reads land on one copy; the misjoin read evidence (the fusion check, and `misjoin identify`, which finds the alignment in the results folder) and heterozygosity use the per-haplotype one. Heterozygosity is then counted on the haplotype with the most `chrom_assigned` bp, in windows at single-copy depth in the whole-assembly alignment (regions both haplotypes hold), where that haplotype gets the reads of both. Without the per-haplotype alignment (`--haplotype-alignment off`; under `auto`, reads that place, or MAPQ not measured: no alignment left from a run before the measure) such an assembly gets no heterozygosity estimate, with a warning: where both haplotypes are assembled, each haplotype's reads land on their own copy whatever their MAPQ, so the alignment to the whole assembly undercounts heterozygous sites. `--haplotype-alignment on` aligns per haplotype whatever the MAPQ. `--keep-depth-bam` keeps both alignments.
+**Both haplotypes in one FASTA**: reads aligned to an assembly that holds the contigs of both haplotypes (hifiasm `h1tg…`/`h2tg…` joined into one file) split between the two haplotypes, and where the haplotypes are nearly identical they align with MAPQ 0. Depth is right there (each read lands on one haplotype, so each is at single-copy depth), but the reads say nothing about joins (no read counts at MAPQ ≥ 20, so every misjoin read rule is silent) and they split by haplotype at heterozygous sites. When the contig names (`--haplotype-pattern`; the pattern's capture group is the haplotype) give two or more haplotypes, each with at least 10% of the bp, the depth step measures how the reads place: the share of primary alignments at MAPQ ≥ 20 among reads starting in five 10 kb windows on each of the 40 largest haplotype contigs (`read_depth/haplotype_split.json`). Names alone do not decide it: an assembly that kept one copy of each region (duplicates purged from both haplotypes) carries both haplotypes' names, but its reads place. When under half place at MAPQ ≥ 20, the depth step also aligns the reads to each haplotype's contigs separately, with the same mapper settings and the same sampled reads, and merges the alignments (`read_depth/aligned_reads.haplotypes.sorted.bam`: every contig, each read once per haplotype). Contigs that match no haplotype are aligned with each haplotype, and their reads kept from the first. Each haplotype is another pass over the reads (about three times the alignment time for two haplotypes). Depth, the copy classes and the copy read test stay on the alignment to the whole assembly, whose reads land on one copy; the misjoin read evidence (the calls of `assess`, and `misjoin identify`, which finds the alignment in the results folder) and heterozygosity use the per-haplotype one. Heterozygosity is then counted on the haplotype with the most `chrom_assigned` bp, in windows at single-copy depth in the whole-assembly alignment (regions both haplotypes hold), where that haplotype gets the reads of both. Without the per-haplotype alignment (`--haplotype-alignment off`; under `auto`, reads that place, or MAPQ not measured: no alignment left from a run before the measure) such an assembly gets no heterozygosity estimate, with a warning: where both haplotypes are assembled, each haplotype's reads land on their own copy whatever their MAPQ, so the alignment to the whole assembly undercounts heterozygous sites. `--haplotype-alignment on` aligns per haplotype whatever the MAPQ. `--keep-depth-bam` keeps both alignments.
 
-**Depth caching**: Alignment and depth results are cached and automatically reused on subsequent runs if inputs and depth settings match. Use `--keep-depth-bam` to retain the aligned BAM file after depth calculation (default: deleted, once the copy read test and the heterozygosity estimate have read it). Cached depth results are reused after the BAM is deleted, with the read test results cached beside them; a depth cache from a dnadis version without the read test, whose BAM was deleted, realigns the reads once.
+**Depth caching**: Alignment and depth results are cached and automatically reused on subsequent runs if inputs and depth settings match. `--keep-depth-bam` retains the aligned BAM file after depth calculation (default in `assess` and `scaffold`; the bare command deletes it, once the copy read test and the heterozygosity estimate have read it, unless the option is given). The cache record holds the assembly file's size and a digest of its first and last MiB (`assembly_fingerprint`), so an assembly file overwritten in place does not reuse an earlier alignment; records written before it serve on the assembly path alone. Cached depth results are reused after the BAM is deleted, with the read test results cached beside them; a depth cache from a dnadis version without the read test, whose BAM was deleted, realigns the reads once.
 
 ### Synteny mode selection
 
@@ -337,7 +353,7 @@ Read type to mapper settings:
 | `--compleasm-path` | Path to compleasm executable. If unset, auto-detects from a `compleasm` conda environment or `PATH`. | auto-detect |
 | `--skip-compleasm` | Skip compleasm even if `--compleasm-lineage` is specified | off |
 
-When `--compleasm-lineage` is set, phase 15 runs compleasm once on the full assembly and splits its results by classification: chromosome-length contigs (`chrom_assigned` and `chrom_unassigned`, at least `--chr-like-minlen`) and other contigs (everything else, chromosome fragments included: a haplotype-level copy of a chromosome region can pass as a fragment and would add to the chromosomes' duplicated BUSCOs). The BUSCO chromosome-length set is not the contig set of `chrs.fasta.gz` (which holds `chrom_assigned` and `chrom_fragment`, while `chrom_unassigned` goes to `unplaced.fasta.gz`), so compleasm or BUSCO run on that FASTA gives different numbers; the split tables are in each assembly's `compleasm_chrs/` and `compleasm_non_chrs/`. Results are included in the per-assembly unified HTML report and in the multi-assembly `comparison_summary.tsv`. Compleasm also runs once on the reference (cached in `reference/compleasm/`); its nuclear chromosomes are the baseline row of both reports' BUSCO tables (`reference/reference.compleasm_summary.tsv`, see [docs/output_formats.md](docs/output_formats.md#referencecompleasm_summarytsv)).
+When `--compleasm-lineage` is set, phase 15 runs compleasm once on the full assembly and splits its results by classification: chromosome-length contigs (`chrom_assigned` and `chrom_unassigned`, at least `--chr-like-minlen`) and other contigs (everything else, chromosome fragments included: a haplotype-level copy of a chromosome region can pass as a fragment and would add to the chromosomes' duplicated BUSCOs). The BUSCO chromosome-length set is not the contig set of `chrs.fasta.gz` (which holds `chrom_assigned` and `chrom_fragment`, while `chrom_unassigned` goes to `unplaced.fasta.gz`), so compleasm or BUSCO run on that FASTA gives different numbers; the split tables are in each assembly's `compleasm_chrs/` and `compleasm_non_chrs/`. Results are included in the per-assembly unified HTML report and in the multi-assembly `comparison_summary.tsv`. Compleasm also runs once on the reference (cached in `reference/compleasm/`); its nuclear chromosomes are the baseline row of both reports' BUSCO tables (`reference/reference.compleasm_summary.tsv`, see [docs/output_formats.md](docs/output_formats.md#referencecompleasm_summarytsv)). A cached compleasm result is reused only when `compleasm.inputs.json` in its folder matches the FASTA (size and a digest of its first and last MiB) and the lineage; a result without that record is reused when it is newer than the FASTA. Otherwise the folder is removed and compleasm reruns, since it reuses the intermediate files of an earlier run in its output folder.
 
 ### Phylogeny (species tree) options
 
@@ -357,13 +373,37 @@ A **phylogeny-only outgroup** is a distant taxon useful only for rooting (it div
 
 ### Scaffolding options
 
+Scaffolding is a command of its own. `dnadis scaffold RESULTS` reads the run record of a `dnadis assess` run (`RESULTS/dnadis_run.json`), runs the pipeline again with the recorded settings and scaffolding on, and writes to `RESULTS/scaffold/` (always; it has no `-o`). That folder has the layout of any results folder: `RESULTS/scaffold/<name>/<name>.chrs.scaffolds.fasta.gz` and `<name>.chrs.scaffolds.agp`, the class FASTAs, tables and reports of the scaffolded run. The assessment in `RESULTS/<name>/` is not changed.
+
+```bash
+./dnadis.py assess -r reference.fasta --fofn assemblies.tsv -o results/ --break
+./dnadis.py scaffold results/ -t 32
+```
+
 | Argument | Description | Default |
 |----------|-------------|---------|
-| `--scaffold` | Produce reference-guided scaffolded chromosome sequences (uses RagTag if available, otherwise built-in scaffolder) | off |
+| `RESULTS` | Results folder of `dnadis assess` (its `-o`) | required |
+| `--fasta NAME=PATH` | Scaffold this FASTA for assembly `NAME`, for example a FASTA split by hand (repeatable). Give its AGP to the input contigs with `--agp` | the broken FASTA, else the input FASTA |
+| `--agp NAME=PATH` | AGP of the `--fasta` FASTA of `NAME` to the assembly's input contigs (repeatable); lets the assessment's read alignments be carried over (below) | none |
+| `--no-breaks` | Scaffold the input FASTAs, not the broken ones | off |
 | `--scaffold-gap-size` | Number of Ns between contigs in scaffolded output | 100 |
 | `--scaffold-rdna-contigs` | Also scaffold rDNA contigs that passed the synteny gate for a reference chromosome (see note below) | off |
 
-When `--scaffold` is enabled, chromosome-assigned contigs are grouped by reference chromosome and ordered into pseudomolecules. The scaffolder handles haplotype-aware grouping for polyploid assemblies (e.g., contigs assigned to chr1A are scaffolded separately from chr1B). Each T2T contig that spans a full chromosome is its own scaffold (one AGP component, or several with fragments placed into its input gaps; see below), and the chromosome's other fragments are written on their own. Multi-contig chromosomes are ordered by reference position, either via RagTag (if installed) or the built-in scaffolder. A chromosome fragment that is a second copy of sequence in one of the assembly's chromosome contigs is not joined, and is written on its own in `chrs.scaffolds` (`scaffold_exclusion` = `own_assembly_copy`). It aligns over at least half its length to that contig (the `redundancy_*` columns) at ≥ 99.9% identity, or at ≥ 90% with the fragment and the matched region both at ≤ 0.75 of the chromosomal read depth (a haplotig; needs `--reads`) when that contig is assigned to the fragment's own reference chromosome. The reference-footprint check that demotes such fragments to `chrom_debris` misses them when the reference is divergent from both haplotypes, and RagTag would place them at a chromosome end with near-zero location confidence. Full-depth fragments matching at similar identity (homeologous regions of a polyploid) are still joined. A copy that overlaps a chromosome end and extends past it is not joined either: RagTag joins contigs end to end without merging the overlap, so joining it would duplicate the overlapping sequence. Half-depth single-copy loci that align to each other without being haplotypes, such as X/Y gametologs in the heterogametic sex when the reference has only one of them, also meet the haplotig rule; check `scaffold_exclusion` fragments on sex chromosomes.
+**Input FASTA.** Per assembly, `dnadis scaffold` scaffolds the FASTA given with `--fasta NAME=PATH`; else the broken FASTA in the assembly's results folder (`<name>.broken.fasta.gz`, written by `assess --break` or `misjoin break --results`), unless `--no-breaks`; else the input FASTA recorded by the assessment. The log names the FASTA chosen for each assembly.
+
+**Options.** `dnadis scaffold` takes no input options (`-r`, `-q`, `-o`, `--fofn`, `--assembly-dir`, `--reads`, `--ref-gff3`, `--assembly-name`): they come from the run record. Any other pipeline option can be given again, on the command line or in `--config`, and replaces the recorded value; the run logs a warning naming each option whose value differs from the assessment's, since the outputs are then not those of the assessed settings. Options that change how the run executes or what it adds rather than what it computes do not warn: `-t`, the `--cluster` options, `--skip-plot`, `--keep-depth-bam`, `--uncompressed-fasta`, `--no-self-contained-html`, the logging options, `--skip-fusion-misjoin-check` and the scaffolding options. Programs named in the record (`--miniprot`, `--compleasm-path`) are used as recorded, and the log names them when they are not the defaults. A record whose run did not complete (`status` `running` or `failed` in `dnadis_run.json`) is used with a warning, and every assembly in it is scaffolded.
+
+**Work carried over from the assessment.** Before the run, `dnadis scaffold` places the assessment's work in `RESULTS/scaffold/`, where each step's cache then decides by its own key whether the file still serves. Only files the scaffold folder lacks are placed, and files the assessment has rewritten since (newer in the assessment); the scaffold run's own files from an earlier run otherwise stay.
+
+- The `reference/` folder is copied.
+- For an assembly scaffolded from its input FASTA, the work folder `<name>_classification/` (except `scaffolding/`) and the caches `<name>.gc_content.tsv`, `<name>.gc_content.metadata.json`, `<name>.all_vs_ref.paf.gz` (with its `.args`) and `<name>.miniprot.paf.gz` are copied, and the read alignments (BAMs and their indexes) are hard-linked rather than copied. dnadis only ever replaces a BAM or its index, never rewrites one in place, so the link cannot change the assessment's copy.
+- For an assembly scaffolded from a broken FASTA, the kept depth alignment, and the per-haplotype alignment when its record matches, are lifted through the break AGP. An alignment inside one piece is renamed and shifted; one that crosses a cut, or lies in the N sequence trimmed from a piece end at a scaffold gap, is dropped, so depth dips by about one read length at each cut; `SA` tag entries are lifted or dropped the same way. The lifted alignment is `read_depth/aligned_reads.sorted.bam` with alignment records for the broken FASTA, and `read_depth/lifted_from.json` records the source alignment, the AGP and the broken FASTA, so a rerun reuses a matching lift. Only a break AGP can be lifted: each sequence is one `+` range of an input contig, as `misjoin break` writes it, the ranges lie within the aligned contigs, and the sequences and lengths are those of the broken FASTA. With another AGP, no `--agp` for a `--fasta` FASTA, or no kept alignment (`--no-keep-depth-bam`, or `cleanup` without `--keep-bams`), the reads are aligned again. Everything else for a broken assembly depends on contig names and boundaries and is recomputed; read alignment takes hours, the rest minutes.
+
+The misjoin check of fusion calls (see [Finding and breaking misjoins](#finding-and-breaking-misjoins)) still runs in `dnadis scaffold`, in multi-assembly runs; it takes the hifiasm run of a broken assembly from its input FASTA's path, since the broken FASTA's name has no hifiasm suffix.
+
+**Deprecated `--scaffold`.** The bare command's `--scaffold` still scaffolds in the same run, on the input contigs, with a deprecation warning; it will be removed along with the bare command.
+
+Scaffolding groups chromosome-assigned contigs by reference chromosome and orders them into pseudomolecules. The scaffolder handles haplotype-aware grouping for polyploid assemblies (e.g., contigs assigned to chr1A are scaffolded separately from chr1B). Each T2T contig that spans a full chromosome is its own scaffold (one AGP component, or several with fragments placed into its input gaps; see below), and the chromosome's other fragments are written on their own. Multi-contig chromosomes are ordered by reference position, either via RagTag (if installed) or the built-in scaffolder. A chromosome fragment that is a second copy of sequence in one of the assembly's chromosome contigs is not joined, and is written on its own in `chrs.scaffolds` (`scaffold_exclusion` = `own_assembly_copy`). It aligns over at least half its length to that contig (the `redundancy_*` columns) at ≥ 99.9% identity, or at ≥ 90% with the fragment and the matched region both at ≤ 0.75 of the chromosomal read depth (a haplotig; needs `--reads`) when that contig is assigned to the fragment's own reference chromosome. The reference-footprint check that demotes such fragments to `chrom_debris` misses them when the reference is divergent from both haplotypes, and RagTag would place them at a chromosome end with near-zero location confidence. Full-depth fragments matching at similar identity (homeologous regions of a polyploid) are still joined. A copy that overlaps a chromosome end and extends past it is not joined either: RagTag joins contigs end to end without merging the overlap, so joining it would duplicate the overlapping sequence. Half-depth single-copy loci that align to each other without being haplotypes, such as X/Y gametologs in the heterogametic sex when the reference has only one of them, also meet the haplotig rule; check `scaffold_exclusion` fragments on sex chromosomes.
 
 **Fragments placed out of reference order.** A contig's reference footprint here is the stretch of its group's reference chromosome between its two ends: the reference span of its first and last macro blocks along the contig (blocks of ≥20 kb where there are any; of blocks starting or ending at the same position, the longest), so a segment inside the contig that aligns elsewhere on the chromosome, or a short repeat-copy hit at its end, does not widen it. A chromosome fragment (`chrom_fragment`) that RagTag, or the built-in scaffolder when RagTag is not installed or fails, joins beside a contig is left out of the scaffold, and written on its own (`scaffold_exclusion` = `out_of_reference_order`), when the midpoint of its footprint lies within that neighbour's footprint and the neighbour's footprint is at least as wide. Such a fragment belongs to a stretch of the reference the neighbour already spans (a hole in it, or a second copy of part of it), so it cannot sit at the neighbour's end; RagTag places fragments that align to many scattered positions this way. A fragment that only extends past its neighbour's end is still joined. Of two overlapping fragment copies joined to each other, the narrower is left out (of two equally wide copies, the later one). Only components laid out next to each other are compared, and once a fragment is left out its two neighbours are compared in turn. A fragment is left out only beside a neighbour that stays: one that lies within a neighbour that is itself left out is compared with its next neighbour instead. The log gives both footprints for each fragment left out, and with RagTag its location confidence. RagTag's location confidence (`ragtag.scaffold.confidence.txt`) is not used to decide: it is the fraction of the span between a contig's outermost alignments that the alignments cover, so it falls with divergence from the reference, and most fragments RagTag places correctly score below 0.2. Fragments placed into input gaps (below) are part of their contig's sequence before RagTag runs, and are not tested. Only `chrom_fragment` contigs are tested: pieces of a chromosome copy split across contigs (`chrom_assigned` but not chromosome-scale, named `_f`) and rDNA contigs scaffolded with `--scaffold-rdna-contigs` keep their joins, and can be the neighbour a fragment is found within.
 
@@ -398,7 +438,7 @@ FASTA outputs are bgzip-compressed (`*.fasta.gz`; index with `samtools faidx` fo
 
 | File | Description |
 |------|-------------|
-| `*.chrs.fasta.gz` | Chromosome contigs (`chrom_assigned` + `chrom_fragment`), renamed and reoriented; always contig-level, with or without `--scaffold` |
+| `*.chrs.fasta.gz` | Chromosome contigs (`chrom_assigned` + `chrom_fragment`), renamed and reoriented; always contig-level, scaffolded or not |
 | `*.chrs.<sg>.fasta.gz` | Per-subgenome split of `chrs` (e.g. `chrs.A`, `chrs.B`). When all chromosome contigs belong to one subgenome, this is a symlink to `*.chrs.fasta.gz` |
 | `*.organelles.fasta.gz` | Organelle contigs (`organelle_complete` chrC/chrM and `organelle_partial` chrC_1…/chrM_1…) |
 | `*.rdna.fasta.gz` | rDNA-containing contigs |
@@ -410,11 +450,20 @@ FASTA outputs are bgzip-compressed (`*.fasta.gz`; index with `samtools faidx` fo
 | `*.extra_copies.fasta.gz` | Copies of chromosome regions at full depth, or at haplotype depth beside a full-depth region (`extra_copy`) |
 | `*.redundant.fasta.gz` | Copies of chromosome regions whose kind the evidence does not decide (`redundant`) |
 | `*.unplaced.fasta.gz` | Unique sequence with no chromosome placement (`unplaced`) and chromosome-length contigs without a reference assignment (`chrom_unassigned`) |
-| `*.chrs.scaffolds.fasta.gz` | Scaffolded chromosome pseudomolecules plus the chromosome contigs not joined into one (if `--scaffold`). A symlink to `*.chrs.fasta.gz` when scaffolding made no joins |
-| `*.chrs.scaffolds.<sg>.fasta.gz` | Per-subgenome split of the scaffolds (if `--scaffold`; symlinked like `chrs.<sg>`) |
-| `*.chrs.scaffolds.agp` | AGP 2.0 file describing scaffold structure (if `--scaffold`). A contig with fragments placed into its input gaps is one W line per piece |
+| `*.chrs.scaffolds.fasta.gz` | Scaffolded chromosome pseudomolecules plus the chromosome contigs not joined into one (`dnadis scaffold`, in `scaffold/<name>/`). A symlink to `*.chrs.fasta.gz` when scaffolding made no joins |
+| `*.chrs.scaffolds.<sg>.fasta.gz` | Per-subgenome split of the scaffolds (`dnadis scaffold`; symlinked like `chrs.<sg>`) |
+| `*.chrs.scaffolds.agp` | AGP 2.0 file describing scaffold structure (`dnadis scaffold`). A contig with fragments placed into its input gaps is one W line per piece |
 
 dnadis warns about FASTA/AGP files at the output prefix that the current run did not write (outputs from earlier runs with other settings or older file names); it does not delete them.
+
+### Run record, broken contigs and the scaffold folder
+
+| File | Description |
+|------|-------------|
+| `dnadis_run.json` | Run record of `dnadis assess`, in the results folder: what `dnadis scaffold` and `misjoin break --results` read to continue from an assessment (see [docs/output_formats.md](docs/output_formats.md#dnadis_runjson)). Written when the run starts (`status` `running`) and rewritten when it ends (`complete` or `failed`) |
+| `<name>/<name>.misjoins.tsv` | Misjoin calls of assembly `<name>`, written by `assess` (see [docs/output_formats.md](docs/output_formats.md#misjoinstsv)) |
+| `<name>/<name>.broken.fasta.gz`, `<name>/<name>.broken.agp` | With `assess --break` or `misjoin break --results`: the assembly's input contigs split at the accepted breaks, and the AGP from each piece to its input contig. Not a class FASTA: it holds every input contig (unbroken ones unchanged). An assembly without accepted breaks gets neither, and `assess --break` removes those of an earlier run |
+| `scaffold/` | Results folder of `dnadis scaffold`, with the layout of any results folder (`scaffold/reference/`, `scaffold/<name>/`, ...) |
 
 ### Cleaning up after a run
 
@@ -425,16 +474,29 @@ The per-assembly work directories (`{name}/{name}_classification/`) hold interme
 ./dnadis.py cleanup results/
 ```
 
-Read-alignment BAMs (present when the run used `--keep-depth-bam`) are removed unless `--keep-bams` is given. `--sister-anchors` also removes the sister-anchoring anchor/candidate FASTAs (a rerun with `--sister-anchoring` then redoes the sister alignments). `--legacy-outputs` removes outputs under pre-bgzip file names (`*.fasta`, `*.scaffolded.*`, `*.circular_elements.fasta`), but only where the current-name file exists.
+Read-alignment BAMs (kept by default in `assess` and `scaffold`, and with `--keep-depth-bam` in the bare command) are removed unless `--keep-bams` is given; `dnadis scaffold` reuses them, or lifts them through the break AGP for a broken assembly, whose reads are aligned again when they are gone: run `cleanup` after scaffolding, or give `--keep-bams`. `dnadis cleanup RESULTS` covers the assessment's work directories; the scaffold run's are in `RESULTS/scaffold/`, cleaned by `dnadis cleanup RESULTS/scaffold`. `--sister-anchors` also removes the sister-anchoring anchor/candidate FASTAs (a rerun with `--sister-anchoring` then redoes the sister alignments). `--legacy-outputs` removes outputs under pre-bgzip file names (`*.fasta`, `*.scaffolded.*`, `*.circular_elements.fasta`), but only where the current-name file exists.
 
 ### Finding and breaking misjoins
 
-dnadis assigns each contig to a reference chromosome but does not split contigs, so a contig that joins two chromosomes by mistake carries the join into `--scaffold`. `misjoin identify` lists the places where a contig switches from one reference chromosome to another, or from one copy of a chromosome to another, and calls each one from the other assemblies in the results folder (sisters) and, optionally, reads; `misjoin break` splits contigs at the calls you accept.
+dnadis assigns each contig to a reference chromosome but does not split contigs when it classifies them, so a contig that joins two chromosomes by mistake carries the join into the scaffolds. `misjoin identify` lists the places where a contig switches from one reference chromosome to another, or from one copy of a chromosome to another, and calls each one from the other assemblies in the results folder (sisters) and, optionally, reads; `misjoin break` splits contigs at the calls accepted. `dnadis assess` runs the calls itself and, with `--break`, the split.
 
 ```bash
+# Assess, call misjoins, and split the contigs at the breaks that reads confirm
+./dnadis.py assess -r reference.fasta --fofn assemblies.tsv -o results/ --break
+
+# Split an assembly of that run at its breaks, after reviewing the calls
+./dnadis.py misjoin break --results results/ -a asm1 --min-confidence medium
+
+# Call misjoins in an existing results folder, or with other inputs
 ./dnadis.py misjoin identify results/ -a asm1 --fofn assemblies.tsv -t 16 --jobs 4
 ./dnadis.py misjoin break asm1.fasta.gz results/asm1/asm1.misjoins.tsv -o asm1.broken.fasta.gz
 ```
+
+**In `dnadis assess`.** After the per-assembly pipeline (and the sister-anchoring pass), `assess` runs `misjoin identify` on every contig of every assembly. The sisters of an assembly are the other assemblies of the run and those of any `--misjoin-sister-results` folders, less the assemblies named by `--misjoin-exclude-sister`; `--misjoin-derived` and `--misjoin-same-run-sisters` are `--derived` and `--same-run-sisters` of `misjoin identify` (below). Reads are used where an indexed alignment to the input contigs exists: the per-haplotype alignment of an assembly holding both haplotypes (see [Read depth analysis](#read-depth-analysis)), reads given as an aligned BAM, or the depth alignment kept with `--keep-depth-bam`, which is on in `assess`; the depth step's alignments only when this run's depth step made or validated them (not with `--skip-depth`, since a BAM on disk may then be from an earlier run). Each assembly's calls go to `<name>/<name>.misjoins.tsv`, and the same calls fill the `misjoin_*` columns of the fusion rows of `rearrangements.tsv` (see *Fusion calls* below). A single-assembly run calls misjoins too, with its reads and with any `--misjoin-sister-results` folders as sisters. `--skip-misjoin` skips the step (`--skip-fusion-misjoin-check` is its old name). If the calls fail, the error is logged and the `misjoin_*` columns stay empty.
+
+Every `misjoin identify` parameter is an `assess` option with a `--misjoin-` prefix (`--misjoin-min-identity`, `--misjoin-flank`, `--misjoin-min-spanning`, ...); the names in this section are those of `misjoin identify`. The telomere repeat unit is the one the run used for the reference, so `assess` has no `--misjoin-telomere-motif`.
+
+**Breaking in `dnadis assess`.** With `--break`, `assess` splits each assembly's input contigs at the `break` rows of its calls with confidence `--break-min-confidence` or higher (`high`, `medium`, `low` or `any`; default `high`), into `<name>/<name>.broken.fasta.gz` and an AGP to the input coordinates, `<name>/<name>.broken.agp`. A break that rests on sister assemblies alone is `medium` at most (see *Breaks without read confirmation* below), so without reads the default applies none: give `--break-min-confidence medium` to apply them. An assembly without accepted breaks, or one that failed in the run, gets no broken files, and those of an earlier run are removed. `dnadis scaffold` scaffolds the broken FASTA where there is one (see [Scaffolding options](#scaffolding-options)). To choose the rows by hand, run `assess` without `--break`, edit a copy of `<name>.misjoins.tsv` and give it to `misjoin break --results RESULTS -a NAME --tsv EDITED.tsv`.
 
 **Junctions.** The contig's macro blocks are grouped into runs on one reference chromosome. Runs with less than `--min-side-bp` (50 kb) aligned are dropped, smallest first (repeat copies and small segments the reference places elsewhere), and the boundary between two remaining runs on different chromosomes is a junction. A side whose run covers less reference than half its contig span or half its aligned bp usually holds copies of a short reference repeat (a satellite or transposon array) piled onto one locus, which the rearrangement calls leave out by the same rule. Such junctions are flagged `piled_side`, and a `break` becomes `review` (reads can still confirm it; at a scaffold gap the gap rule below applies instead): the reference does not place that chromosome there, but the junction is kept, since a misjoin can sit at the array's edge (a scaffold gap joining it to the rest of the chromosome), and a region the reference holds collapsed fails the same test (`--no-ref-span-gate` turns the flag off). Only blocks on nuclear chromosomes count (`kind` `nuclear` in `reference/reference.ref_lengths.tsv`; runs older than that column drop only organelle blocks): blocks on unplaced scaffolds (e.g. knob or centromere arrays) or organelles neither split a run nor make a junction. From the reference alone, the break lies between the last block of one run and the first block of the next, and the reference cannot tell a misjoin from a structural variant, or from a segment that sits on another chromosome in the reference's lineage.
 
@@ -472,9 +534,9 @@ The expected number of crossing reads comes from up to `--power-windows` (20) co
 
 **Scaffold gaps.** At a scaffold gap (flag `scaffold_gap`) a `break` becomes `review` (`low`): the scaffolder made the join, and reads do not test a gap. `--break-scaffold-gaps` breaks them, at the gap, with the sisters' confidence but `medium` at most, since reads do not test them.
 
-**Fusion calls.** In multi-assembly runs, the pipeline runs this check by itself on every contig with a `fusion` call (two nuclear chromosomes end to end; see `rearrangements.tsv` in `docs/output_formats.md`), after all assemblies (and the sister-anchoring pass) finish, with every other assembly as a sister. Reads are used when an indexed alignment to the input contigs exists: the per-haplotype alignment of an assembly holding both haplotypes (see [Read depth analysis](#read-depth-analysis)), reads given as an aligned BAM, or the depth alignment kept with `--keep-depth-bam`; the depth step's alignments only when this run's depth step made or validated them (not with `--skip-depth`, since a BAM on disk may then be from an earlier run). A sister whose alignment fails is left out (all of them: the columns stay empty), and a read alignment whose contig lengths differ from the input's is not used. The verdict for the junction between the two chromosomes goes into the `misjoin_*` columns of that fusion row: `sister_supported` means another assembly carries the same fusion; `misjoin` means sisters contradict it. The check uses the same rules and defaults as `misjoin identify` and keeps its alignments under `misjoin_work/`, reused by its own reruns (alignment files are named by the set of junction regions, so a `misjoin identify` run on all contigs makes its own). Skip it with `--skip-fusion-misjoin-check`; single-assembly runs leave the columns empty.
+**Fusion calls.** A `fusion` row of `rearrangements.tsv` (two nuclear chromosomes end to end; see `rearrangements.tsv` in `docs/output_formats.md`) gets the verdict for the junction between its two chromosomes in its `misjoin_*` columns: `sister_supported` means another assembly carries the same fusion; `misjoin` means sisters contradict it. In `dnadis assess` the verdicts come from the calls on every contig (above). The bare command and `dnadis scaffold` run only this check, in multi-assembly runs, on every contig with a `fusion` call and the contigs of their partner junctions, after all assemblies (and the sister-anchoring pass) finish, with every other assembly as a sister and the reads described above; single-assembly runs leave the columns empty, and `--skip-fusion-misjoin-check` (in `dnadis scaffold`, also an assessment run with `--skip-misjoin`) skips the check. A sister whose alignment fails is left out (all of them: the columns stay empty), and a read alignment whose contig lengths differ from the input's is not used. The check uses the same rules as `misjoin identify`, with its defaults in the bare command and the assessment's `--misjoin-*` settings in `dnadis scaffold`, and keeps its alignments under `misjoin_work/`, reused by its own reruns (alignment files are named by the set of junction regions, so a `misjoin identify` run on all contigs makes its own).
 
-The output is `<assembly>.misjoins.tsv` in each assembly's folder (columns in `docs/output_formats.md`); alignments are cached under `RESULTS_DIR/misjoin_work/` (removed by `cleanup`). Without `--fasta`/`--fofn`, contig sequences are read from the class FASTAs. `misjoin break` cuts every contig at the `break_pos` of its rows with `action` `break` and confidence `high` (`--min-confidence medium` adds breaks that rest on sister assemblies alone; `--actions break,review` or `all` and `--min-confidence any` to include others; filter the TSV to choose rows), names the pieces `<contig>_b1`, `_b2`, … in contig order, writes other contigs unchanged and writes an AGP mapping each output sequence to its input coordinates.
+The output is `<assembly>.misjoins.tsv` in each assembly's folder (columns in `docs/output_formats.md`); alignments are cached under `RESULTS_DIR/misjoin_work/` (removed by `cleanup`). `misjoin identify` reads contig sequences from the class FASTAs unless `--fasta`/`--fofn` give the input FASTAs. `misjoin break` cuts every contig at the `break_pos` of its rows with `action` `break` and confidence `high` (`--min-confidence medium` adds breaks that rest on sister assemblies alone; `--actions break,review` or `all` and `--min-confidence any` to include others; filter the TSV to choose rows), names the pieces `<contig>_b1`, `_b2`, … in contig order, writes other contigs unchanged and writes an AGP mapping each output sequence to its input coordinates. Given `FASTA TSV -o OUT`, it writes `OUT` and an AGP beside it. Given `--results RESULTS -a NAME`, the input FASTA comes from the run record (`dnadis_run.json`), the rows from `<name>/<name>.misjoins.tsv` (or `--tsv EDITED.tsv`), and the outputs are `<name>.broken.fasta.gz` and `<name>.broken.agp` in the assembly's folder, where `dnadis scaffold` finds them; this form takes no FASTA, TSV, `-o` or `--agp`. With no rows to apply it writes nothing and removes the broken FASTA and AGP of an earlier run, so that `dnadis scaffold` uses the input FASTA.
 
 ### Summary tables
 
@@ -565,9 +627,11 @@ Reference preparation runs first: read reference genome, compute GC statistics, 
 | 13 | **Rearrangement detection** — identify contigs with evidence from multiple reference chromosomes (protein mode: events of several genes; translocations and fusions with a homeolog partner `low`), and fissions: one reference chromosome held by complete chromosomes with telomeres at both ends |
 | 14 | **rDNA consensus building** — build species-specific 45S rDNA consensus and annotate rRNA sub-features (skip with `--skip-rdna-consensus`) |
 | 15 | **BUSCO completeness evaluation** — compleasm run once on the full assembly, reported for chromosome-length and other contigs (optional, requires `--compleasm-lineage`; skip with `--skip-compleasm`) |
-| 16 | **Reference-guided scaffolding** — order and orient contigs into chromosome-scale pseudomolecules with AGP output (optional, `--scaffold`) |
+| 16 | **Reference-guided scaffolding** — order and orient contigs into chromosome-scale pseudomolecules with AGP output (optional: `dnadis scaffold`; not run by `dnadis assess`) |
 | 17 | **Write FASTA outputs** — classified FASTA files (chromosomes, organelles, rDNA, etc.) |
 | 18 | **Write summary TSV** — per-contig classification table, evidence summaries, and visualizations |
+
+`dnadis assess` follows the phases with the misjoin calls, once every assembly (and the sister-anchoring pass) has finished, and with `--break` the split of the contigs (see [Finding and breaking misjoins](#finding-and-breaking-misjoins)). It writes the run record `dnadis_run.json` when it starts and again when it ends.
 
 ## rDNA Consensus and Annotation
 
@@ -753,6 +817,8 @@ Reference coverage is the merged BLAST subject intervals over the reference leng
 | `--cobiont-min-score` | 1000 | Min centrifuger score (~1kb matching sequence with k=31) |
 | `--cobiont-min-coverage` | 0.50 | Min query coverage (low coverage may indicate conserved genes rather than a true cobiont) |
 
+Cached centrifuger results (`centrifuger_results.tsv`) are reused only when `centrifuger_results.tsv.inputs` records the SHA-1 of the screened FASTA and the index prefix now in use; results without that record are reused when they name exactly the contigs screened now.
+
 ### Copies and debris detection
 
 | Parameter | Default | Description |
@@ -771,23 +837,27 @@ Reference coverage is the merged BLAST subject intervals over the reference leng
 ### Generating a config template
 
 ```bash
-./dnadis.py --dump-config > my_config.toml
+./dnadis.py assess --dump-config > my_config.toml
 ```
 
-This creates a complete configuration file with all parameters and their current default values. Edit this file to customize your analysis.
+This creates a complete configuration file with all parameters of `dnadis assess` and their current default values. Edit this file to customize your analysis. `dnadis scaffold --dump-config` prints the keys of `scaffold`, which has no input keys.
 
 ### Using a config file
 
 ```bash
-./dnadis.py --config my_config.toml
+./dnadis.py assess --config my_config.toml
 ```
 
 **Important:** Command-line arguments override config file values. This allows you to have a base configuration but adjust specific parameters via CLI:
 
 ```bash
 # Use config but override threads
-./dnadis.py --config my_config.toml -t 64
+./dnadis.py assess --config my_config.toml -t 64
 ```
+
+One config file serves every command: a key that a command does not take is skipped. `dnadis scaffold` skips the input keys (`ref`, `query`, `output_dir`, `reads`, ...), which come from the run record, and the `[misjoin]` keys (its fusion check uses the default parameters), and applies its other keys like command-line options: they replace the recorded settings, with a warning for each that differs (see [Scaffolding options](#scaffolding-options)). A section or key that dnadis does not read, including a misspelled one, logs a warning and is ignored.
+
+The `[misjoin]` section holds the options of the misjoin step of `dnadis assess`: `skip_misjoin`, `break`, `break_min_confidence`, `sister_results`, `exclude_sister`, `derived`, `same_run_sisters`, and every `misjoin identify` parameter under its option name without the `--misjoin-` prefix, with underscores (`min_identity`, `flank`, `min_spanning`, ...). `ref_span_gate` and `read_partners` take true or false (the options are `--misjoin-no-ref-span-gate` and `--misjoin-no-read-partners`).
 
 ### Example config file
 
@@ -810,12 +880,18 @@ chr_like_minlen = 1000000
 reads = "/path/to/reads.fastq.gz"
 reads_type = "lrhq"
 depth_target_coverage = 20.0
-keep_depth_bam = false
+keep_depth_bam = true
 
 # Reference Inputs For Classification
 [reference_inputs]
 centrifuger_idx = "/path/to/centrifuger/nt"
 rdna_ref = "default"
+
+# Misjoin calls (dnadis assess)
+[misjoin]
+break = true
+break_min_confidence = "medium"
+sister_results = ["/path/to/other_results"]
 
 # Thresholds can be customized per section
 [thresholds_chromosome]
@@ -828,7 +904,7 @@ assign_min_ratio = 1.25
 ### Basic chromosome assignment (protein mode)
 
 ```bash
-./dnadis.py \
+./dnadis.py assess \
     -r TAIR10.fasta \
     -q my_assembly.fasta \
     -o results/ \
@@ -843,7 +919,7 @@ assign_min_ratio = 1.25
 Use nucleotide mode when you want to detect chromosome-scale structural features like fusions, translocations, or homeologous exchanges. Nucleotide mode is the default and uses whole-genome nucleotide alignment; it is suitable for both within-species and cross-species comparisons.
 
 ```bash
-./dnadis.py \
+./dnadis.py assess \
     -r reference.fasta \
     -q assembly.fasta \
     -o results/ \
@@ -856,7 +932,7 @@ Note: Nucleotide mode does not require `--ref-gff3`, but if provided, gene count
 ### Polyploid genome with cobiont screening
 
 ```bash
-./dnadis.py \
+./dnadis.py assess \
     -r wheat_ref.fasta \
     -q wheat_assembly.fasta \
     -o results/ \
@@ -870,7 +946,7 @@ Note: Nucleotide mode does not require `--ref-gff3`, but if provided, gene count
 ### Non-polyploid with subgenome suffix
 
 ```bash
-./dnadis.py \
+./dnadis.py assess \
     -r rice_ref.fasta \
     -q rice_assembly.fasta \
     -o results/ \
@@ -879,24 +955,38 @@ Note: Nucleotide mode does not require `--ref-gff3`, but if provided, gene count
 
 ```
 
-### With reference-guided scaffolding
+### Assess, review misjoins, scaffold
+
+`dnadis assess` classifies the contigs and calls misjoins; `dnadis scaffold` then scaffolds the assessed assemblies in `results/scaffold/`.
 
 ```bash
-./dnadis.py \
+# 1. Classify, and call misjoins from the other assemblies and the reads
+#    (assemblies.tsv: path <tab> name <tab> reads)
+./dnadis.py assess \
     -r reference.fasta \
-    -q assembly.fasta \
-    -o results/ \
     --ref-gff3 reference.gff3 \
-    --scaffold \
+    --fofn assemblies.tsv \
+    -o results/ \
     -t 32
+
+# 2. Review results/asm1/asm1.misjoins.tsv (with Hi-C contact maps where
+#    available; dnadis does not read Hi-C). To split at the breaks that rest on
+#    sister assemblies alone as well as those reads confirm:
+./dnadis.py misjoin break --results results/ -a asm1 --min-confidence medium
+
+# 3. Scaffold, on asm1's broken contigs (where step 2 made breaks) and the
+#    other assemblies' input contigs
+./dnadis.py scaffold results/ -t 32
 ```
 
-This produces `*.chrs.scaffolds.fasta.gz` (chromosome pseudomolecules, plus chromosome contigs not joined into one) and `*.chrs.scaffolds.agp` (AGP 2.0 describing scaffold structure); `*.chrs.fasta.gz` keeps the contig-level chromosomes. If RagTag is installed, it is used for ordering; otherwise, the built-in scaffolder orders contigs by reference position.
+To break at the `high`-confidence breaks in the assessment run instead, add `--break` to step 1 (`--break-min-confidence medium` for the `medium` ones too); `misjoin break --results` then is not needed. To edit the calls first, give the edited copy of `asm1.misjoins.tsv` to `misjoin break --results results/ -a asm1 --tsv asm1.edited.misjoins.tsv`.
+
+Step 3 produces `results/scaffold/<name>/<name>.chrs.scaffolds.fasta.gz` (chromosome pseudomolecules, plus chromosome contigs not joined into one) and `<name>.chrs.scaffolds.agp` (AGP 2.0 describing scaffold structure); `*.chrs.fasta.gz` keeps the contig-level chromosomes. If RagTag is installed, it is used for ordering; otherwise, the built-in scaffolder orders contigs by reference position. The scaffold run reuses the assessment's reference work, caches and read alignments (see [Scaffolding options](#scaffolding-options)).
 
 ### With read depth analysis (HiFi reads)
 
 ```bash
-./dnadis.py \
+./dnadis.py assess \
     -r reference.fasta \
     -q assembly.fasta \
     -o results/ \
@@ -909,7 +999,7 @@ This produces `*.chrs.scaffolds.fasta.gz` (chromosome pseudomolecules, plus chro
 ### With pre-aligned BAM for depth analysis
 
 ```bash
-./dnadis.py \
+./dnadis.py assess \
     -r reference.fasta \
     -q assembly.fasta \
     -o results/ \
@@ -922,12 +1012,12 @@ This produces `*.chrs.scaffolds.fasta.gz` (chromosome pseudomolecules, plus chro
 
 ```bash
 # Generate config template
-./dnadis.py --dump-config > wheat_config.toml
+./dnadis.py assess --dump-config > wheat_config.toml
 
 # Edit wheat_config.toml to set paths and parameters
 
 # Run with config and verbose logging
-./dnadis.py \
+./dnadis.py assess \
     --config wheat_config.toml \
     --verbose \
     --log-file wheat_analysis.log
@@ -936,7 +1026,7 @@ This produces `*.chrs.scaffolds.fasta.gz` (chromosome pseudomolecules, plus chro
 ### With downsampled reads for faster depth analysis
 
 ```bash
-./dnadis.py \
+./dnadis.py assess \
     -r reference.fasta \
     -q assembly.fasta \
     -o results/ \
@@ -944,14 +1034,13 @@ This produces `*.chrs.scaffolds.fasta.gz` (chromosome pseudomolecules, plus chro
     --reads hifi_reads.fastq.gz \
     --reads-type lrhq \
     --depth-target-coverage 20 \
-    --keep-depth-bam \
     -t 32
 ```
 
 ### With BUSCO completeness evaluation
 
 ```bash
-./dnadis.py \
+./dnadis.py assess \
     -r reference.fasta \
     -q assembly.fasta \
     -o results/ \
@@ -967,7 +1056,7 @@ Analyze multiple assemblies against a shared reference. The TSV file has columns
 
 ```bash
 # assemblies.tsv: path <tab> name [<tab> reads]
-./dnadis.py \
+./dnadis.py assess \
     -r reference.fasta \
     --ref-gff3 reference.gff3 \
     --fofn assemblies.tsv \
@@ -976,12 +1065,12 @@ Analyze multiple assemblies against a shared reference. The TSV file has columns
     -t 32
 ```
 
-Cross-assembly outputs (`comparison_summary.tsv`, `comparison_chromosome_completeness.tsv`, `comparison.comparison_report.html`) are written to `multi_output/` once all assemblies complete.
+Cross-assembly outputs (`comparison_summary.tsv`, `comparison_chromosome_completeness.tsv`, `comparison.comparison_report.html`) are written to `multi_output/` once all assemblies complete. `assess` also calls misjoins on every contig of every assembly, with the other assemblies as sisters, once they are complete (`multi_output/<name>/<name>.misjoins.tsv`).
 
 ### Multi-assembly mode with SLURM cluster
 
 ```bash
-./dnadis.py \
+./dnadis.py assess \
     -r reference.fasta \
     --ref-gff3 reference.gff3 \
     --fofn assemblies.tsv \

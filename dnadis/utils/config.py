@@ -451,16 +451,17 @@ def dump_config_template(args: argparse.Namespace) -> str:
         return f'"{val}"'
 
     for section, keys in CONFIG_SCHEMA.items():
+        present = [(k, d) for k, d in keys.items() if hasattr(args, d)]
+        if not present:     # a section the command does not read
+            continue
         section_title = section.replace("_", " ").title()
         lines.append(f"# {section_title}")
         lines.append(f"[{section}]")
 
-        for toml_key, argparse_dest in keys.items():
-            if hasattr(args, argparse_dest):
-                value = getattr(args, argparse_dest)
-                formatted = format_value(value)
-                # Use underscores in TOML keys to match schema
-                lines.append(f"{toml_key} = {formatted}")
+        for toml_key, argparse_dest in present:
+            formatted = format_value(getattr(args, argparse_dest))
+            # Use underscores in TOML keys to match schema
+            lines.append(f"{toml_key} = {formatted}")
 
         lines.append("")
 
