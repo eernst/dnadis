@@ -454,12 +454,21 @@ differences become bubbles, and merging keeps one allele at each:
   passes. Read depth would have made that allele optional.
   `homogenize()` now takes branches that are paths. From each node with
   two or more successors, `_branch_paths()` follows paths of up to 4k
-  spelled bp (at most 64 per successor). `_first_rejoin()` picks the
-  shortest pair that ends at the same node (which may be the start node, on
-  a one-unitig circle) with no unitig in common. The pair then passes the
-  same length and identity tests as before, on the spelled sequences. Inner
-  unitigs may be shared with other paths, such as the repeat unitig here. A
-  branch's input copies are those of its least-covered unitig. Simple
+  spelled bp (at most 64 per successor). `_rejoin_pairs()` lists the pairs
+  that end at the same node w with no unitig in common, shortest first. w
+  may be the start node, on a one-unitig circle. Each pair is tried in turn
+  until one is merged. A pair must pass three checks before the length and
+  identity tests, which are run on the spelled sequences:
+  * Each path must end in a unitig whose only successor is w. A spelled
+    path ends with k-1 bp that all successors of its last unitig share, so
+    otherwise the replacement would also rewrite places where that unitig
+    leads elsewhere.
+  * Both spelled sequences must occur in an input. A walk through a repeat
+    unitig can join flanks of different copies and exist only in the graph.
+  * Identity alignments stop after 8 per pair of branches.
+
+  Inner unitigs may be shared with other paths, such as the repeat unitig
+  here. A branch's input copies are those of its least-covered unitig. Simple
   bubbles are the one-unitig case, and the SC566, L53 and Cateto circles
   are unchanged, base for base.
 

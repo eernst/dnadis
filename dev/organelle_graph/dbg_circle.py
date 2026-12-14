@@ -209,10 +209,11 @@ def _branch_paths(g: Graph, u: Node, a: Node, max_len: int, max_paths: int = 64)
     return found
 
 
-def _first_rejoin(pa: Dict[Node, list], pb: Dict[Node, list]):
-    """The shortest pair of paths (one from each start) that end at the same
-    node, with no unitig in common: ((path, spelled), (path, spelled))."""
-    best = None
+def _rejoin_pairs(pa: Dict[Node, list], pb: Dict[Node, list]):
+    """Pairs of paths (one from each start) that end at the same node w,
+    with no unitig in common, shortest first: [(w, (path, spelled),
+    (path, spelled))]."""
+    pairs = []
     for w in set(pa) & set(pb):
         for p, sp in pa[w]:
             names = {x[0] for x in p}
@@ -222,18 +223,31 @@ def _first_rejoin(pa: Dict[Node, list], pb: Dict[Node, list]):
                 qn = {x[0] for x in q}
                 if w[0] in qn or names & qn:
                     continue
-                key = (len(sp) + len(sq), sp, sq)
-                if best is None or key < best[0]:
-                    best = (key, (p, sp), (q, sq))
-    return None if best is None else (best[1], best[2])
+                pairs.append(((len(sp) + len(sq), sp, sq), w, (p, sp), (q, sq)))
+    pairs.sort(key=lambda x: x[0])
+    return [(w, x, y) for _, w, x, y in pairs]
+
+
+def _occurs(seqs: Dict[str, str], s: str, circular: AbstractSet[str]) -> bool:
+    """Whether *s* (either strand) is in some input, across the origin of a
+    circular one: a walk in the graph through a repeat unitig need not be."""
+    r = rc(s)
+    for name, t in seqs.items():
+        if name in circular:
+            t = t + t[:len(s) - 1]
+        if s in t or r in t:
+            return True
+    return False
 
 
 def homogenize(seqs: Dict[str, str], circular: Set[str], k: int, mm2: str,
                max_div: float, say, max_rounds: int = 30):
     """Make repeat copies that differ by <= *max_div* identical, then
-    rebuild: bubbles (two paths of unitigs from the same node to the same
-    node, up to 4k bp spelled, no unitig in common; spelled lengths within
-    max(50, max_div) and identity >= 1 - max_div) keep the branch with more
+    rebuild: bubbles (two paths of unitigs from the same node u to the same
+    node w, up to 4k bp spelled, no unitig in common, each found in an input
+    and each ending in a unitig whose only successor is w; spelled lengths
+    within max(50 bp, max_div x the longer) and identity >= 1 - max_div;
+    shortest pair first) keep the branch with more
     input copies (its least-covered unitig; ties by length, then sequence);
     dead-end tips whose sequence matches the alternative branch
     out of the same node are trimmed off the input end.  Returns the edited
@@ -256,37 +270,47 @@ def homogenize(seqs: Dict[str, str], circular: Set[str], k: int, mm2: str,
             for i in range(len(outs)):
                 for j in range(i + 1, len(outs)):
                     a, b = outs[i], outs[j]
-                    if a[0] == b[0]:
+                    if a[0] == b[0] or a[0] in done or b[0] in done:
                         continue
-                    pair = _first_rejoin(paths[a], paths[b])
-                    if pair is None:
-                        continue
-                    (pa, sa), (pb, sb) = pair
-                    if {n[0] for n in pa + pb} & done:
-                        continue
-                    la, lb = len(sa), len(sb)
-                    if abs(la - lb) > max(50, max_div * max(la, lb)):
-                        continue
-                    # Branches shorter than 2(k-1) are just the shared flanks
-                    # (u's last and w's first k-1 bp) overlapping; longer ones
-                    # carry sequence of their own, which must be near-identical
-                    if min(la, lb) >= 2 * (k - 1):
-                        ident, frac = _identity(mm2, sb, sa)
-                        if ident < 1 - max_div or frac < 0.95:
+                    tested = 0
+                    for w, (pa, sa), (pb, sb) in _rejoin_pairs(paths[a], paths[b]):
+                        if {n[0] for n in pa + pb} & done:
                             continue
-                    # input copies of a branch: its least-covered unitig (an
-                    # inner repeat unitig counts every copy of the repeat);
-                    # ties broken by sequence, not by link order
-                    da = min(g.depth[n[0]] for n in pa)
-                    db = min(g.depth[n[0]] for n in pb)
-                    keep, drop = (sa, sb) if (da, la, sa) >= (db, lb, sb) else (sb, sa)
-                    n = _replace(seqs, drop, keep, circular)
-                    if n:
-                        done |= {x[0] for x in pa + pb}
-                        changed = True
-                        name = lambda p: "+".join(x[0] for x in p)  # noqa: E731
-                        log.append(f"round {rnd + 1}: bubble {name(pa)}/{name(pb)} ({la:,}/{lb:,} bp): "
-                                   f"{n} copy replaced")
+                        # each branch must lead only to w: the spelled
+                        # sequence ends with k-1 bp that every successor of
+                        # its last unitig shares, so a branch that also
+                        # leads elsewhere would be replaced there too
+                        if list(g.out.get(pa[-1], {})) != [w] or list(g.out.get(pb[-1], {})) != [w]:
+                            continue
+                        la, lb = len(sa), len(sb)
+                        if abs(la - lb) > max(50, max_div * max(la, lb)):
+                            continue
+                        if not (_occurs(seqs, sa, circular) and _occurs(seqs, sb, circular)):
+                            continue
+                        # Branches shorter than 2(k-1) are just the shared flanks
+                        # (u's last and w's first k-1 bp) overlapping; longer ones
+                        # carry sequence of their own, which must be near-identical
+                        if min(la, lb) >= 2 * (k - 1):
+                            if tested == 8:      # alignments tried for this pair of branches
+                                break
+                            tested += 1
+                            ident, frac = _identity(mm2, sb, sa)
+                            if ident < 1 - max_div or frac < 0.95:
+                                continue
+                        # input copies of a branch: its least-covered unitig (an
+                        # inner repeat unitig counts every copy of the repeat);
+                        # ties broken by sequence, not by link order
+                        da = min(g.depth[n[0]] for n in pa)
+                        db = min(g.depth[n[0]] for n in pb)
+                        keep, drop = (sa, sb) if (da, la, sa) >= (db, lb, sb) else (sb, sa)
+                        n = _replace(seqs, drop, keep, circular)
+                        if n:
+                            done |= {x[0] for x in pa + pb}
+                            changed = True
+                            name = lambda p: "+".join(x[0] for x in p)  # noqa: E731
+                            log.append(f"round {rnd + 1}: bubble {name(pa)}/{name(pb)} ({la:,}/{lb:,} bp): "
+                                       f"{n} copy replaced")
+                            break
         # Tips
         for s in g.length:
             if s in done:
