@@ -89,7 +89,7 @@ def read_gfa(path: str, keep_seq: Optional[Set[str]] = None) -> Graph:
                 if keep_seq is not None and f[1] in keep_seq and f[2] != "*":
                     g.seq[f[1]] = f[2]
             elif line.startswith("L\t"):
-                f = line.split("\t")
+                f = line.rstrip("\n").split("\t")
                 cig = f[5]
                 ovl = 0 if cig == "*" else int(cig.rstrip("M"))
                 g.add_link((f[1], f[2]), (f[3], f[4]), ovl)
@@ -158,8 +158,9 @@ def organelle_subgraph(g: Graph, paf: str, target: str, min_frac: float = 0.5,
     while changed:
         changed = False
         for s in {n for m in main for n in g.neighbors(m)} - main:
-            ends = [set(v for v, _ in g.out.get((s, o), {})) for o in "+-"]
-            if all(e and {v[0] for v in e} <= main | {s} for e in ends):
+            # segment names linked from each end (dict keys are (name, orient))
+            ends = [{v[0] for v in g.out.get((s, o), {})} for o in "+-"]
+            if all(e and e <= main | {s} for e in ends):
                 main.add(s)
                 changed = True
     return main, comps, ref_bp

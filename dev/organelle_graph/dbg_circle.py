@@ -67,7 +67,7 @@ def build_dbg(seqs: Dict[str, str], circular: Set[str], k: int):
         ext[name] = s
         L = len(s)
         r = rc(s)
-        prev = None
+        prev = first_node = None
         for i in range(L - k + 1):
             hf = _khash(s[i:i + k])
             hb = _khash(r[L - i - k:L - i])
@@ -78,7 +78,15 @@ def build_dbg(seqs: Dict[str, str], circular: Set[str], k: int):
             if prev is not None:
                 succ[prev].add(node)
                 succ[(node[0], FLIP[node[1]])].add((prev[0], FLIP[prev[1]]))
+            else:
+                first_node = node
             prev = node
+        if name in circular and first_node is not None:
+            # close the circle: the k-mer at the wrap (last base + first k-1)
+            # is followed by the first k-mer; appending only k-1 bases yields
+            # every k-mer but not this edge
+            succ[prev].add(first_node)
+            succ[(first_node[0], FLIP[first_node[1]])].add((prev[0], FLIP[prev[1]]))
 
     def flip(n):
         return (n[0], FLIP[n[1]])
@@ -138,7 +146,9 @@ def build_dbg(seqs: Dict[str, str], circular: Set[str], k: int):
     for idx, path in enumerate(unitigs):
         name = f"u{idx + 1}"
         for o, end in (("+", path[-1]), ("-", flip(path[0]))):
-            for v in outs(end):
+            # sorted: set order follows the per-process str hash, and link
+            # order decides which bubble branch homogenize() meets first
+            for v in sorted(outs(end), key=lambda x: first[x]):
                 g.out[(name, o)][first[v]] = k - 1
     return g
 
@@ -204,11 +214,15 @@ def homogenize(seqs: Dict[str, str], circular: Set[str], k: int, mm2: str,
                         continue
                     sa = g.seq[a[0]] if a[1] == "+" else rc(g.seq[a[0]])
                     sb = g.seq[b[0]] if b[1] == "+" else rc(g.seq[b[0]])
-                    if min(la, lb) >= 2000:
+                    # Branches shorter than 2(k-1) are just the shared flanks
+                    # (u's last and w's first k-1 bp) overlapping; longer ones
+                    # carry sequence of their own, which must be near-identical
+                    if min(la, lb) >= 2 * (k - 1):
                         ident, frac = _identity(mm2, sb, sa)
                         if ident < 1 - max_div or frac < 0.95:
                             continue
-                    keep, drop = (sa, sb) if (g.depth[a[0]], la) >= (g.depth[b[0]], lb) else (sb, sa)
+                    # ties broken by sequence, not by link order
+                    keep, drop = (sa, sb) if (g.depth[a[0]], la, sa) >= (g.depth[b[0]], lb, sb) else (sb, sa)
                     n = _replace(seqs, drop, keep)
                     if n:
                         done |= {a[0], b[0]}
@@ -499,7 +513,7 @@ def main(argv=None):
         topo = read_gfa(a.gfa)
         sub, _, _ = organelle_subgraph(topo, a.paf, a.target)
         gg = read_gfa(a.gfa, keep_seq=sub)
-        seqs.update({s: gg.seq[s] for s in sub})
+        seqs.update({s: gg.seq[s] for s in sorted(sub)})
     say(f"input: {len(seqs)} sequences, {sum(map(len, seqs.values())):,} bp; k={a.k}")
     raw = build_dbg(seqs, set(a.circular), a.k)
     say(f"raw de Bruijn graph: {len(raw.length)} unitigs, "

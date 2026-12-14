@@ -29,11 +29,19 @@ from master_circle import read_gfa, organelle_subgraph, minimap2, orient_rotate,
 
 
 def node_depth(paf, lengths, min_ident):
+    """Read depth per node from a PAF of reads against the pass-1 nodes.
+    Exits when a node's length in the PAF differs from the rebuilt graph
+    (different inputs, -k or --max-div between the passes): node names are
+    reused, so depths would be assigned to the wrong sequence."""
     bases = defaultdict(int)
     blocks = defaultdict(list)
+    mismatch = {}
     for line in open(paf):
         f = line.split("\t")
         if f[5] not in lengths:
+            continue  # decoys (plastome)
+        if int(f[6]) != lengths[f[5]]:
+            mismatch[f[5]] = (int(f[6]), lengths[f[5]])
             continue
         alen = int(f[10])
         nm = next(int(x[5:]) for x in f[12:] if x.startswith("NM:i:"))
@@ -41,6 +49,12 @@ def node_depth(paf, lengths, min_ident):
             continue
         bases[f[5]] += int(f[8]) - int(f[7])
         blocks[f[0]].append((int(f[2]), int(f[3]), f[5], f[4], int(f[7]), int(f[8])))
+    if mismatch:
+        sys.exit("node lengths in " + paf + " differ from the rebuilt graph (rerun pass 1 with "
+                 "the same inputs and options): " + ", ".join(
+                     f"{s} {p:,} vs {q:,} bp" for s, (p, q) in sorted(mismatch.items())[:10]))
+    if not bases:
+        sys.exit(f"no read alignments to the graph nodes in {paf}")
     return {s: bases[s] / lengths[s] for s in lengths}, blocks
 
 
@@ -80,6 +94,7 @@ def connected_within(g, u, v, max_bp):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--fasta", nargs="*", default=[], help="input sequences (graph input)")
+    ap.add_argument("--circular", nargs="*", default=[], help="names of circular --fasta inputs")
     ap.add_argument("--check-fasta", nargs="*", default=[],
                     help="sequences only checked for containment in the circle")
     ap.add_argument("--gfa", help="add the chrM subgraph segments of this GFA")
@@ -113,7 +128,7 @@ def main(argv=None):
         print("  seed components: " + "; ".join(f"{len(c)} segs, {ref_bp(c):,} ref bp" for c in comps))
         seqs.update({x: gg.seq[x] for x in sorted(sub)})
         inputs.update({x: gg.seq[x] for x in sorted(sub)})
-    seqs, g, edits = d.homogenize(seqs, set(), a.k, a.minimap2, a.max_div, print)
+    seqs, g, edits = d.homogenize(seqs, set(a.circular), a.k, a.minimap2, a.max_div, print)
     segs_all = sorted(g.length, key=lambda s: int(s[1:]))
     print(f"graph: {len(segs_all)} nodes after {len(edits)} homogenizing edits")
     if a.write_nodes:
@@ -125,8 +140,15 @@ def main(argv=None):
 
     depth, blocks = node_depth(a.reads_paf, g.length, a.min_ident)
     med = statistics.median(depth.values())
-    unit = statistics.median(v for s, v in depth.items()
-                             if g.length[s] >= 10000 and 0.5 * med <= v <= 1.5 * med)
+    near = [v for s, v in depth.items() if g.length[s] >= 10000 and 0.5 * med <= v <= 1.5 * med]
+    if near:
+        unit = statistics.median(near)
+    else:
+        unit = med
+        print(f"[warn] no node >= 10 kb within 0.5-1.5x the median depth; "
+              f"single-copy depth taken as the median node depth ({med:.1f}x)")
+    if unit <= 0:
+        sys.exit("median node depth is 0: no single-copy depth to set copy-number caps")
     removed = {s for s, v in depth.items()
                if v < a.remove_below * med and g.length[s] >= a.remove_min_len}
     optional = {s for s, v in depth.items() if v < a.optional_below * med} - removed
@@ -173,7 +195,7 @@ def main(argv=None):
     with open(a.out + ".junctions.tsv", "w") as fh:
         fh.write("from\tto\tin_graph\tspanning_reads\tcircle_uses\n")
         keys = set(jc) | {d.edge_key(u, v) for u in g.out for v in g.out[u]}
-        for k in sorted(keys, key=lambda k: -jc.get(k, 0)):
+        for k in sorted(keys, key=lambda k: (-jc.get(k, 0), k)):
             in_graph = k[1] in g.out.get(k[0], {})
             fh.write(f"{k[0][0]}{k[0][1]}\t{k[1][0]}{k[1][1]}\t{in_graph}\t{jc.get(k, 0)}\t"
                      f"{multi.get(k, 0)}\n")
