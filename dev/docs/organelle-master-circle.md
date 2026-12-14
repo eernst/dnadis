@@ -454,8 +454,9 @@ differences become bubbles, and merging keeps one allele at each:
   passes. Read depth would have made that allele optional.
   `homogenize()` now takes branches that are paths. From each node with
   two or more successors, `_branch_paths()` follows paths of up to 4k
-  spelled bp (at most 64 per successor). `_rejoin_pairs()` lists the pairs
-  that end at the same node w with no unitig in common, shortest first. w
+  spelled bp, shortest first, up to 64 path ends per successor.
+  `_rejoin_pairs()` lists the pairs that end at the same node w with no
+  unitig in common, shortest first. w
   may be the start node, on a one-unitig circle. Each pair is tried in turn
   until one is merged. A pair must pass three checks before the length and
   identity tests, which are run on the spelled sequences:
@@ -504,10 +505,12 @@ Working files are in `al-tolerance/results/chrM_input_comparison/`.
 | Cateto | contigs | 18, 0 (same nodes) | 764,019, 14 configs | 566,042 (same bases as GFA's, another configuration) | 0.994 | 0.905 / 0.884 |
 | Cateto | release | 18, 0 | 764,020 | 566,043 | 0.994 | 0.905 / 0.884 |
 
-* **Unpolished contigs are as good as the GFA.** Every hifiasm repeat
-  junction the GFA holds is also walked by the contigs, so the graphs are
-  the same: identical for SC566 and Cateto. L53's 4 pieces lack only a few
-  low-depth unitigs, which the GFA run leaves out anyway. The read-supported
+* **Unpolished contigs are as good as the GFA.** The contigs walk every
+  hifiasm repeat junction the GFA holds, so the graphs are the same:
+  identical for SC566 and Cateto. L53's contigs lack one GFA unitig, u24
+  (1,779 bp, no reads). It links the start of u12 to the end of u20, so
+  without it u11+u12 and u20+u25 are each one unitig (23,457 and 35,835 bp).
+  The GFA run with reads leaves u24 out anyway. The read-supported
   circles have the same length and bases. Where they differ, they are a
   different one of the equally short configurations: node numbering
   follows the input, and the walk breaks ties by node. So the configuration
@@ -524,7 +527,7 @@ Working files are in `al-tolerance/results/chrM_input_comparison/`.
   which the graph is the same 6 nodes. The circle is 40 bp longer and differs
   from the unpolished one at 67 places, since merging keeps whichever copy
   has more input copies, polished or not. Cateto's release differs from its
-  contig by 2 bp.
+  contig by two 1 bp insertions, with no substitutions.
 * **The release's partial set loses sequence the circle needs.** dnadis's
   set cover kept 2 of L53's 4 chrM contigs (`scaffold_17` and `scaffold_38`,
   90% of B73), and wrote `scaffold_35` and `scaffold_69` to debris as

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import heapq
 import math
 import sys
 from collections import Counter, defaultdict
@@ -189,23 +190,29 @@ def _branch_paths(g: Graph, u: Node, a: Node, max_len: int, max_paths: int = 64)
     inner unitigs (with u's last and w's first k-1 bp, as a single unitig's
     sequence does) and is at most *max_len*. No unitig is passed twice; u
     may end a path (the branches close a cycle back to u, as on a one-unitig
-    circle) but not be inside one."""
+    circle) but not be inside one. Paths are extended shortest first, so
+    when *max_paths* ends are recorded the shortest rejoins are among them."""
     found: Dict[Node, list] = defaultdict(list)
     if a[0] == u[0]:                     # u links to itself: no branch
         return found
     n_paths = 0
-    stack = [([a], g.seq[a[0]] if a[1] == "+" else rc(g.seq[a[0]]))]
-    while stack and n_paths < max_paths:
-        path, spelled = stack.pop()
+    first = g.seq[a[0]] if a[1] == "+" else rc(g.seq[a[0]])
+    heap = [(len(first), 0, [a], first)]
+    tie = 1
+    while heap:
+        _, _, path, spelled = heapq.heappop(heap)
         cur = path[-1]
         for w, ov in sorted(g.out.get(cur, {}).items()):
+            if n_paths == max_paths:
+                return found
             found[w].append((path, spelled))
             n_paths += 1
             if w[0] == u[0] or w[0] in {x[0] for x in path}:
                 continue
             s = g.seq[w[0]] if w[1] == "+" else rc(g.seq[w[0]])
             if len(spelled) + len(s) - ov <= max_len:
-                stack.append((path + [w], spelled + s[ov:]))
+                heapq.heappush(heap, (len(spelled) + len(s) - ov, tie, path + [w], spelled + s[ov:]))
+                tie += 1
     return found
 
 
