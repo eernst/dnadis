@@ -235,6 +235,22 @@ def _rejoin_pairs(pa: Dict[Node, list], pb: Dict[Node, list]):
     return [(w, x, y) for _, w, x, y in pairs]
 
 
+def _oseq(g: Graph, n: Node) -> str:
+    return g.seq[n[0]] if n[1] == "+" else rc(g.seq[n[0]])
+
+
+def _count(seqs: Dict[str, str], s: str, circular: AbstractSet[str]) -> int:
+    """Copies of *s* (either strand) in the inputs, across the origin of a
+    circular one."""
+    r = rc(s)
+    n = 0
+    for name, t in seqs.items():
+        if name in circular:
+            t = t + t[:len(s) - 1]
+        n += t.count(s) + (t.count(r) if r != s else 0)
+    return n
+
+
 def _occurs(seqs: Dict[str, str], s: str, circular: AbstractSet[str]) -> bool:
     """Whether *s* (either strand) is in some input, across the origin of a
     circular one: a walk in the graph through a repeat unitig need not be."""
@@ -247,6 +263,52 @@ def _occurs(seqs: Dict[str, str], s: str, circular: AbstractSet[str]) -> bool:
     return False
 
 
+def _merge_direct(g: Graph, seqs: Dict[str, str], circular: AbstractSet[str], k: int,
+                  max_div: float, u: Node, a: Node, b: Node, paths, done: Set[str],
+                  log: List[str], rnd: int) -> bool:
+    """A bubble with one empty branch: u links straight to w (one of *a*,
+    *b*; w may be u itself on a one-unitig circle) and the other branch is a
+    path of unitigs from u to w. This is a tandem array that is exactly k-1
+    bp long in the shorter allele (shorter arrays make an ordinary bubble,
+    longer ones a loop): every k-mer of the shorter allele is in the longer
+    one, so it has no unitig of its own and spells only the k-1 bp that u
+    and w share, which recur along the array. Both alleles are therefore
+    compared and replaced with one more base on each side, u's last base
+    before the shared k-1 bp and w's base after them: the empty one is then
+    the (k+1)-mer of the direct link, found nowhere else. Input copies are
+    counted directly (the empty branch has no unitig depth). The path may
+    be at most max(50 bp, max_div x its length) longer than the k-1 bp."""
+    for x, w in ((a, b), (b, a)):
+        if (w[0] == u[0] and w != u) or w[0] in done or u[0] in done:
+            continue                     # (u to its own reverse: a hairpin)
+        pre, post = _oseq(g, u)[-k], _oseq(g, w)[k - 1]
+        for p, sp in paths[x].get(w, []):
+            names = {y[0] for y in p}
+            if w[0] in names or names & done:
+                continue
+            if list(g.out.get(p[-1], {})) != [w]:
+                continue
+            lp, le = len(sp), k - 1
+            if lp - le > max(50, max_div * lp):
+                continue
+            fp = pre + sp + post
+            fe = pre + sp[:k - 1] + post
+            if fe in fp or rc(fe) in fp:     # replacing would not converge
+                continue
+            cp, ce = _count(seqs, fp, circular), _count(seqs, fe, circular)
+            if not cp or not ce:
+                continue
+            keep, drop = (fp, fe) if (cp, lp, fp) >= (ce, le, fe) else (fe, fp)
+            n = _replace(seqs, drop, keep, circular)
+            if n:
+                done |= names | {u[0], w[0]}
+                log.append(f"round {rnd + 1}: bubble {'+'.join(y[0] for y in p)}/direct link "
+                           f"{u[0]}->{w[0]} ({lp:,}/{le:,} bp, {cp}/{ce} input copies): "
+                           f"{n} copy replaced")
+                return True
+    return False
+
+
 def homogenize(seqs: Dict[str, str], circular: Set[str], k: int, mm2: str,
                max_div: float, say, max_rounds: int = 30):
     """Make repeat copies that differ by <= *max_div* identical, then
@@ -256,6 +318,8 @@ def homogenize(seqs: Dict[str, str], circular: Set[str], k: int, mm2: str,
     within max(50 bp, max_div x the longer) and identity >= 1 - max_div;
     shortest pair first) keep the branch with more
     input copies (its least-covered unitig; ties by length, then sequence);
+    when no such pair merges, a branch that is a direct link from u to w
+    (a tandem array differing by whole units) is tried, see _merge_direct;
     dead-end tips whose sequence matches the alternative branch
     out of the same node are trimmed off the input end.  Returns the edited
     inputs and an edit log."""
@@ -280,6 +344,7 @@ def homogenize(seqs: Dict[str, str], circular: Set[str], k: int, mm2: str,
                     if a[0] == b[0] or a[0] in done or b[0] in done:
                         continue
                     tested = 0
+                    merged = False
                     for w, (pa, sa), (pb, sb) in _rejoin_pairs(paths[a], paths[b]):
                         if {n[0] for n in pa + pb} & done:
                             continue
@@ -317,7 +382,11 @@ def homogenize(seqs: Dict[str, str], circular: Set[str], k: int, mm2: str,
                             name = lambda p: "+".join(x[0] for x in p)  # noqa: E731
                             log.append(f"round {rnd + 1}: bubble {name(pa)}/{name(pb)} ({la:,}/{lb:,} bp): "
                                        f"{n} copy replaced")
+                            merged = True
                             break
+                    if not merged:
+                        merged = _merge_direct(g, seqs, circular, k, max_div, u, a, b, paths, done, log, rnd)
+                    changed |= merged
         # Tips
         for s in g.length:
             if s in done:

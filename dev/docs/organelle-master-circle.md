@@ -472,6 +472,29 @@ differences become bubbles, and merging keeps one allele at each:
   here. A branch's input copies are those of its least-covered unitig. Simple
   bubbles are the one-unitig case, and the SC566, L53 and Cateto circles
   are unchanged, base for base.
+* **Fixed: bubbles with an empty branch.** Consider two alleles of a tandem
+  array that differ by whole units. If the shorter array is exactly k-1 bp,
+  every k-mer of it is also in the longer array. The shorter allele then
+  has no unitig of its own: u links straight to w, while the longer allele
+  runs u, a, ..., w. In a synthetic test (k = 101, 37 bp unit), arrays up
+  to k-2 bp gave an ordinary two-unitig bubble, and arrays of k bp or more
+  gave a loop, a copy-number difference that a bubble merge cannot settle.
+  Only k-1 bp gave the direct link, and `homogenize()` left it unmerged.
+  `_merge_direct()` now handles it, if no ordinary pair from the same two
+  successors merges first:
+  * The empty branch spells only the k-1 bp that u and w share, and those
+    recur along the array. So both alleles are compared and replaced with
+    one more base on each side: u's base before the shared k-1 bp and w's
+    base after them. The empty allele is then the (k+1)-mer of the direct
+    link, which occurs nowhere else.
+  * Input copies are counted directly, because the empty branch has no
+    unitig depth.
+  * The path may be at most max(50 bp, max_div x its length) longer than
+    the k-1 bp.
+  * w may be u itself, on a one-unitig circle.
+
+  None of the benchmarks or inputs here has such a bubble. Their circles
+  are unchanged, with and without reads.
 
 ## Input type: assembly GFA vs contig FASTA
 
