@@ -36,7 +36,7 @@ import math
 import sys
 from collections import Counter, defaultdict
 from fractions import Fraction
-from typing import Dict, List, Set, Tuple
+from typing import AbstractSet, Dict, List, Set, Tuple
 
 import numpy as np
 from scipy.optimize import LinearConstraint, milp, Bounds
@@ -183,13 +183,59 @@ def _path_from(g: Graph, n: Node, length: int) -> str:
     return seq
 
 
+def _branch_paths(g: Graph, u: Node, a: Node, max_len: int, max_paths: int = 64):
+    """Paths out of *u* that start with *a*: {w: [(inner nodes, spelled)]}
+    for every node w that follows a path. The spelled sequence covers the
+    inner unitigs (with u's last and w's first k-1 bp, as a single unitig's
+    sequence does) and is at most *max_len*. No unitig is passed twice; u
+    may end a path (the branches close a cycle back to u, as on a one-unitig
+    circle) but not be inside one."""
+    found: Dict[Node, list] = defaultdict(list)
+    if a[0] == u[0]:                     # u links to itself: no branch
+        return found
+    n_paths = 0
+    stack = [([a], g.seq[a[0]] if a[1] == "+" else rc(g.seq[a[0]]))]
+    while stack and n_paths < max_paths:
+        path, spelled = stack.pop()
+        cur = path[-1]
+        for w, ov in sorted(g.out.get(cur, {}).items()):
+            found[w].append((path, spelled))
+            n_paths += 1
+            if w[0] == u[0] or w[0] in {x[0] for x in path}:
+                continue
+            s = g.seq[w[0]] if w[1] == "+" else rc(g.seq[w[0]])
+            if len(spelled) + len(s) - ov <= max_len:
+                stack.append((path + [w], spelled + s[ov:]))
+    return found
+
+
+def _first_rejoin(pa: Dict[Node, list], pb: Dict[Node, list]):
+    """The shortest pair of paths (one from each start) that end at the same
+    node, with no unitig in common: ((path, spelled), (path, spelled))."""
+    best = None
+    for w in set(pa) & set(pb):
+        for p, sp in pa[w]:
+            names = {x[0] for x in p}
+            if w[0] in names:
+                continue
+            for q, sq in pb[w]:
+                qn = {x[0] for x in q}
+                if w[0] in qn or names & qn:
+                    continue
+                key = (len(sp) + len(sq), sp, sq)
+                if best is None or key < best[0]:
+                    best = (key, (p, sp), (q, sq))
+    return None if best is None else (best[1], best[2])
+
+
 def homogenize(seqs: Dict[str, str], circular: Set[str], k: int, mm2: str,
                max_div: float, say, max_rounds: int = 30):
     """Make repeat copies that differ by <= *max_div* identical, then
-    rebuild: simple bubbles (two one-unitig branches between the same
-    nodes, lengths within max(50, max_div) and identity >= 1 - max_div)
-    keep the branch with more input copies (then the one farther from an
-    input end); dead-end tips whose sequence matches the alternative branch
+    rebuild: bubbles (two paths of unitigs from the same node to the same
+    node, up to 4k bp spelled, no unitig in common; spelled lengths within
+    max(50, max_div) and identity >= 1 - max_div) keep the branch with more
+    input copies (its least-covered unitig; ties by length, then sequence);
+    dead-end tips whose sequence matches the alternative branch
     out of the same node are trimmed off the input end.  Returns the edited
     inputs and an edit log."""
     seqs = {n: s.upper() for n, s in seqs.items()}
@@ -198,22 +244,29 @@ def homogenize(seqs: Dict[str, str], circular: Set[str], k: int, mm2: str,
         g = build_dbg(seqs, circular, k)
         changed = False
         done: Set[str] = set()
-        # Bubbles
+        # Bubbles: two branches out of u that rejoin at the same node w. A
+        # branch is a path of one or more unitigs; its inner unitigs may be
+        # shared with other paths (a variant within k of a repeat copy runs
+        # into the repeat's unitig), so they are not required to be simple.
         for u in list(g.out):
             outs = list(g.out[u])
+            if len(outs) < 2:
+                continue
+            paths = {a: _branch_paths(g, u, a, 4 * k) for a in outs}
             for i in range(len(outs)):
                 for j in range(i + 1, len(outs)):
                     a, b = outs[i], outs[j]
-                    if a[0] == b[0] or a[0] in done or b[0] in done:
+                    if a[0] == b[0]:
                         continue
-                    oa, ob = list(g.out.get(a, {})), list(g.out.get(b, {}))
-                    if len(oa) != 1 or oa != ob:
+                    pair = _first_rejoin(paths[a], paths[b])
+                    if pair is None:
                         continue
-                    la, lb = g.length[a[0]], g.length[b[0]]
+                    (pa, sa), (pb, sb) = pair
+                    if {n[0] for n in pa + pb} & done:
+                        continue
+                    la, lb = len(sa), len(sb)
                     if abs(la - lb) > max(50, max_div * max(la, lb)):
                         continue
-                    sa = g.seq[a[0]] if a[1] == "+" else rc(g.seq[a[0]])
-                    sb = g.seq[b[0]] if b[1] == "+" else rc(g.seq[b[0]])
                     # Branches shorter than 2(k-1) are just the shared flanks
                     # (u's last and w's first k-1 bp) overlapping; longer ones
                     # carry sequence of their own, which must be near-identical
@@ -221,13 +274,18 @@ def homogenize(seqs: Dict[str, str], circular: Set[str], k: int, mm2: str,
                         ident, frac = _identity(mm2, sb, sa)
                         if ident < 1 - max_div or frac < 0.95:
                             continue
+                    # input copies of a branch: its least-covered unitig (an
+                    # inner repeat unitig counts every copy of the repeat);
                     # ties broken by sequence, not by link order
-                    keep, drop = (sa, sb) if (g.depth[a[0]], la, sa) >= (g.depth[b[0]], lb, sb) else (sb, sa)
-                    n = _replace(seqs, drop, keep)
+                    da = min(g.depth[n[0]] for n in pa)
+                    db = min(g.depth[n[0]] for n in pb)
+                    keep, drop = (sa, sb) if (da, la, sa) >= (db, lb, sb) else (sb, sa)
+                    n = _replace(seqs, drop, keep, circular)
                     if n:
-                        done |= {a[0], b[0]}
+                        done |= {x[0] for x in pa + pb}
                         changed = True
-                        log.append(f"round {rnd + 1}: bubble {a[0]}/{b[0]} ({la:,}/{lb:,} bp): "
+                        name = lambda p: "+".join(x[0] for x in p)  # noqa: E731
+                        log.append(f"round {rnd + 1}: bubble {name(pa)}/{name(pb)} ({la:,}/{lb:,} bp): "
                                    f"{n} copy replaced")
         # Tips
         for s in g.length:
@@ -264,10 +322,18 @@ def homogenize(seqs: Dict[str, str], circular: Set[str], k: int, mm2: str,
     return seqs, build_dbg(seqs, circular, k), log
 
 
-def _replace(seqs: Dict[str, str], drop: str, keep: str) -> int:
+def _replace(seqs: Dict[str, str], drop: str, keep: str, circular: AbstractSet[str] = frozenset()) -> int:
+    """Replace every copy of *drop* (either strand) with *keep*. A circular
+    input is first rotated so that no copy spans its end: a bubble or repeat
+    copy across the origin (the human D-loop, where every reference starts)
+    is otherwise never found in the linear string."""
     n = 0
     for name, s in seqs.items():
         for d, kp in ((drop, keep), (rc(drop), rc(keep))):
+            if name in circular and len(d) <= len(s):
+                i = (s + s[:len(d) - 1]).find(d, len(s) - len(d) + 1)
+                if 0 <= i < len(s):          # a copy spans the end: start the circle there
+                    s = s[i:] + s[:i]
             c = s.count(d)
             if c:
                 s = s.replace(d, kp)

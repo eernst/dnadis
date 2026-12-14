@@ -334,7 +334,11 @@ write it and report the over-cap visits, not force a shorter sequence.
 u17. Node numbering is now deterministic. Earlier prototype runs hashed
 k-mers with Python's per-process salted `hash`, so names could change between
 pass 1 and pass 2. The SC566 rerun with the fixed hash gives the same circle
-and the same node set under new names.)
+and the same node set under new names. Since cf72016, `build_dbg()` follows
+links in sorted order, which renumbers these nodes again: the tables' u1,
+u2, u3 and u4 are now u4, u3, u2 and u1. A read PAF made against older node
+names fails the pass-2 length check. With the PAF's names remapped by node
+sequence, the circle is the same 601,016 bp, base for base.)
 
 ## Maize L53 and Cateto, from the assembly GFA alone
 
@@ -387,6 +391,145 @@ Observations:
   Limitations).
 * L53's 8 configurations and Cateto's 4 are equally short circles. They
   differ only in the order of repeat exits.
+
+## Human and Arabidopsis benchmarks (FASTA input only)
+
+The dnadis human and Arabidopsis benchmarks hold finished assemblies only,
+with no assembly graph and no reads. So these runs test `dbg_circle.py` on
+`--fasta` input (marked `--circular`) and cannot test read support. Inputs
+are the chrM of each assembly, with `--ref` set to CHM13v2.0 chrM (human) or
+Col-CC v2 chrM (Arabidopsis), k = 1001 and max_div 1%. Working files are in
+`dnadis_{human,arabidopsis}_benchmark/chrm_master_circle/` in the project
+directory.
+
+One input each:
+
+| Input | Length | Graph | Circle | Against the input |
+|---|---|---|---|---|
+| CHM13v2.0 (= v1.0) | 16,569 | 1 unitig | 16,569 | exact rotation |
+| HG002 v1.1 (= hybrid `hsa_chrM`) | 16,570 | 1 unitig | 16,570 | exact rotation |
+| GRCh38 (rCRS) | 16,569 | 1 unitig | 16,569 | exact rotation |
+| Col-CC v2 | 367,808 | 6 unitigs; repeats 4.2 kb and 6.6 kb x2 | 367,808, 1 configuration | exact rotation |
+| TAIR10 | 367,808 | the same | 367,808, 1 configuration | exact rotation |
+| Col-CEN v1.2 | 366,924 | 6 unitigs; repeats 4.2 kb and 6.6 kb x2 | 366,924, 1 configuration | the same sequence recombined across the repeats (3 blocks, one inverted, 0 differences) |
+| Ler v2.0 (`tig00012238`) | 362,691 | 15 unitigs, 3 bubbles merged, then 6 | 362,696 | 5 bp longer: three 1-3 bp indels between repeat copies made identical |
+
+* The human negative control passes: one unitig, one circle, the input
+  unchanged.
+* Col-0's two large recombining repeats are found, each passed twice. The
+  shortest circle is the input itself. Col-CEN's chrM differs from Col-CC by
+  rearrangement (7 collinear blocks), and it is the length of the 1997 C24
+  mitogenome. The walk keeps every base and puts it in the reference's
+  arrangement where the repeats allow.
+* Ler shows that homogenizing also edits a single finished input. Repeat
+  copies that differ by up to max_div are made identical, so real
+  differences between paralogous copies are lost along with polishing
+  errors. Here these are three small indels, possibly homopolymer errors in
+  one copy; this run cannot tell.
+
+Several assemblies of the same genome, given together in one FASTA. This is
+a stress test, not the intended use. It stands in for redundant copies from
+one assembly that differ slightly, such as a polished contig plus unpolished
+unitigs, with a known answer. The independent assemblies (CHM13, HG002 and
+GRCh38; or TAIR10 and Col-CC) share a single de Bruijn graph. Their
+differences become bubbles, and merging keeps one allele at each:
+
+| Inputs (assemblies combined) | Circle | Cause |
+|---|---|---|
+| CHM13v2.0 + HG002 + GRCh38, before the fix | 49,707 bp (3 passes) | variant bubbles across the inputs' common origin not merged |
+| the same, after the fix | **16,569 bp**, 1 unitig, 100% of each input | 7 bubbles merged |
+| TAIR10 + Col-CC v2 (1 bp insertion and 1 bp deletion apart, at 209 and 280 bp), before the fix | 541,419 bp, 2 configurations | bubble with a multi-unitig branch, not merged |
+| the same, after the fix | **367,808 bp**, exactly Col-CC | bubble u1+u8/u9 merged |
+
+* **Fixed: bubbles across a circular input's origin.** `_replace()` searched
+  each input as a linear string, so a bubble branch spanning a circular
+  input's end was never replaced. Every human reference starts in the
+  D-loop, the most variable part of the mitogenome. It now rotates the
+  circular input to start at that copy first.
+* **Fixed: bubbles next to a repeat.** TAIR10 and Col-CC differ 209 and
+  280 bp from their start, within k of the 4.2 kb repeat. One branch then
+  runs through a repeat unitig (u7 u8 u1 u2 against u7 u9 u2), and
+  `homogenize()` merged only bubbles of two one-unitig branches. Without
+  reads every unitig must be visited, so the minority allele cost extra
+  passes. Read depth would have made that allele optional.
+  `homogenize()` now takes branches that are paths. From each node with
+  two or more successors, `_branch_paths()` follows paths of up to 4k
+  spelled bp (at most 64 per successor). `_first_rejoin()` picks the
+  shortest pair that ends at the same node (which may be the start node, on
+  a one-unitig circle) with no unitig in common. The pair then passes the
+  same length and identity tests as before, on the spelled sequences. Inner
+  unitigs may be shared with other paths, such as the repeat unitig here. A
+  branch's input copies are those of its least-covered unitig. Simple
+  bubbles are the one-unitig case, and the SC566, L53 and Cateto circles
+  are unchanged, base for base.
+
+## Input type: assembly GFA vs contig FASTA
+
+The same three lines were run from each kind of input alone:
+
+* **GFA:** the hifiasm `p_utg` mito subgraph.
+* **contigs:** the pre-polish chrM contigs. L53 has 4 pieces, Cateto
+  `scaffold_14`, SC566 `ptg000019l`.
+* **release:** the polished chrM contigs after the polish guard, as dnadis
+  writes them for the release. L53 has 2 pieces.
+* **polished (L53 only):** all 4 chrM contigs from the polished assembly,
+  to separate the effect of polishing from that of the release's selection.
+
+Each was run without reads (`dbg_circle.py`) and with read support
+(`supported_circle.py`). Node sets identical by sequence to a published
+run's reuse its read PAF; the rest were mapped anew. Containment is measured
+as in the sections above: the pre-polish contigs in 5 kb windows at
+≥ 99.5% identity, and the reference in 2 kb windows at ≥ 90% / ≥ 99.5%.
+Working files are in `al-tolerance/results/chrM_input_comparison/`.
+
+| Line | Input | Graph (nodes, edits) | Circle without reads | Circle with reads | Contigs in circle | Reference in circle |
+|---|---|---|---|---|---|---|
+| SC566 | GFA | 6, 0 | 601,016 | 601,016, 2 configs | 1.000 | 0.983 / 0.983 |
+| SC566 | contigs | 6, 0 (same nodes) | 601,016 | 601,016 (exact rotation of GFA's) | 1.000 | 0.983 / 0.983 |
+| SC566 | release | 108 → 6, 34 bubbles | 601,056 | 601,056 (20 subst., 47 indels vs GFA's) | 1.000 | 0.983 / 0.983 |
+| L53 | GFA | 27, 0 | 1,052,975, 36 configs | 678,920, 8 configs; 3 left out | 0.995 | 0.996 / 0.996 |
+| L53 | contigs | 27 → 24, 1 bubble | 949,296, 8 configs | 678,920, 16 configs; 2 left out (same bases as GFA's, another configuration) | 0.995 | 0.996 / 0.996 |
+| L53 | polished (all 4 contigs) | 59 → 24, 11 bubbles, 1 tip | 949,299, 32 configs | 678,923, 16 configs; 2 left out (3 indels vs GFA's) | 0.995 | 0.996 / 0.996 |
+| L53 | release (2 of the 4) | 30 → 13, 3 dead ends | none | none (infeasible) | | |
+| Cateto | GFA | 18, 0 | 764,019, 4 configs | 566,042, 4 configs; 1 left out | 0.994 | 0.905 / 0.884 |
+| Cateto | contigs | 18, 0 (same nodes) | 764,019, 14 configs | 566,042 (same bases as GFA's, another configuration) | 0.994 | 0.905 / 0.884 |
+| Cateto | release | 18, 0 | 764,020 | 566,043 | 0.994 | 0.905 / 0.884 |
+
+* **Unpolished contigs are as good as the GFA.** Every hifiasm repeat
+  junction the GFA holds is also walked by the contigs, so the graphs are
+  the same: identical for SC566 and Cateto. L53's 4 pieces lack only a few
+  low-depth unitigs, which the GFA run leaves out anyway. The read-supported
+  circles have the same length and bases. Where they differ, they are a
+  different one of the equally short configurations: node numbering
+  follows the input, and the walk breaks ties by node. So the configuration
+  written is not stable across input types.
+* **Reads are what make the circle short.** Without reads every unitig is
+  required and copy numbers are uncapped. The L53 circle is then 1.05 Mb
+  (GFA) or 0.95 Mb (contigs) instead of 679 kb, and Cateto's is 764 kb
+  instead of 566 kb. SC566 is the exception: its 6-unitig graph has no
+  minority unitigs, so 601 kb comes out with or without reads. The FASTA-only
+  benchmarks above are the no-read case; the Col-0 and human graphs have no
+  minority branches, so they need no reads.
+* **Polished input.** SC566's release chrM still carries polishing
+  differences between repeat copies. These are 34 bubbles, all merged, after
+  which the graph is the same 6 nodes. The circle is 40 bp longer and differs
+  from the unpolished one at 67 places, since merging keeps whichever copy
+  has more input copies, polished or not. Cateto's release differs from its
+  contig by 2 bp.
+* **The release's partial set loses sequence the circle needs.** dnadis's
+  set cover kept 2 of L53's 4 chrM contigs (`scaffold_17` and `scaffold_38`,
+  90% of B73), and wrote `scaffold_35` and `scaffold_69` to debris as
+  `organelle_fragment`. Without them the graph has 3 dead ends and no
+  circle, even with reads. Polishing is not the cause: all 4 polished
+  contigs give a circle, 3 bp longer than the unpolished one with or
+  without reads (11 bubbles from polishing merged). The circle step must take every contig assigned
+  to chrM, the fragments included, not the selected partial set.
+* **Read support pass 2 and stale PAFs.** A read PAF reused across node
+  sets must have its names remapped by sequence, and its strand and target
+  coordinates flipped where a node is stored reverse-complemented. Without
+  the flip, depth is unaffected but read-spanned junctions are wrong. The
+  pass-2 length check catches only a permutation of nodes with different
+  lengths.
 
 ## Comparison with organelle assemblers
 
@@ -480,8 +623,9 @@ bounded by the reads on the chrM contigs.
   optional, ≥ 5 kb) and max_div 1% were tuned on SC566. On L53 and Cateto
   from the GFA they barely apply: no removals, and only 1.3-1.8 kb nodes are
   left out. Still to test before turning `auto` on:
-  * L53 from its polished contig, to exercise `suspect_polish` (~15 kb
-    altered);
+  * `suspect_polish` on L53's ~15 kb altered by polishing: the polished
+    contigs give a circle (see "Input type"), but the altered region was
+    not checked;
   * a plastome (it should reduce to today's unit);
   * a simulated recombining mitogenome;
   * an assembly without a GFA (e.g. Flye).
