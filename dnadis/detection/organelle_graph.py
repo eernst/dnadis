@@ -940,6 +940,24 @@ def _md5(s: str) -> str:
     return hashlib.md5(s.encode()).hexdigest()
 
 
+def _no_circle_file(work_dir: Path, organelle: str) -> Path:
+    return Path(work_dir) / f"{organelle}.no_circle.txt"
+
+
+def no_circle_reason(work_dir: Path, organelle: str) -> Optional[str]:
+    """Why the last build_master_circle() in *work_dir* returned None (it
+    may run in another process, whose log the caller does not see)."""
+    f = _no_circle_file(work_dir, organelle)
+    return f.read_text().strip() or None if f.exists() else None
+
+
+def _none(work_dir: Path, organelle: str, reason: str) -> None:
+    """Log *reason*, record it for no_circle_reason(), return None."""
+    logger.warning(f"{organelle} graph: {reason}")
+    _no_circle_file(work_dir, organelle).write_text(reason + "\n")
+    return None
+
+
 def build_master_circle(
     organelle: str,
     contigs: Dict[str, str],
@@ -970,6 +988,7 @@ def build_master_circle(
     global _THREADS
     _THREADS = max(1, threads)
     work_dir.mkdir(parents=True, exist_ok=True)
+    _no_circle_file(work_dir, organelle).unlink(missing_ok=True)
     decoy = decoy or {}
     bam_stat = None
     if bam is not None:
@@ -995,12 +1014,14 @@ def build_master_circle(
             same_reads = rec.get("bam") == bam_stat
         if rec.get("key") == key and same_reads and all(t.exists() for t in tables):
             logger.info(f"{organelle} graph: reusing the circle in {cache}")
-            return MasterCircle(**rec["circle"]) if rec.get("circle") else None
+            if rec.get("circle"):
+                return MasterCircle(**rec["circle"])
+            return _none(work_dir, organelle, rec.get("reason") or "no circle (cached)")
     if bam is None and reads_expected:
-        logger.warning(f"{organelle} graph: the read alignment is gone (removed after an "
-                       f"earlier run) and no circle from it is cached; no circle built. "
-                       f"Rerun with the alignment (--keep-depth-bam) to build one")
-        return None
+        return _none(work_dir, organelle,
+                     "the read alignment is gone (removed after an earlier run) and no "
+                     "circle from it is cached; rerun with the alignment (--keep-depth-bam) "
+                     "to build one")
 
     k = settings.k
     seqs, g, edits = homogenize(dict(contigs), set(circular), k, settings.max_div)
@@ -1051,8 +1072,11 @@ def build_master_circle(
     required = [s for s in segs if s not in optional]
     sol = min_circulation(g, segs, required=required, caps=caps) if segs else None
     circle: Optional[MasterCircle] = None
+    reason = None
     if sol is None:
-        logger.warning(f"{organelle} graph: no closed walk visits every required node")
+        reason = (f"no closed walk visits every required node ({len(required)} of "
+                  f"{len(segs_all)} nodes required{', no reads' if not depth else ''})")
+        logger.warning(f"{organelle} graph: {reason}")
     else:
         multi, _length, over = sol
         ends: Counter = Counter()
@@ -1125,7 +1149,10 @@ def build_master_circle(
                 fh.write(f"{e[0][0]}{e[0][1]}\t{e[1][0]}{e[1][1]}\t{in_graph}\t"
                          f"{jc.get(e, 0)}\t{multi_.get(e, 0)}\n")
 
-    cache.write_text(json.dumps(dict(key=key, bam=bam_stat,
+    if circle is None:
+        reason = reason or "no circle"
+        _no_circle_file(work_dir, organelle).write_text(reason + "\n")
+    cache.write_text(json.dumps(dict(key=key, bam=bam_stat, reason=reason,
                                      circle=asdict(circle) if circle else None)))
     return circle
 

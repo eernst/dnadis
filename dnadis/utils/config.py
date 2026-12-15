@@ -132,6 +132,7 @@ CONFIG_SCHEMA: Dict[str, Dict[str, str]] = {
         "organelle_same_genome_identity": "organelle_same_genome_identity",
         "chrM_master_circle": "chrM_master_circle",
         "chrM_circle_min_ratio": "chrM_circle_min_ratio",
+        "chrM_circle_max_input_ratio": "chrM_circle_max_input_ratio",
         "organelle_graph_k": "organelle_graph_k",
         "organelle_repeat_max_div": "organelle_repeat_max_div",
     },

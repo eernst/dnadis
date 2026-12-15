@@ -15,6 +15,7 @@ from dnadis.detection.organelle_graph import (
     build_master_circle,
     homogenize,
     master_circle_inputs,
+    no_circle_reason,
     rc,
 )
 from dnadis.models import ContigClassification, OrganelleCalls, OrganelleHit
@@ -79,7 +80,23 @@ def test_cached_circle_and_missing_alignment(tmp_path, genome):
     first = build_master_circle(*args, settings=SETTINGS)
     again = build_master_circle(*args, settings=SETTINGS)
     assert again == first
+    assert no_circle_reason(tmp_path / "og", "chrM") is None
     assert build_master_circle(*args, settings=SETTINGS, reads_expected=True) is None
+    assert "alignment is gone" in no_circle_reason(tmp_path / "og", "chrM")
+
+
+@needs_minimap2
+def test_no_closed_walk_reason_recorded_and_cached(tmp_path, genome):
+    """Two contigs that share no k-mer cannot close: the reason is recorded
+    for the caller, and again when the cached result is reused."""
+    g = genome
+    args = ("chrM", {"x": g["a"], "y": g["c"]}, set(), {"chrM": g["seq"]}, tmp_path / "og")
+    assert build_master_circle(*args, settings=SETTINGS) is None
+    why = no_circle_reason(tmp_path / "og", "chrM")
+    assert why.startswith("no closed walk") and "no reads" in why
+    (tmp_path / "og" / "chrM.no_circle.txt").unlink()
+    assert build_master_circle(*args, settings=SETTINGS) is None
+    assert no_circle_reason(tmp_path / "og", "chrM") == why
 
 
 def test_empty_branch_bubble_is_merged():
@@ -226,9 +243,8 @@ def test_reads_from_bam_set_copy_number(tmp_path, genome):
     assert not (tmp_path / "og" / "chrM.reads.fa.gz").exists()
 
 
-@needs_minimap2
-def test_attach_master_circle_from_cli(tmp_path, genome):
-    """The phase 12 hook: a partial set gets the circle, logged and applied."""
+def _run_hook(tmp_path, genome, max_input_ratio=4.0):
+    """_attach_master_circle() on a two-contig partial set."""
     import argparse
 
     from dnadis.cli import _attach_master_circle
@@ -249,11 +265,29 @@ def test_attach_master_circle_from_cli(tmp_path, genome):
             _clf("m2", "organelle_partial", len(seqs["m2"]))]
     ctx = ReferenceContext.__new__(ReferenceContext)
     ctx.chrM_ref, ctx.chrC_ref = ref, None
-    args = argparse.Namespace(chrM_circle_min_ratio=1.2, organelle_graph_k=K,
-                              organelle_repeat_max_div=0.01, reads_type="lrhq", threads=2)
+    args = argparse.Namespace(chrM_circle_min_ratio=1.2, chrM_circle_max_input_ratio=max_input_ratio,
+                              organelle_graph_k=K, organelle_repeat_max_div=0.01,
+                              reads_type="lrhq", threads=2)
     _attach_master_circle(args, calls, clfs, fa, ctx, tmp_path, tmp_path / "asm", set(),
                           None, False, LocalExecutor(), None)
+    return calls, clfs
+
+
+@needs_minimap2
+def test_attach_master_circle_from_cli(tmp_path, genome):
+    """The phase 12 hook: a partial set gets the circle, logged and applied."""
+    g = genome
+    calls, clfs = _run_hook(tmp_path, genome)
     assert "chrM" in calls.circles and calls.chrM_contig == "m1"
     assert _same_circle(calls.circles["chrM"].sequence, g["seq"])
     assert clfs[0].classification == "organelle_complete"
     assert clfs[1].classification == "organelle_fragment"
+
+
+def test_attach_skips_inputs_over_the_size_limit(tmp_path, genome):
+    """Contigs totaling more than --chrM-circle-max-input-ratio x the
+    reference get no circle (no graph is built); the call stays."""
+    calls, clfs = _run_hook(tmp_path, genome, max_input_ratio=0.5)
+    assert not calls.circles
+    assert [c.classification for c in clfs] == ["organelle_partial", "organelle_partial"]
+    assert not (tmp_path / "organelle_graph").exists()

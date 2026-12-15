@@ -727,7 +727,7 @@ def _attach_master_circle(
     from dnadis.classification.classifier import apply_master_circle
     from dnadis.detection.organelle import _read_selected_sequences
     from dnadis.detection.organelle_graph import (
-        GraphSettings, build_master_circle, master_circle_inputs,
+        GraphSettings, build_master_circle, master_circle_inputs, no_circle_reason,
     )
 
     picked = master_circle_inputs(calls, classifications, "chrM", args.chrM_circle_min_ratio)
@@ -744,8 +744,15 @@ def _attach_master_circle(
     decoy = {f"decoy_{c}": seqs[c] for c in chrC if c in seqs}
     if not decoy and ref_ctx.chrC_ref:
         decoy = {f"decoy_{n}": s for n, s in read_fasta_sequences(ref_ctx.chrC_ref).items()}
+    total = sum(len(seqs[c]) for c in inputs)
+    ref_len = len(next(iter(ref.values())))
+    if total > args.chrM_circle_max_input_ratio * ref_len:
+        logger.info(f"chrM master circle: not built ({len(inputs)} chrM contigs, {total:,} bp, "
+                    f"over --chrM-circle-max-input-ratio {args.chrM_circle_max_input_ratio} "
+                    f"x the reference's {ref_len:,} bp)")
+        return
     logger.info(f"chrM master circle: {len(inputs)} chrM contigs "
-                f"({sum(len(seqs[c]) for c in inputs):,} bp), reads "
+                f"({total:,} bp), reads "
                 f"{'from ' + str(alignment) if alignment else 'none'}")
     try:
         circle = executor.submit(
@@ -764,10 +771,11 @@ def _attach_master_circle(
         logger.warning(f"chrM master circle failed: {e}")
         return
     if circle is None:
-        logger.warning("chrM master circle: none built; the chrM call stays as assembled")
+        why = no_circle_reason(work_dir / "organelle_graph", "chrM")
+        logger.warning(f"chrM master circle: none built ({why or 'see the job log'}); "
+                       f"the chrM call stays as assembled")
         return
-    apply_master_circle(classifications, calls, "chrM", carrier, circle,
-                        len(next(iter(ref.values()))))
+    apply_master_circle(classifications, calls, "chrM", carrier, circle, ref_len)
     logger.done(f"chrM master circle: {len(circle.sequence):,} bp from {len(inputs)} contigs, "
                 f"attached to {carrier} ({circle.summary()})")
 
@@ -3068,6 +3076,12 @@ def build_pipeline_parser(command: str = "dnadis") -> argparse.ArgumentParser:
         "--chrM-circle-min-ratio", type=float, default=1.2,
         help="With --chrM-master-circle auto: min length ratio of a complete "
              "chrM contig to the reference for building the circle [1.2]",
+    )
+    org_thresh.add_argument(
+        "--chrM-circle-max-input-ratio", type=float, default=4.0,
+        help="With --chrM-master-circle auto: no circle when the chrM contigs "
+             "total more than this x the reference (more than one mitogenome "
+             "assigned, e.g. nuclear copies) [4.0]",
     )
     org_thresh.add_argument(
         "--organelle-graph-k", type=int, default=1001,
