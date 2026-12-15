@@ -882,8 +882,14 @@ def test_organelle_length_reads_the_circle_length():
     x <- organelle_unit_length(c(900000, 160000, 50000),
                                c(NA, "1001-155000(+)", NA),
                                c("circle;len=600123;inputs=4", NA, ""))
-    cat(paste(sprintf("%.0f", x), collapse = ","))
+    # a summary from before organelle_graph existed: no third argument
+    y <- organelle_unit_length(c(900000, 160000), c(NA, "1001-155000(+)"))
+    n <- circle_inputs(c("circle;len=600123;inputs=4;nodes=9", NA))
+    cat(paste(sprintf("%.0f", c(x, y)), collapse = ","), "\n")
+    cat(paste(n, collapse = ","))
     """
     proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.strip().split(",")[-3:] == ["600123", "154000", "50000"]
+    lengths, inputs = proc.stdout.strip().splitlines()[-2:]
+    assert lengths.split()[0].split(",") == ["600123", "154000", "50000", "900000", "154000"]
+    assert inputs.strip() == "4,NA"

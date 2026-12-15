@@ -27,7 +27,7 @@ params:
   # Version of the TSV columns and values this template reads.  Bump it when
   # the template starts to need columns or values that older dnadis runs did
   # not write; refresh_reports.py then refuses to re-render older outputs.
-  output_schema: 9
+  output_schema: 8
 output:
   html_document:
     self_contained: __SELF_CONTAINED__
@@ -2192,17 +2192,19 @@ cat('<div class="note-box">No organelle contigs were detected in this assembly.<
 
 ```{r organelle_prep, include=FALSE, eval=has_organelles}
 require_columns(org_df, c("organelle_ref_cov", "organelle_query_cov", "organelle_len_ratio",
-                         "organelle_unit", "organelle_ref", "organelle_ref_margin",
-                         "organelle_graph"),
+                         "organelle_unit", "organelle_ref", "organelle_ref_margin"),
                 "contig_summary.tsv organelle evidence")
+# organelle_graph (a chrM master circle) is absent from runs before it
+# existed, which had no circles: missing means none
+if (!"organelle_graph" %in% names(org_df)) org_df$organelle_graph <- NA_character_
 org_show <- org_df %>%
   mutate(
     organelle_unit = ifelse(is.na(organelle_unit), "", as.character(organelle_unit)),
     organelle_graph = ifelse(is.na(organelle_graph), "", as.character(organelle_graph)),
     length_kb = organelle_unit_length(length, organelle_unit, organelle_graph) / 1e3,
     original_name = case_when(
-      organelle_graph != "" ~ paste0(original_name, " (circle built from the chrM contigs; ",
-                                     "this contig ", sprintf("%.0f", length / 1e3), " kb)"),
+      organelle_graph != "" ~ paste0(original_name, " (master circle from ",
+                                     circle_inputs(organelle_graph), " contigs)"),
       organelle_unit != "" ~ paste0(original_name, ":", organelle_unit, " (one unit of a ",
                                     sprintf("%.0f", length / 1e3), " kb concatemer)"),
       TRUE ~ original_name),
