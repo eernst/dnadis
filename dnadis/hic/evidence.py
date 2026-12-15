@@ -4,7 +4,7 @@
 the number of unique (both mates MAPQ >= the index threshold) cis pairs with
 one mate on each side of x and the two at most h apart, where
 h = min(W, the room the caller allows on each side of x): the distance to the
-sequence ends, to the neighbouring tested points, and for a misjoin junction
+sequence ends, to the neighboring tested points, and for a misjoin junction
 to the ends of its two side runs, so that the window tests this join and no
 other.  Counts are on the index's fine bins (``contacts.py``).
 

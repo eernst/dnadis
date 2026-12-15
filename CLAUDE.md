@@ -129,7 +129,12 @@ dnadis/
 │   ├── reads.py           # Split-read clusters and spanning reads at a break (pysam)
 │   ├── identify.py        # Calls, break positions, misjoins.tsv
 │   ├── breaker.py         # Split a FASTA at accepted breaks; AGP to input coordinates; read_break_agp(), lift_alignment() (BAM through a break AGP)
-│   └── cli.py             # identify/break parsers; add_identify_parameter_arguments() (shared with assess's --misjoin-* options)
+│   ├── hic.py             # Hi-C/AGP evidence for identify(): prepare() (AGP joins, curator edits, index), test_points(), apply_hic()/apply_curator() rules, hic_joins/hic_ends tables
+│   └── cli.py             # identify/break parsers; add_identify_parameter_arguments() (shared with assess's --misjoin-* options), add_hic_input_arguments() (--hic, --*agp*, shared)
+├── hic/                   # Hi-C and AGP primitives (design: docs/hic_evidence.md)
+│   ├── agp.py             # read_agp(), resolve() (compose AGPs down to the BAM's references), Lift (vectorized), joins(), curator_edits()
+│   ├── contacts.py        # One pysam pass over a name-grouped Hi-C BAM → ContactIndex (5 kb cis diagonals ≤ 1 Mb, 100 kb coarse; unique/low MAPQ classes); load_or_build() cache (bump HIC_INDEX_VERSION when counting changes)
+│   └── evidence.py        # HicEvidence: crossing pairs vs anchored controls, verdicts, coverage-normalized partner ends and end_pairs()
 ├── data/                  # Bundled reference data
 │   ├── rdna/              # Bundled 45S rDNA units for --rdna-ref (arabidopsis default, human)
 │   └── rfam/              # Rfam 15.0 subset: eukaryotic rRNA covariance models (auto-pressed on first use)

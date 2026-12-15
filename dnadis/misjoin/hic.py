@@ -294,7 +294,7 @@ def test_points(calls: Sequence, ah: AssemblyHic,
     join; returns the join rows, those at a junction break carrying its call.
 
     A junction break's window may use its side runs (it tests the switch
-    between the two chromosomes); a join's window stops at the neighbouring
+    between the two chromosomes); a join's window stops at the neighboring
     joins and breaks, so that it tests that join alone."""
     ev = ah.evidence
     rows = _join_rows(ah, gaps_bed)
@@ -311,7 +311,7 @@ def test_points(calls: Sequence, ah: AssemblyHic,
                 if r.seq == j.contig and r.call is None and r.start <= b.hi + tol \
                         and r.end >= b.lo - tol and b.kind == "scaffold_gap":
                     r.call, r.break_index = jc, i
-    # joins not at a junction break: room up to the neighbouring tested points
+    # joins not at a junction break: room up to the neighboring tested points
     marks: Dict[str, List[int]] = {}
     for p in points:
         marks.setdefault(p.seq, []).append(p.pos)
