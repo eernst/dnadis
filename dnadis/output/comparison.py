@@ -209,6 +209,8 @@ def build_assembly_result(
             classification_bp[clf.classification] += end - start
             classification_bp["organelle_fragment"] += clf.contig_len - (end - start)
         else:
+            # A contig a chrM circle is attached to (organelle_graph) counts
+            # its own bp: the circle is built, not assembled sequence
             classification_bp[clf.classification] += clf.contig_len
 
     # --- Chromosome completeness ---

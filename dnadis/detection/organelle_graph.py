@@ -36,6 +36,7 @@ import os
 import statistics
 import subprocess
 import tempfile
+import time
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from fractions import Fraction
@@ -54,6 +55,10 @@ _COMP = str.maketrans("ACGTNacgtn", "TGCANtgcan")
 # Threads for the small alignments (node and circle vs reference, bubble
 # branches); set by build_master_circle()
 _THREADS = 4
+
+# Time for all rounds of the integer program (min_circulation()); a graph
+# that takes longer gets no circle
+MILP_TIME_LIMIT_S = 1200.0
 
 
 def rc(s: str) -> str:
@@ -100,12 +105,17 @@ def _minimap2(target: Dict[str, str], query: Dict[str, str], preset: str,
 
 def ref_report(ref: Dict[str, str], seq: str) -> dict:
     """Alignment of a circle to the reference: hits >= 1 kb, reference and
-    circle coverage, collinear blocks, fraction of aligned bp on plus."""
+    circle coverage, collinear blocks, fraction of aligned bp on plus, and
+    identity (1 - NM / alignment length, over all hits; None without hits)."""
     hits = _minimap2(ref, {"walk": seq}, "asm10", ["--secondary=no"])
     hits = [h for h in hits if int(h[10]) >= 1000]
     hits.sort(key=lambda h: int(h[2]))
     plus = sum(int(h[9]) for h in hits if h[4] == "+")
     minus = sum(int(h[9]) for h in hits if h[4] == "-")
+    alen = sum(int(h[10]) for h in hits)
+    nm = sum(next((int(t[5:]) for t in h[12:] if t.startswith("NM:i:")),
+                  int(h[10]) - int(h[9])) for h in hits)
+    identity = 1 - nm / alen if alen else None
     rlen = int(hits[0][6]) if hits else 1
     rcov = union_len([(int(h[7]), int(h[8])) for h in hits]) / rlen
     qcov = union_len([(int(h[2]), int(h[3])) for h in hits]) / len(seq) if seq else 0.0
@@ -116,7 +126,7 @@ def ref_report(ref: Dict[str, str], seq: str) -> dict:
             blocks += 1
         prev = h
     return dict(hits=hits, ref_cov=rcov, query_cov=qcov, blocks=blocks,
-                plus_frac=plus / max(1, plus + minus))
+                plus_frac=plus / max(1, plus + minus), identity=identity)
 
 
 def _continues(a, b, rlen, slack=20000):
@@ -568,7 +578,8 @@ def edge_key(u: Node, v: Node):
 
 
 def min_circulation(g: Graph, segs: List[str], max_rounds: int = 50, required=None,
-                    caps=None, over_cap_cost: float = 1e7):
+                    caps=None, over_cap_cost: float = 1e7,
+                    time_limit: float = MILP_TIME_LIMIT_S):
     """Minimum-length bidirected edge multiplicities in which every segment
     is passed through as often by one end as by the other (so one closed
     walk can use them all), every required segment is visited at least
@@ -579,6 +590,7 @@ def min_circulation(g: Graph, segs: List[str], max_rounds: int = 50, required=No
     each visit over a cap costs *over_cap_cost* bp, so a circle always
     exists when the graph allows one, and the visits it needs over the caps
     are reported (where the graph lacks a junction the reads imply).
+    The rounds together may take at most *time_limit* seconds.
     Returns ({edge_key: count}, walk length, {segment: visits over cap}) or
     None."""
     import numpy as np
@@ -611,9 +623,15 @@ def min_circulation(g: Graph, segs: List[str], max_rounds: int = 50, required=No
             r = np.concatenate([left[sidx[s]], -np.eye(S)[sidx[s]]])
             rows.append(r); lo.append(-np.inf); hi.append(cap)
     full_cost = np.concatenate([cost, np.full(S, over_cap_cost)])
+    deadline = time.monotonic() + time_limit
     for _ in range(max_rounds):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.warning(f"Organelle graph: integer program not solved within {time_limit:.0f} s")
+            return None
         res = milp(full_cost, integrality=np.ones(E + S), bounds=Bounds(0, np.inf),
-                   constraints=LinearConstraint(np.array(rows), lo, hi))
+                   constraints=LinearConstraint(np.array(rows), lo, hi),
+                   options={"time_limit": remaining})
         if res.status != 0:
             logger.warning(f"Organelle graph: integer program status {res.status}: {res.message}")
             return None
@@ -627,6 +645,7 @@ def min_circulation(g: Graph, segs: List[str], max_rounds: int = 50, required=No
             multi = {keys[j]: int(x[j]) for j in keep}
             length = sum(x[j] * cost[j] for j in keep)
             return multi, int(round(length)), over
+        cuts = 0
         for c in comps:
             if not (c & req) or c >= req:
                 continue
@@ -635,6 +654,9 @@ def min_circulation(g: Graph, segs: List[str], max_rounds: int = 50, required=No
                 if (u[0] in c) != (v[0] in c):
                     r[j] = 1
             rows.append(r); lo.append(1); hi.append(np.inf)
+            cuts += 1
+        if not cuts:                     # the same solution again
+            return None
     return None
 
 
@@ -777,7 +799,7 @@ class GraphSettings:
 
 # Bump when a change to the graph, the read rules or the circle choice can
 # change the result for the same inputs: cached circles are then rebuilt.
-_CACHE_VERSION = 1
+_CACHE_VERSION = 2
 
 
 @dataclass
@@ -801,6 +823,8 @@ class MasterCircle:
     reverse: bool
     rotation: int
     input_containment: Dict[str, float]
+    # identity of the circle to the reference (ref_report())
+    identity: Optional[float] = None
 
     def summary(self) -> str:
         """The contig_summary ``organelle_graph`` value."""
@@ -861,26 +885,33 @@ def junctions(blocks, lengths: Dict[str, int], slack: int = 3000) -> Counter:
     return out
 
 
-def extract_organelle_reads(bam: Path, contigs: Sequence[str], out_fasta: Path) -> int:
+def extract_organelle_reads(bam: Path, contigs: Sequence[str], out_fasta: Path,
+                            reference: Optional[Path] = None) -> int:
     """Write the reads whose primary alignment is on *contigs* (gzipped
-    FASTA). Returns the number of reads."""
+    FASTA). *bam* is a BAM or CRAM (decoded with *reference*, the assembly
+    FASTA); without an index the whole file is read. Returns the number of
+    reads."""
     import pysam
 
     n = 0
     tmp = out_fasta.with_name(out_fasta.name + ".tmp")
-    with pysam.AlignmentFile(str(bam), "rb") as bf, gzip.open(tmp, "wt", compresslevel=1) as out:
-        refs = set(bf.references)
-        for contig in contigs:
-            if contig not in refs:
+    opts = {"reference_filename": str(reference)} if reference else {}
+    with pysam.AlignmentFile(str(bam), "r", **opts) as bf, \
+            gzip.open(tmp, "wt", compresslevel=1) as out:
+        wanted = set(contigs) & set(bf.references)
+        if bf.has_index():
+            records = (r for contig in sorted(wanted) for r in bf.fetch(contig))
+        else:
+            records = (r for r in bf.fetch(until_eof=True)
+                       if not r.is_unmapped and r.reference_name in wanted)
+        for r in records:
+            if r.is_secondary or r.is_supplementary or r.is_unmapped:
                 continue
-            for r in bf.fetch(contig):
-                if r.is_secondary or r.is_supplementary or r.is_unmapped:
-                    continue
-                s = r.get_forward_sequence()
-                if not s:
-                    continue
-                out.write(f">{r.query_name}\n{s}\n")
-                n += 1
+            s = r.get_forward_sequence()
+            if not s:
+                continue
+            out.write(f">{r.query_name}\n{s}\n")
+            n += 1
     os.replace(tmp, out_fasta)
     return n
 
@@ -914,7 +945,10 @@ def kmer_containment(circle: str, seqs: Dict[str, str], k: int = 31) -> Dict[str
     """Fraction of each sequence's bases covered by a k-mer (either strand)
     that occurs in *circle*. Unlike an alignment, this counts every copy of
     a repeat an input passes more often than the circle does. A base
-    changed by homogenizing is uncovered (with its k-mers)."""
+    changed by homogenizing is uncovered (with its k-mers). Case is
+    ignored (soft-masked inputs)."""
+    circle = circle.upper()
+    seqs = {n: s.upper() for n, s in seqs.items()}
     wrapped = circle + circle[:k - 1]
     r = rc(wrapped)
     n = len(wrapped) - k + 1
@@ -972,10 +1006,19 @@ def build_master_circle(
     read_preset: str = "map-ont",
     tables_prefix: Optional[Path] = None,
     reads_expected: bool = False,
+    core: Optional[AbstractSet[str]] = None,
+    bam_reference: Optional[Path] = None,
 ) -> Optional[MasterCircle]:
     """Build the master circle of *organelle* from *contigs* (every contig
     assigned to it; *circular* names the circular ones), with read support
-    when *bam* (reads aligned to the assembly) is given.
+    when *bam* (reads aligned to the assembly; a CRAM is decoded with
+    *bam_reference*) is given. A BAM that cannot be read leaves the circle
+    without read support.
+
+    Without read support, the nodes in *core* contigs (the organelle call:
+    its complete contig or partial set) are required and the others
+    (sequence found only in fragments) optional; without *core*, every
+    node is required.
 
     *decoy* sequences (the assembly's plastid contigs) take the reads that
     belong to them. Node and junction tables are written to
@@ -999,6 +1042,7 @@ def build_master_circle(
         contigs={n: _md5(s) for n, s in contigs.items()}, circular=sorted(circular),
         ref={n: _md5(s) for n, s in ref.items()}, decoy={n: _md5(s) for n, s in decoy.items()},
         settings=asdict(settings), preset=read_preset,
+        core=sorted(core) if core is not None else None,
     ))
     cache = work_dir / f"{organelle}.circle.json"
     tables = (Path(f"{tables_prefix}.{organelle}_graph.nodes.tsv"),
@@ -1036,8 +1080,18 @@ def build_master_circle(
     visits: Dict[str, int] = {}
     if bam is not None:
         reads_fa = work_dir / f"{organelle}.reads.fa.gz"
-        n_reads = extract_organelle_reads(Path(bam), sorted(contigs), reads_fa)
-        logger.info(f"{organelle} graph: {n_reads:,} reads with a primary alignment on the contigs")
+        try:
+            n_reads = extract_organelle_reads(Path(bam), sorted(contigs), reads_fa,
+                                              reference=bam_reference)
+        except (OSError, ValueError) as e:
+            logger.warning(f"{organelle} graph: cannot read the reads from {bam} ({e}); "
+                           f"building the circle without read support")
+            n_reads = 0
+            bam_stat = None       # not a read-supported result: rebuilt with readable reads
+            reads_fa.with_name(reads_fa.name + ".tmp").unlink(missing_ok=True)
+        else:
+            logger.info(f"{organelle} graph: {n_reads:,} reads with a primary alignment "
+                        f"on the contigs")
         if n_reads:
             paf = work_dir / f"{organelle}.reads_vs_nodes.paf"
             _map_reads({s: g.seq[s] for s in segs_all}, decoy, reads_fa, paf, read_preset,
@@ -1068,6 +1122,16 @@ def build_master_circle(
             caps = {s: max(1, round(depth[s] / unit)) for s in segs_all if s not in removed}
         else:
             unit = None
+    elif core is not None:
+        # No read depth to tell sequence apart: what only fragments hold
+        # (a chimeric or nuclear end, a piece nothing else continues) can
+        # be a dead end no closed walk passes, so it is optional
+        core_seqs = {n: s for n, s in seqs.items() if n in core}
+        core_circ = set(circular) & set(core_seqs)
+        optional = {s for s in segs_all if not _occurs(core_seqs, g.seq[s][:k], core_circ)}
+        if optional:
+            logger.info(f"{organelle} graph: {len(optional)} node(s) only in fragment contigs, "
+                        f"optional without read support")
     segs = [s for s in segs_all if s not in removed]
     required = [s for s in segs if s not in optional]
     sol = min_circulation(g, segs, required=required, caps=caps) if segs else None
@@ -1096,7 +1160,7 @@ def build_master_circle(
             (g.seq[s] if o == "+" else rc(g.seq[s]))[:g.length[s] - g.out[(s, o)][nxt]]
             for (s, o), nxt in zip(walk, walk[1:] + walk[:1]))
         rep = ref_report(ref, seq) if ref else dict(hits=[], ref_cov=0.0, query_cov=0.0,
-                                                    blocks=0, plus_frac=1.0)
+                                                    blocks=0, plus_frac=1.0, identity=None)
         out, reverse, rotation = orient_rotate(seq, rep)
         containment = kmer_containment(out, contigs)
         circle = MasterCircle(
@@ -1107,7 +1171,7 @@ def build_master_circle(
             repeats={s: n for s, n in visits.items() if n > 1}, over_cap=dict(over),
             configurations=n_conf, ref_coverage=rep["ref_cov"], query_coverage=rep["query_cov"],
             blocks=rep["blocks"], reverse=reverse, rotation=rotation,
-            input_containment=containment,
+            input_containment=containment, identity=rep["identity"],
         )
         logger.info(
             f"{organelle} graph: circle {len(out):,} bp, {n_conf} configuration(s), "

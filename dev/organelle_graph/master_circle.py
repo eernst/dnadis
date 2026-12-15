@@ -16,7 +16,7 @@ organelle's reference name, it
    tips with sequence of their own are reported: no closed walk can hold
    them);
 3. finds the shortest closed walk that visits every required segment at
-   least once (a generalized travelling-salesman problem over oriented
+   least once (a generalized traveling-salesman problem over oriented
    segments with shortest-path distances, solved exactly by Held-Karp DP;
    repeats are traversed as often as the topology needs), and every other
    closed walk within ``--tolerance`` of that length;

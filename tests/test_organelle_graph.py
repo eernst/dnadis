@@ -5,8 +5,6 @@ import random
 
 import pytest
 
-pytest.importorskip("scipy")
-
 from dnadis.alignment.external_tools import get_minimap2_exe
 from dnadis.detection.organelle_graph import (
     GraphSettings,
@@ -21,6 +19,18 @@ from dnadis.detection.organelle_graph import (
 from dnadis.models import ContigClassification, OrganelleCalls, OrganelleHit
 
 needs_minimap2 = pytest.mark.skipif(get_minimap2_exe() is None, reason="minimap2 not on PATH")
+
+
+def _have_scipy() -> bool:
+    try:
+        import scipy.optimize  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+# the integer program (min_circulation); input selection and outputs need none
+needs_scipy = pytest.mark.skipif(not _have_scipy(), reason="scipy not installed")
 
 K = 101
 SETTINGS = GraphSettings(k=K)
@@ -43,6 +53,7 @@ def genome():
 
 
 @needs_minimap2
+@needs_scipy
 def test_overlong_walk_becomes_one_copy(tmp_path, genome):
     """A contig that walks the genome 1.5 times is reduced to one copy; the
     repeat is passed twice, as the genome holds it."""
@@ -61,6 +72,7 @@ def test_overlong_walk_becomes_one_copy(tmp_path, genome):
 
 
 @needs_minimap2
+@needs_scipy
 def test_partial_set_joined_through_the_repeat(tmp_path, genome):
     """Two contigs that each end inside a copy of R make one circle."""
     g = genome
@@ -72,6 +84,7 @@ def test_partial_set_joined_through_the_repeat(tmp_path, genome):
 
 
 @needs_minimap2
+@needs_scipy
 def test_cached_circle_and_missing_alignment(tmp_path, genome):
     """The cache is reused for the same inputs; a run that expects reads
     but has lost the alignment does not reuse a circle built without them."""
@@ -86,6 +99,7 @@ def test_cached_circle_and_missing_alignment(tmp_path, genome):
 
 
 @needs_minimap2
+@needs_scipy
 def test_no_closed_walk_reason_recorded_and_cached(tmp_path, genome):
     """Two contigs that share no k-mer cannot close: the reason is recorded
     for the caller, and again when the cached result is reused."""
@@ -205,6 +219,7 @@ def test_apply_circle_and_write_fastas(tmp_path):
 
 
 @needs_minimap2
+@needs_scipy
 def test_reads_from_bam_set_copy_number(tmp_path, genome):
     """With reads, a node far below the median depth is removed: a contig's
     private 6 kb insertion that no read supports is not in the circle."""
@@ -274,6 +289,7 @@ def _run_hook(tmp_path, genome, max_input_ratio=4.0):
 
 
 @needs_minimap2
+@needs_scipy
 def test_attach_master_circle_from_cli(tmp_path, genome):
     """The phase 12 hook: a partial set gets the circle, logged and applied."""
     g = genome
@@ -291,3 +307,118 @@ def test_attach_skips_inputs_over_the_size_limit(tmp_path, genome):
     assert not calls.circles
     assert [c.classification for c in clfs] == ["organelle_partial", "organelle_partial"]
     assert not (tmp_path / "organelle_graph").exists()
+
+
+def _write_bam(path, contigs, reads, index):
+    """A BAM with *reads* [(name, seq, contig index, start)] as 1-block
+    alignments."""
+    pysam = pytest.importorskip("pysam")
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"},
+              "SQ": [{"SN": n, "LN": ln} for n, ln in contigs]}
+    with pysam.AlignmentFile(str(path), "wb", header=header) as out:
+        for name, seq, ref_id, start in reads:
+            r = pysam.AlignedSegment(out.header)
+            r.query_name, r.query_sequence = name, seq
+            r.reference_id, r.reference_start = ref_id, start
+            r.cigar = [(0, len(seq))]
+            r.mapping_quality = 60
+            out.write(r)
+    if index:
+        pysam.index(str(path))
+
+
+def test_reads_from_an_unindexed_bam(tmp_path):
+    """An aligned --reads BAM without an index is read whole."""
+    from dnadis.detection.organelle_graph import extract_organelle_reads
+
+    bam = tmp_path / "reads.bam"
+    _write_bam(bam, [("m1", 5000), ("n1", 5000)],
+               [("r1", "ACGT" * 250, 0, 0), ("r2", "ACGT" * 250, 0, 2000),
+                ("r3", "ACGT" * 250, 1, 0)], index=False)
+    assert extract_organelle_reads(bam, ["m1"], tmp_path / "r.fa.gz") == 2
+
+
+@needs_minimap2
+@needs_scipy
+def test_unreadable_bam_builds_the_circle_without_reads(tmp_path, genome):
+    """A read file that cannot be read leaves the circle without read
+    support instead of losing it, and is not cached as read-supported."""
+    g = genome["seq"]
+    bad = tmp_path / "reads.bam"
+    bad.write_text("not a BAM\n")
+    circle = build_master_circle("chrM", {"ctg": g + g[:4000]}, set(), {"chrM": g},
+                                 tmp_path / "og", settings=SETTINGS, bam=bad,
+                                 reads_expected=True)
+    assert circle is not None and circle.reads is False
+    assert _same_circle(circle.sequence, g)
+    # the alignment later gone: the circle above was not read-supported
+    assert build_master_circle("chrM", {"ctg": g + g[:4000]}, set(), {"chrM": g},
+                               tmp_path / "og", settings=SETTINGS,
+                               reads_expected=True) is None
+
+
+def test_containment_ignores_case():
+    """Soft-masked (lowercase) inputs are contained in the uppercase circle."""
+    from dnadis.detection.organelle_graph import kmer_containment
+
+    rng = random.Random(5)
+    s = _rand(rng, 2000)
+    soft = s[:500] + s[500:1500].lower() + s[1500:]
+    assert kmer_containment(s, {"x": soft})["x"] == pytest.approx(1.0)
+
+
+@needs_minimap2
+@needs_scipy
+def test_fragment_dead_end_is_optional_without_reads(tmp_path, genome):
+    """Without reads, sequence only a fragment holds (here a unique tail, a
+    dead end) is optional, so the partial set still closes."""
+    g = genome
+    rng = random.Random(11)
+    contigs = {"m1": g["a"] + g["r"] + g["b"] + g["r"][:1500],
+               "m2": g["r"][1000:] + g["c"] + g["a"][:500],
+               "f1": g["c"][1000:3000] + _rand(rng, 3000)}
+    args = ("chrM", contigs, set(), {"chrM": g["seq"]})
+    assert build_master_circle(*args, tmp_path / "all", settings=SETTINGS) is None
+    circle = build_master_circle(*args, tmp_path / "core", settings=SETTINGS,
+                                 core={"m1", "m2"})
+    assert circle is not None and _same_circle(circle.sequence, g["seq"])
+    assert circle.left_out and circle.identity == pytest.approx(1.0)
+
+
+@needs_scipy
+def test_integer_program_time_limit(genome):
+    """No time left: no solution rather than an unbounded solve."""
+    from dnadis.detection.organelle_graph import min_circulation
+
+    g = build_dbg({"c": genome["seq"]}, {"c"}, K)
+    segs = sorted(g.length)
+    assert min_circulation(g, segs) is not None
+    assert min_circulation(g, segs, time_limit=0) is None
+
+
+def test_attach_setup_failure_keeps_the_call(tmp_path):
+    """An error before the build (here an empty chrM reference) is logged
+    and leaves the partial set as called."""
+    import argparse
+
+    from dnadis.cli import _attach_master_circle
+    from dnadis.models import ReferenceContext
+    from dnadis.utils.distributed import LocalExecutor
+
+    fa = tmp_path / "q.fa"
+    fa.write_text(">m1\nACGT\n>m2\nACGT\n")
+    ref = tmp_path / "chrM_ref.fa"
+    ref.write_text("")
+    calls = OrganelleCalls(partial={"chrM": ["m1", "m2"]},
+                           hits={"m1": _hit("chrM", 0.6, "partial"),
+                                 "m2": _hit("chrM", 0.5, "partial")})
+    clfs = [_clf("m1", "organelle_partial"), _clf("m2", "organelle_partial")]
+    ctx = ReferenceContext.__new__(ReferenceContext)
+    ctx.chrM_ref, ctx.chrC_ref = ref, None
+    args = argparse.Namespace(chrM_circle_min_ratio=1.2, chrM_circle_max_input_ratio=4.0,
+                              organelle_graph_k=K, organelle_repeat_max_div=0.01,
+                              reads_type="lrhq", threads=2)
+    _attach_master_circle(args, calls, clfs, fa, ctx, tmp_path, tmp_path / "asm", set(),
+                          None, False, LocalExecutor(), None)
+    assert not calls.circles and calls.partial["chrM"] == ["m1", "m2"]
+    assert [c.classification for c in clfs] == ["organelle_partial", "organelle_partial"]

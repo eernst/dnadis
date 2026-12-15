@@ -2523,6 +2523,8 @@ def apply_master_circle(
     clf.organelle_ref_cov = circle.ref_coverage
     clf.organelle_query_cov = circle.query_coverage
     clf.organelle_len_ratio = len(circle.sequence) / ref_len if ref_len else None
+    if getattr(circle, "identity", None) is not None:
+        clf.organelle_identity = circle.identity
     clf.organelle_unit = None
     clf.organelle_layout = None
     clf.organelle_graph = circle.summary()

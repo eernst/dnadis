@@ -22,7 +22,7 @@ jobs:
           environment-name: dnadis
           create-args: >-
             python=${{ matrix.python-version }}
-            intervaltree
+            intervaltree scipy
             miniprot gffread blast mm2plus ragtag centrifuger tidk>=0.5.0 pytest pytest-cov
             -c conda-forge -c bioconda
       - name: Run tests
