@@ -84,11 +84,13 @@ copies at ~99% identity, reads as **uninformative** rather than unsupported.
 Size: for a 400 Mb set, ~64 MB per fine class before compression and a few MB coarse; written as
 compressed `.npz`.
 
-**Cache.** `<name>/<name>_classification/hic/<label>.contacts.npz` plus a `.json` record with the
-BAM path, size and mtime, the SHA-1 of every AGP used in the lift, the input FASTA fingerprint,
-`--hic-min-mapq`, the bin sizes and `HIC_INDEX_VERSION`. A matching record is reused; anything
-else rebuilds it. `cleanup` does not remove it (it removes only listed globs). Under `--cluster`
-the build is one job (pysam is single-pass; about 10–20 min for 8–10 GB BAMs).
+**Cache.** `<work>/hic/<name>.<bam stem>.contacts.npz`, in the misjoin work folder (`misjoin_work/`
+of the results folder, or `--work-dir`), plus a `.json` record with the BAM path, size and mtime,
+the SHA-1 of every AGP used in the lift, the input sequences and lengths, `--hic-min-mapq`, the bin
+sizes and `HIC_INDEX_VERSION`. A matching record is reused; anything else rebuilds it. `cleanup`
+does not remove it (it removes only listed globs). Under `--cluster` the build is one job, submitted
+only when the cache is stale. Measured: 3–4 min and 1.5 GB for the La9669 BAMs (7.5–10 GB, 39–55 M
+pairs), at about 0.2 M pairs/s with pysam.
 
 ## Phase 2: misjoin evidence
 
@@ -112,10 +114,19 @@ from its ends and from every tested point, are measured with the same h. They gi
 `--hic-min-controls` (10), controls are pooled from every sequence of the assembly at the same h,
 flagged `hic_genome_controls`.
 
-**Informativeness.** The unique-class marginal of each flank, `[x−h, x)` and `[x, x+h)`, is
-compared with the median flank marginal at the controls. A flank below `--hic-anchor-min-ratio`
-(0.5) of it cannot test the join: flag `hic_low_mapq` when its all-class marginal is not low
-(pairs there but not placed uniquely), else `hic_low_coverage`.
+**Informativeness.** The unique-class marginal of each near flank, `[x−f, x)` and `[x, x+f)` with
+f = min(h, 100 kb) (crossing pairs come mostly from near the point), is compared with the median
+near-flank marginal at the controls. A flank below `--hic-anchor-min-ratio` (0.5) of it cannot test
+the join: flag `hic_low_mapq` when its all-class marginal is not low (pairs there but not placed
+uniquely), else `hic_low_coverage`. Controls are held to the same standard: those whose flanks fall
+below the threshold are dropped before the median and 5th percentile are taken. In the La9669 A2
+sets, where A2 and A2' are 98.6% identical and most pairs place at MAPQ < 10, unfiltered controls
+had a 5th percentile of 1–5 pairs at 100 kb, which left almost every join without power.
+
+**Low-MAPQ crossing.** A window that would contradict, but whose crossing pairs at any MAPQ reach
+`--hic-support-ratio` × the controls' any-MAPQ median, is flagged `hic_low_mapq` and left
+uninformative: the join may be present, with its pairs placed on the other copy. (A2h2 scaffold_2
+at 5.87 Mb: 0 unique crossing pairs at 1 Mb against a median of 241, but 1,261 at low MAPQ.)
 
 **Verdict per window**, with power when `ctrl_p05 ≥ --hic-min-expected` (20 pairs), the controls
 suffice and both flanks are informative:
@@ -132,9 +143,15 @@ values.
 
 **Trans partners.** For each flank, the coarse bins within h, the strongest partner *end*: an end
 is the outer min(1 Mb, half the length) of another input sequence, or of the same sequence when
-farther than 1 Mb along it. The score is observed / expected, with expected = marginal(flank) ×
-marginal(end) / total, so the largest chromosome is not every flank's partner, as raw counts make
-it in kss015.
+farther than 1 Mb along it. The score is observed / expected. Expected is the product of the two
+ranges' factors, where a coarse bin's factor is its unique coverage × sqrt(2 × all unique trans
+pairs) / total unique coverage. Coverage, not the trans marginal, is the base: with trans marginals,
+the true partner end, which takes most of a flank's trans pairs, looked as expected as any other.
+The normalization keeps the largest chromosome from being every flank's partner, as raw counts make
+it in kss015. It also fixes end orientation where coverage is uneven: A2h2 scaffold_24's L end
+has 294 pairs with scaffold_14:L against 128 for its R end, but per unit coverage the contacts rise
+steadily toward the R end (0.013 → 0.09–0.19 per covered pair), and the table ranks s14L–s24R
+first.
 
 **Rules** (`apply_hic()`, after reads and partner reads, before `apply_read_power()`; `Hi-C` means
 the junction's verdict at all its breaks):

@@ -1,0 +1,127 @@
+"""Rules that apply Hi-C and AGP evidence to misjoin calls (misjoin/hic.py)."""
+import pytest
+
+from dnadis.hic import agp as ag
+from dnadis.hic import evidence as he
+from dnadis.misjoin import hic as mh
+from dnadis.misjoin import identify as idf
+from dnadis.misjoin.junctions import Junction, Side
+
+
+def _side(ref, qs, qe):
+    return Side(ref, "A", 0, "+", qe - qs, qs, qe, 0, qe - qs)
+
+
+def _jc(call="misjoin", action="break", flags=(), verdicts=("contradicts",), pos=200_000,
+        kind="single"):
+    j = Junction("c1", 400_000, 1, _side("chr1A", 0, 199_000), _side("chr2A", 201_000, 400_000),
+                 199_000, 201_000)
+    lo, hi = (pos, pos + 100) if kind == "scaffold_gap" else (pos, pos)
+    jc = idf.JunctionCall("asm", j, call, action, "medium", [idf.Break(pos, lo, hi, kind)])
+    jc.flags = list(flags)
+    jc.hic = [None if v is None else he.PointEvidence(he.Point("c1", pos, 1, 1), [], verdict=v)
+              for v in verdicts]
+    return jc
+
+
+def test_junction_verdict():
+    E = lambda v: he.PointEvidence(he.Point("c", 0, 0, 0), [], verdict=v)
+    assert mh.junction_verdict([]) == ""
+    assert mh.junction_verdict([None]) == ""
+    assert mh.junction_verdict([E("contradicts"), E("contradicts")]) == "contradicts"
+    # a break interval with two ends: one supported end supports the join
+    assert mh.junction_verdict([E("contradicts"), E("supports")]) == "supports"
+    assert mh.junction_verdict([E("contradicts"), None]) == "uninformative"
+    assert mh.junction_verdict([E("uninformative")]) == "uninformative"
+
+
+def test_contradicting_hic_confirms_sister_break():
+    jc = _jc()
+    mh.apply_hic(jc, break_scaffold_gaps=False)
+    assert (jc.action, jc.confidence) == ("break", "high")
+    assert "hic_contradicts" in jc.flags
+    # apply_read_power leaves a Hi-C-confirmed break at high
+    idf.apply_read_power(jc, True, idf.IdentifyParams())
+    assert jc.confidence == "high"
+
+
+def test_contradicting_hic_lifts_sister_precautions():
+    jc = _jc(action="review", flags=("sparse_sides",))
+    mh.apply_hic(jc, False)
+    assert (jc.action, jc.confidence) == ("break", "high")
+    # not when reads show the joined sequence
+    jc = _jc(action="review", flags=("sparse_sides", "reads_span"))
+    mh.apply_hic(jc, False)
+    assert jc.action == "review"
+
+
+def test_scaffold_gap_break_needs_break_scaffold_gaps():
+    jc = _jc(action="review", flags=("scaffold_gap",), kind="scaffold_gap")
+    mh.apply_hic(jc, False)
+    assert jc.action == "review" and "hic_contradicts" in jc.flags
+    jc = _jc(action="review", flags=("scaffold_gap",), kind="scaffold_gap")
+    mh.apply_hic(jc, True)
+    assert (jc.action, jc.confidence) == ("break", "high")
+    # a Hi-C-confirmed gap break escapes the medium cap of apply_read_power
+    idf.apply_read_power(jc, False, idf.IdentifyParams(break_scaffold_gaps=True))
+    assert jc.confidence == "high"
+
+
+def test_supporting_hic_never_breaks():
+    jc = _jc(verdicts=("supports",))
+    mh.apply_hic(jc, True)
+    assert (jc.action, jc.confidence) == ("review", "low") and "hic_supports" in jc.flags
+    jc = _jc(verdicts=("supports",), flags=("reads_span",))
+    mh.apply_hic(jc, True)
+    assert jc.action == "keep"
+
+
+def test_uninformative_hic_changes_nothing():
+    jc = _jc(action="break", verdicts=("uninformative",))
+    mh.apply_hic(jc, True)
+    assert (jc.action, jc.confidence) == ("break", "medium")
+    assert jc.flags == ["hic_uninformative"]
+    jc = _jc(verdicts=())
+    mh.apply_hic(jc, True)
+    assert jc.flags == []
+
+
+def test_contradicted_kept_join_goes_to_review():
+    jc = _jc(call="sister_supported", action="keep")
+    mh.apply_hic(jc, True)
+    assert (jc.action, jc.confidence) == ("review", "low")
+    # a review call other than a misjoin is only flagged
+    jc = _jc(call="ambiguous", action="review")
+    mh.apply_hic(jc, True)
+    assert jc.action == "review" and "hic_contradicts" in jc.flags
+
+
+def test_curator_join_never_broken():
+    ah = mh.AssemblyHic("asm", {"c1": 400_000}, curator_joins={"c1": [(199_950, 200_050)]})
+    jc = _jc()
+    mh.apply_hic(jc, True)
+    mh.apply_curator(jc, ah, tol=2_000)
+    assert (jc.action, jc.confidence, jc.agp_edit) == ("keep", "high", "curator_join")
+    assert "curator_join_contradicted" in jc.flags
+    row = idf.call_rows(jc)[0]
+    assert row["agp_edit"] == "curator_join"
+    # a curator join elsewhere on the contig leaves the call alone
+    far = mh.AssemblyHic("asm", {"c1": 400_000}, curator_joins={"c1": [(50_000, 50_100)]})
+    jc = _jc()
+    mh.apply_curator(jc, far, tol=2_000)
+    assert jc.action == "break" and not jc.agp_edit
+
+
+def test_curator_break_reported():
+    edit = ag.AgpEdit("curator_break", (("c1", 200_000),), (), "baseline_join", 0, 0, "c1")
+    ah = mh.AssemblyHic("asm", {"c1": 400_000}, edits=[edit])
+    jc = _jc()
+    mh.mark_curator_breaks(jc, ah, tol=2_000)
+    assert jc.agp_edit == "curator_break" and jc.action == "break"
+
+
+def test_misjoin_columns_cover_values():
+    jc = _jc()
+    w = he.HicParams().windows
+    assert set(mh.misjoin_values(jc, 0, w)) == set(mh.misjoin_columns(w))
+    assert set(mh.misjoin_columns(w)) <= set(idf.COLUMNS)

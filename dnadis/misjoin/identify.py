@@ -144,6 +144,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from dnadis.detection.telomere import DEFAULT_TELOMERE_MOTIF, telomere_arrays
+from dnadis.misjoin import hic as mh
 from dnadis.misjoin import reads as rd
 from dnadis.misjoin import sisters as sis
 from dnadis.misjoin.junctions import (
@@ -179,7 +180,9 @@ COLUMNS = [
     "different_copy_sisters", "same_copy_sisters",
     "reads_split", "reads_split_pos", "reads_split_through", "reads_spanning",
     "reads_spanning_any_mapq", "expected_spanning", "p_no_spanning",
-    "partner_junction", "read_partner", "flags", "evidence",
+    "partner_junction", "read_partner",
+    *mh.misjoin_columns(mh.HicSettings().evidence.windows),
+    "flags", "evidence",
 ]
 
 
@@ -218,6 +221,7 @@ class IdentifyParams:
     power_anchor_bp: int = 5_000
     sisters: sis.SisterParams = field(default_factory=sis.SisterParams)
     reads: rd.ReadParams = field(default_factory=rd.ReadParams)
+    hic: mh.HicSettings = field(default_factory=mh.HicSettings)
 
 
 def check_params(p: IdentifyParams) -> None:
@@ -272,6 +276,8 @@ class JunctionCall:
     any_mapq_reads: List[rd.ReadEvidence] = field(default_factory=list)
     copy_placement: Dict[str, str] = field(default_factory=dict)   # sister -> same | different
     power: List[Optional[rd.ReadPower]] = field(default_factory=list)   # per break
+    hic: List = field(default_factory=list)       # per break: hic.evidence.PointEvidence
+    agp_edit: str = ""                             # curator_join | curator_break
 
 
 # ---------------------------------------------------------------------------
@@ -868,7 +874,7 @@ def apply_read_power(jc: JunctionCall, read_evidence: bool, p: IdentifyParams) -
     * ``reads_inconclusive``: otherwise (a few reads cross, or their absence
       is not unlikely enough).
     """
-    if jc.action != "break" or any(f in jc.flags for f in _READ_CONFIRMED):
+    if jc.action != "break" or any(f in jc.flags for f in _READ_CONFIRMED + (mh.HIC_CONFIRMED,)):
         return
     cap = {"high": "medium"}
     if "scaffold_gap" in jc.flags:
@@ -1014,6 +1020,11 @@ def _evidence_text(jc: JunctionCall) -> str:
         what = "the same join" if kind == "same" else "the reciprocal product"
         parts.append(f"reads at any MAPQ, secondary alignments included: {any_mapq}; {what} at {pid} (junction positions within "
                      f"{d:,} bp on the reference) is kept by {span} uniquely placed spanning reads")
+    hic = mh.evidence_text(jc)
+    if hic:
+        parts.append(hic)
+    if jc.agp_edit:
+        parts.append(jc.agp_edit.replace("_", " ") + " in the AGP")
     return "; ".join(parts)
 
 
@@ -1093,6 +1104,7 @@ def call_rows(jc: JunctionCall) -> List[Dict[str, str]]:
             "p_no_spanning": f"{pw.p_none:.3g}" if pw else None,
             "partner_junction": jc.partner,
             "read_partner": jc.read_partner[0] if jc.read_partner else None,
+            **mh.misjoin_values(jc, i, mh.HicSettings().evidence.windows),
             "flags": ",".join(jc.flags),
             "evidence": _evidence_text(jc),
         }
@@ -1167,6 +1179,7 @@ class IdentifyInputs:
     bams: Dict[str, Path] = field(default_factory=dict)
     cram_reference: Optional[Path] = None
     derived: Dict[str, Set[str]] = field(default_factory=dict)   # assembly -> assemblies sharing its contigs
+    hic: Dict[str, mh.HicInputs] = field(default_factory=dict)   # assembly -> Hi-C BAM and AGPs
 
 
 def discover_read_alignments(
@@ -1556,6 +1569,7 @@ def identify(
     contigs: Optional[Dict[str, Set[str]]] = None,
     executor=None,
     cluster_config=None,
+    out_dirs: Optional[Dict[str, Path]] = None,
 ) -> Dict[str, List[JunctionCall]]:
     """Call every junction of every target assembly.
 
@@ -1566,6 +1580,12 @@ def identify(
     are judged from a contig's neighbouring junctions, and a partner's
     shared segment can set two breaks.  *executor*/*cluster_config* submit
     the sister alignments as SLURM jobs (see ``_run_alignments``).
+
+    With Hi-C or AGP inputs (*inputs.hic*), the AGP joins count as scaffold
+    gaps, junctions at curator joins are kept, and Hi-C verdicts apply
+    (``hic.py``); ``<name>.hic_joins.tsv``, ``<name>.hic_ends.tsv`` and
+    ``<name>.agp_edits.tsv`` go to *out_dirs* (default: each assembly's
+    folder).
     """
     check_params(params)
     junctions: Dict[str, List[Junction]] = {}
@@ -1676,6 +1696,17 @@ def identify(
                                             by_name, seqs, work_dir, params))
 
     gaps = {name: read_gaps(inputs.targets[name].path("gaps.bed")) for name in junctions}
+    gaps_bed = {name: {c: list(g) for c, g in gs.items()} for name, gs in gaps.items()}
+    hic: Dict[str, mh.AssemblyHic] = {}
+    for name in junctions:
+        hi = inputs.hic.get(name)
+        if hi is None or (hi.bam is None and hi.agp is None):
+            continue
+        out_dir = (out_dirs or {}).get(name, inputs.targets[name].directory)
+        hic[name] = mh.prepare(name, inputs.targets[name].directory, hi, params.hic, threads,
+                               executor, cluster_config, out_dir=out_dir, work_dir=work_dir)
+        for c, gs in hic[name].join_gaps().items():
+            gaps[name].setdefault(c, []).extend(gs)
     read_params = junction_read_params(params)
     out: Dict[str, List[JunctionCall]] = {}
     for name, js in junctions.items():
@@ -1732,7 +1763,21 @@ def identify(
                         _other_intervals(jc, calls), params, name)
             _warn_low_mapq(name, calls, haplotypes=_haplotypes_in_one_alignment(bam))
             bam.close()
+        ah = hic.get(name)
+        if ah is not None and ah.evidence is not None:
+            rows = mh.test_points(calls, ah, gaps_bed[name], params.repeat_edge_tol)
+            for jc in calls:
+                mh.apply_hic(jc, params.break_scaffold_gaps)
+            out_dir = (out_dirs or {}).get(name, inputs.targets[name].directory)
+            mh.write_joins_tsv(name, rows, ah, out_dir / f"{name}.hic_joins.tsv")
+            mh.write_ends_tsv(name, ah, out_dir / f"{name}.hic_ends.tsv")
+            n = {v: sum(r.evidence is not None and r.evidence.verdict == v for r in rows)
+                 for v in ("supports", "contradicts", "uninformative")}
+            logger.info(f"{name}: Hi-C at {len(rows)} input joins: {n['supports']} supported, "
+                        f"{n['contradicts']} contradicted, {n['uninformative']} uninformative")
         for jc in calls:
             apply_read_power(jc, with_reads, params)
+            mh.apply_curator(jc, ah, params.repeat_edge_tol)
+            mh.mark_curator_breaks(jc, ah, params.repeat_edge_tol)
         out[name] = calls
     return out

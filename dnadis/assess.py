@@ -88,7 +88,7 @@ def run_misjoin_calls(
     """
     from dnadis.misjoin import identify as idf
     from dnadis.misjoin import sisters as sis
-    from dnadis.misjoin.cli import derived_pairs, identify_params_from_args
+    from dnadis.misjoin.cli import derived_pairs, hic_inputs_from_args, identify_params_from_args
     from dnadis.misjoin.fusion_check import annotate_rearrangements_tsv
 
     clear_assembly_context()
@@ -114,11 +114,13 @@ def run_misjoin_calls(
             args, telomere_motif if telomere_motif is not None
             else idf.IdentifyParams().telomere_motif, prefix="misjoin-")
         inputs = idf.IdentifyInputs(targets=outputs, sisters=sisters, fastas=fastas,
-                                    bams=bams, derived=derived)
+                                    bams=bams, derived=derived,
+                                    hic=hic_inputs_from_args(args, set(outputs)))
         logger.info(
             f"Misjoin calls on {len(outputs)} assemblies; sisters: {len(sisters)} assemblies "
             f"(each assembly's own left out)"
-            + (f"; reads for {', '.join(sorted(bams))}" if bams else "; no read alignments"))
+            + (f"; reads for {', '.join(sorted(bams))}" if bams else "; no read alignments")
+            + (f"; Hi-C or AGP for {', '.join(sorted(inputs.hic))}" if inputs.hic else ""))
         calls = idf.identify(inputs, Path(output_dir) / "misjoin_work", params,
                              threads=args.threads, executor=executor,
                              cluster_config=cluster_config)
