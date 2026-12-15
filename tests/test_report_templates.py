@@ -870,3 +870,20 @@ def test_comparison_sorts_by_ref_coverage_identity():
     assert "coalesce(as.numeric(ref_coverage_identity)" in block
     assert "as.numeric(mean_identity)" in block
     assert "all_summary_df" not in block
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_organelle_length_reads_the_circle_length():
+    """A chrM contig with a constructed circle reports the circle's length;
+    a cut unit its unit's; other contigs their own."""
+    common = Path(__file__).resolve().parents[1] / "dnadis" / "output" / "reports" / "common.R"
+    script = f"""
+    suppressMessages(source("{common}"))
+    x <- organelle_unit_length(c(900000, 160000, 50000),
+                               c(NA, "1001-155000(+)", NA),
+                               c("circle;len=600123;inputs=4", NA, ""))
+    cat(paste(sprintf("%.0f", x), collapse = ","))
+    """
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip().split(",")[-3:] == ["600123", "154000", "50000"]

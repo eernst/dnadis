@@ -56,6 +56,11 @@ _WORKDIR_BULK = [
     "read_depth/*.mosdepth.*.dist.txt",
     "read_depth/*.mosdepth.summary.txt",
     "read_depth/downsampled_reads*",
+    # chrM master circle: reads vs nodes (the circle is cached in *.circle.json)
+    "organelle_graph/*.paf",
+    "organelle_graph/*.paf.err",
+    "organelle_graph/*.targets.fa",
+    "organelle_graph/*.tmp",
 ]
 
 # Read alignments behind the depth track (present with --keep-depth-bam).

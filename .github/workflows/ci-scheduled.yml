@@ -21,7 +21,7 @@ jobs:
           environment-name: dnadis
           create-args: >-
             python=${{ matrix.python-version }}
-            intervaltree
+            intervaltree scipy
             miniprot gffread blast mm2plus ragtag centrifuger tidk>=0.5.0 pytest
             -c conda-forge -c bioconda
       - name: Run tests
@@ -71,7 +71,7 @@ jobs:
           environment-name: dnadis
           create-args: >-
             python=${{ steps.latest.outputs.python }}
-            intervaltree
+            intervaltree scipy
             miniprot gffread blast mm2plus ragtag centrifuger tidk>=0.5.0 pytest
             -c conda-forge -c bioconda
       - name: Capture conda versions

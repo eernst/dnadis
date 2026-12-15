@@ -707,6 +707,9 @@ def no_haplotype_alignment_reason(mode: str, split: Optional[bool]) -> str:
 
 # Read mapping preset for the chrM graph, by --reads-type
 _ORGANELLE_GRAPH_PRESETS = {"lrhq": "lr:hq", "r9": "map-ont", "sr": "sr"}
+# Min read alignment (bp) counted toward chrM node depth for short reads
+# (long reads: GraphSettings.min_aln, 1 kb)
+_ORGANELLE_GRAPH_SR_MIN_ALN = 100
 
 
 def _organelle_graph_spec(cluster_config):
@@ -736,35 +739,46 @@ def _attach_master_circle(
                     f"contig longer than {args.chrM_circle_min_ratio} x the reference)")
         return
     carrier, inputs = picked
-    refs = read_fasta_sequences(ref_ctx.chrM_ref)
-    ref_name = calls.ref_name.get("chrM", "chrM")
-    ref = {ref_name: refs[ref_name]} if ref_name in refs else dict([next(iter(refs.items()))])
-    chrC = [calls.chrC_contig] if calls.chrC_contig else list(calls.partial.get("chrC", []))
-    seqs = _read_selected_sequences(qry, set(inputs) | set(chrC))
-    decoy = {f"decoy_{c}": seqs[c] for c in chrC if c in seqs}
-    if not decoy and ref_ctx.chrC_ref:
-        decoy = {f"decoy_{n}": s for n, s in read_fasta_sequences(ref_ctx.chrC_ref).items()}
-    total = sum(len(seqs[c]) for c in inputs)
-    ref_len = len(next(iter(ref.values())))
-    if total > args.chrM_circle_max_input_ratio * ref_len:
-        logger.info(f"chrM master circle: not built ({len(inputs)} chrM contigs, {total:,} bp, "
-                    f"over --chrM-circle-max-input-ratio {args.chrM_circle_max_input_ratio} "
-                    f"x the reference's {ref_len:,} bp)")
-        return
-    logger.info(f"chrM master circle: {len(inputs)} chrM contigs "
-                f"({total:,} bp), reads "
-                f"{'from ' + str(alignment) if alignment else 'none'}")
+    # the call itself: the complete contig, or every partial set member
+    core = set(calls.partial.get("chrM", [])) | {carrier}
     try:
+        refs = read_fasta_sequences(ref_ctx.chrM_ref)
+        if not refs:
+            raise ValueError(f"no sequence in {ref_ctx.chrM_ref}")
+        ref_name = calls.ref_name.get("chrM", "chrM")
+        ref = {ref_name: refs[ref_name]} if ref_name in refs else dict([next(iter(refs.items()))])
+        chrC = [calls.chrC_contig] if calls.chrC_contig else list(calls.partial.get("chrC", []))
+        seqs = _read_selected_sequences(qry, set(inputs) | set(chrC))
+        missing = sorted(set(inputs) - set(seqs))
+        if missing:
+            raise ValueError(f"chrM contigs not in {qry}: {', '.join(missing)}")
+        decoy = {f"decoy_{c}": seqs[c] for c in chrC if c in seqs}
+        if not decoy and ref_ctx.chrC_ref:
+            decoy = {f"decoy_{n}": s for n, s in read_fasta_sequences(ref_ctx.chrC_ref).items()}
+        total = sum(len(seqs[c]) for c in inputs)
+        ref_len = len(next(iter(ref.values())))
+        if total > args.chrM_circle_max_input_ratio * ref_len:
+            logger.info(f"chrM master circle: not built ({len(inputs)} chrM contigs, {total:,} bp, "
+                        f"over --chrM-circle-max-input-ratio {args.chrM_circle_max_input_ratio} "
+                        f"x the reference's {ref_len:,} bp)")
+            return
+        logger.info(f"chrM master circle: {len(inputs)} chrM contigs "
+                    f"({total:,} bp), reads "
+                    f"{'from ' + str(alignment) if alignment else 'none'}")
+        settings = GraphSettings(k=args.organelle_graph_k, max_div=args.organelle_repeat_max_div)
+        if args.reads_type == "sr":
+            # short reads: depth from their own alignments, no 1 kb minimum
+            settings.min_aln = _ORGANELLE_GRAPH_SR_MIN_ALN
         circle = executor.submit(
             build_master_circle,
             "chrM", {c: seqs[c] for c in inputs}, set(circular) & set(inputs), ref,
             work_dir / "organelle_graph",
             threads=max(1, getattr(resource_spec, "cores", 0) or args.threads),
-            settings=GraphSettings(k=args.organelle_graph_k,
-                                   max_div=args.organelle_repeat_max_div),
+            settings=settings,
             bam=alignment, decoy=decoy,
             read_preset=_ORGANELLE_GRAPH_PRESETS.get(args.reads_type, "map-ont"),
             tables_prefix=outprefix, reads_expected=have_reads,
+            core=core, bam_reference=qry,
             resource_spec=resource_spec,
         ).result()
     except Exception as e:  # optional: the contigs stay as called
@@ -1858,12 +1872,20 @@ def _run_assembly_phases(
     # chrM master circle: built from every chrM contig, with the reads on
     # them while the depth alignment still exists
     if getattr(args, "chrM_master_circle", "off") == "auto" and ref_ctx.chrM_ref:
+        # With --skip-depth this run made no alignment: only aligned --reads
+        # given as input count (an aligned_reads.sorted.bam left by an
+        # earlier run may not match), and no read-supported circle is expected
+        depth_ran = bool(reads) and not args.skip_depth
+        circle_bam = alignment if depth_ran or (alignment is not None and alignment == reads) \
+            else None
         _attach_master_circle(
             args, organelle_calls, classifications, qry, ref_ctx, work_dir, outprefix,
             circular_contigs if circular_known else set(),
-            alignment, bool(reads), executor,
+            circle_bam, depth_ran, executor,
             _organelle_graph_spec(cluster_config) if use_cluster else None,
         )
+        # a partial set may now be a complete chrM (build_assembly_result())
+        chrM_contig = organelle_calls.chrM_contig
         assign_contig_names(
             classifications, qry_lengths, args.add_subgenome_suffix,
             ref_norm_to_orig=ref_norm_to_orig, overwrite=True,
