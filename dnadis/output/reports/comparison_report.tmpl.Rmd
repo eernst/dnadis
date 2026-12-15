@@ -26,7 +26,7 @@ params:
   # Version of the TSV columns and values this template reads.  Bump it when
   # the template starts to need columns or values that older dnadis runs did
   # not write; refresh_reports.py then refuses to re-render older outputs.
-  output_schema: 12
+  output_schema: 11
 output:
   html_document:
     self_contained: __SELF_CONTAINED__
@@ -3807,7 +3807,10 @@ arr_tbl %>%
 require_columns(comp_df, c("chrC_ref_cov", "chrM_ref_cov", "chrC_ref_name", "chrM_ref_name"),
                 "comparison_summary.tsv")
 # Extract organelle contigs (one complete contig, or a partial set) per assembly
-require_columns(all_summary_df, c("organelle_unit", "organelle_graph"), "contig_summary.tsv")
+require_columns(all_summary_df, c("organelle_unit"), "contig_summary.tsv")
+# organelle_graph (a chrM master circle): missing in runs from before it
+# existed, which had no circles
+if (!"organelle_graph" %in% names(all_summary_df)) all_summary_df$organelle_graph <- NA_character_
 org_df <- all_summary_df %>%
   filter(classification %in% c("organelle_complete", "organelle_partial")) %>%
   mutate(length = organelle_unit_length(length, organelle_unit, organelle_graph)) %>%

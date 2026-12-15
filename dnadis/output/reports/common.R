@@ -237,6 +237,14 @@ organelle_unit_length <- function(length, unit, graph = NA_character_) {
          ifelse(is.na(unit_len), as.numeric(length), unit_len))
 }
 
+# Input contigs of a chrM master circle (organelle_graph "circle;...;inputs=N;...")
+circle_inputs <- function(graph) {
+  graph <- ifelse(is.na(graph), "", as.character(graph))
+  vapply(regmatches(graph, regexec("(^|;)inputs=(\\d+)", graph)), function(m) {
+    if (length(m) == 3) as.integer(m[3]) else NA_integer_
+  }, integer(1))
+}
+
 save_pdf <- function(path, plot, width = 7.2, height = 5, dpi = 300) {
   dev <- if (capabilities("cairo")) cairo_pdf else "pdf"
   invisible(ggsave(path, plot, width = width, height = height, dpi = dpi, device = dev))
