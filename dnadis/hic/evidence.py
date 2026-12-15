@@ -376,7 +376,7 @@ class HicEvidence:
         if flank_tm <= 0:
             return ""
         best = None
-        for label, s, ea, eb in self.ends():
+        for label, s, ea, eb in self.ends(self.p.min_end_seq):
             if s == seq:
                 # own ends only when farther than end_bp from the flank
                 if ea < b + self.p.end_bp // self.idx.params.coarse_bin and eb > a - (

@@ -142,7 +142,7 @@ are calibrated on the validation sets before they are fixed; the defaults above 
 values.
 
 **Trans partners.** For each flank, the coarse bins within h, the strongest partner *end*: an end
-is the outer min(1 Mb, half the length) of another input sequence, or of the same sequence when
+is the outer min(1 Mb, half the length) of another input sequence of at least 1 Mb (in kss015 a 616 kb repeat-rich contig, with little unique coverage, was every flank's partner otherwise), or of the same sequence when
 farther than 1 Mb along it. The score is observed / expected. Expected is the product of the two
 ranges' factors, where a coarse bin's factor is its unique coverage × sqrt(2 × all unique trans
 pairs) / total unique coverage. Coverage, not the trans marginal, is the base: with trans marginals,
