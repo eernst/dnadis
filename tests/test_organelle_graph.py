@@ -224,3 +224,36 @@ def test_reads_from_bam_set_copy_number(tmp_path, genome):
     nodes = (tmp_path / "asm.chrM_graph.nodes.tsv").read_text()
     assert "removed_unsupported" in nodes
     assert not (tmp_path / "og" / "chrM.reads.fa.gz").exists()
+
+
+@needs_minimap2
+def test_attach_master_circle_from_cli(tmp_path, genome):
+    """The phase 12 hook: a partial set gets the circle, logged and applied."""
+    import argparse
+
+    from dnadis.cli import _attach_master_circle
+    from dnadis.models import ReferenceContext
+    from dnadis.utils.distributed import LocalExecutor
+
+    g = genome
+    seqs = {"m1": g["a"] + g["r"] + g["b"] + g["r"][:1500],
+            "m2": g["r"][1000:] + g["c"] + g["a"][:500]}
+    fa = tmp_path / "q.fa"
+    fa.write_text("".join(f">{k}\n{v}\n" for k, v in seqs.items()))
+    ref = tmp_path / "chrM_ref.fa"
+    ref.write_text(f">chrM\n{g['seq']}\n")
+    calls = OrganelleCalls(partial={"chrM": ["m1", "m2"]},
+                           hits={"m1": _hit("chrM", 0.6, "partial"),
+                                 "m2": _hit("chrM", 0.5, "partial")})
+    clfs = [_clf("m1", "organelle_partial", len(seqs["m1"])),
+            _clf("m2", "organelle_partial", len(seqs["m2"]))]
+    ctx = ReferenceContext.__new__(ReferenceContext)
+    ctx.chrM_ref, ctx.chrC_ref = ref, None
+    args = argparse.Namespace(chrM_circle_min_ratio=1.2, organelle_graph_k=K,
+                              organelle_repeat_max_div=0.01, reads_type="lrhq", threads=2)
+    _attach_master_circle(args, calls, clfs, fa, ctx, tmp_path, tmp_path / "asm", set(),
+                          None, False, LocalExecutor(), None)
+    assert "chrM" in calls.circles and calls.chrM_contig == "m1"
+    assert _same_circle(calls.circles["chrM"].sequence, g["seq"])
+    assert clfs[0].classification == "organelle_complete"
+    assert clfs[1].classification == "organelle_fragment"

@@ -722,6 +722,8 @@ def _attach_master_circle(
     """--chrM-master-circle auto: build the chrM circle from every chrM
     contig and attach it to the chrM call (organelle_graph.py). Optional:
     on any failure the call stays as it was."""
+    from dnadis.utils.logging_config import get_logger
+    logger = get_logger("cli")
     from dnadis.classification.classifier import apply_master_circle
     from dnadis.detection.organelle import _read_selected_sequences
     from dnadis.detection.organelle_graph import (
