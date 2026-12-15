@@ -422,3 +422,31 @@ def test_attach_setup_failure_keeps_the_call(tmp_path):
                           None, False, LocalExecutor(), None)
     assert not calls.circles and calls.partial["chrM"] == ["m1", "m2"]
     assert [c.classification for c in clfs] == ["organelle_partial", "organelle_partial"]
+
+
+@needs_minimap2
+@needs_scipy
+def test_fragment_only_sequence_kept_when_the_circle_closes(tmp_path, genome):
+    """Without reads, sequence only a fragment holds stays required while a
+    circle through every node exists: here B, which the call's contig
+    skips by passing from R straight to C."""
+    g = genome
+    contigs = {"m1": g["a"] + g["r"] + g["c"] + g["a"][:500],
+               "f1": g["r"][-1000:] + g["b"] + g["r"][:1000]}
+    circle = build_master_circle("chrM", contigs, set(), {"chrM": g["seq"]}, tmp_path,
+                                 settings=SETTINGS, core={"m1"})
+    assert circle is not None and _same_circle(circle.sequence, g["seq"])
+    assert not circle.left_out
+
+
+def test_master_circle_reads_choice(tmp_path):
+    """The depth step's alignment only when it ran this run; an aligned
+    --reads input also with --skip-depth."""
+    from dnadis.cli import _master_circle_reads
+
+    fq, bam, aligned = tmp_path / "r.fq.gz", tmp_path / "aligned_reads.sorted.bam", tmp_path / "a.bam"
+    assert _master_circle_reads(fq, False, bam) == (bam, True)
+    assert _master_circle_reads(fq, False, None) == (None, True)
+    assert _master_circle_reads(fq, True, bam) == (None, False)      # left by an earlier run
+    assert _master_circle_reads(aligned, True, aligned) == (aligned, False)
+    assert _master_circle_reads(None, False, None) == (None, False)

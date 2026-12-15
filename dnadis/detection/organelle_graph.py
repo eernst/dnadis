@@ -1015,10 +1015,10 @@ def build_master_circle(
     *bam_reference*) is given. A BAM that cannot be read leaves the circle
     without read support.
 
-    Without read support, the nodes in *core* contigs (the organelle call:
-    its complete contig or partial set) are required and the others
-    (sequence found only in fragments) optional; without *core*, every
-    node is required.
+    Without read support every node is required; when no closed walk
+    passes them all and *core* is given (the organelle call: its complete
+    contig or partial set), the nodes found only in other contigs
+    (fragments) are made optional and the program is solved again.
 
     *decoy* sequences (the assembly's plastid contigs) take the reads that
     belong to them. Node and junction tables are written to
@@ -1094,13 +1094,21 @@ def build_master_circle(
                         f"on the contigs")
         if n_reads:
             paf = work_dir / f"{organelle}.reads_vs_nodes.paf"
-            _map_reads({s: g.seq[s] for s in segs_all}, decoy, reads_fa, paf, read_preset,
-                       threads, settings.min_aln)
-            depth, blocks = node_depth(paf, g.length, settings.min_ident, settings.min_aln)
-            if not any(depth.values()):
-                logger.warning(f"{organelle} graph: no read aligns to the nodes; "
+            try:
+                _map_reads({s: g.seq[s] for s in segs_all}, decoy, reads_fa, paf, read_preset,
+                           threads, settings.min_aln)
+                depth, blocks = node_depth(paf, g.length, settings.min_ident, settings.min_aln)
+            except (OSError, ValueError, IndexError, RuntimeError) as e:
+                logger.warning(f"{organelle} graph: mapping the reads to the nodes failed ({e}); "
                                f"building the circle without read support")
                 depth, blocks = {}, {}
+                bam_stat = None
+                paf.with_name(paf.name + ".tmp").unlink(missing_ok=True)
+            else:
+                if not any(depth.values()):
+                    logger.warning(f"{organelle} graph: no read aligns to the nodes; "
+                                   f"building the circle without read support")
+                    depth, blocks = {}, {}
         reads_fa.unlink(missing_ok=True)
 
     removed: Set[str] = set()
@@ -1122,24 +1130,29 @@ def build_master_circle(
             caps = {s: max(1, round(depth[s] / unit)) for s in segs_all if s not in removed}
         else:
             unit = None
-    elif core is not None:
-        # No read depth to tell sequence apart: what only fragments hold
-        # (a chimeric or nuclear end, a piece nothing else continues) can
-        # be a dead end no closed walk passes, so it is optional
-        core_seqs = {n: s for n, s in seqs.items() if n in core}
-        core_circ = set(circular) & set(core_seqs)
-        optional = {s for s in segs_all if not _occurs(core_seqs, g.seq[s][:k], core_circ)}
-        if optional:
-            logger.info(f"{organelle} graph: {len(optional)} node(s) only in fragment contigs, "
-                        f"optional without read support")
     segs = [s for s in segs_all if s not in removed]
     required = [s for s in segs if s not in optional]
     sol = min_circulation(g, segs, required=required, caps=caps) if segs else None
+    if sol is None and caps is None and core is not None:
+        # No read depth to tell sequence apart, and no closed walk through
+        # every node: what only fragments hold (a chimeric or nuclear end,
+        # a piece nothing else continues) can be a dead end no closed walk
+        # passes, so it becomes optional. Tried second, since a fragment
+        # can also hold the only copy of real sequence
+        core_seqs = {n: s for n, s in seqs.items() if n in core}
+        core_circ = set(circular) & set(core_seqs)
+        frag_only = {s for s in segs if not _occurs(core_seqs, g.seq[s][:k], core_circ)}
+        if frag_only:
+            logger.info(f"{organelle} graph: no closed walk through every node; "
+                        f"{len(frag_only)} node(s) only in fragment contigs made optional")
+            optional = frag_only
+            required = [s for s in segs if s not in optional]
+            sol = min_circulation(g, segs, required=required, caps=caps)
     circle: Optional[MasterCircle] = None
     reason = None
     if sol is None:
         reason = (f"no closed walk visits every required node ({len(required)} of "
-                  f"{len(segs_all)} nodes required{', no reads' if not depth else ''})")
+                  f"{len(segs_all)} nodes required{', no reads' if caps is None else ''})")
         logger.warning(f"{organelle} graph: {reason}")
     else:
         multi, _length, over = sol
@@ -1165,7 +1178,7 @@ def build_master_circle(
         containment = kmer_containment(out, contigs)
         circle = MasterCircle(
             organelle=organelle, sequence=out, inputs=sorted(contigs), n_nodes=len(segs_all),
-            edits=len(edits), reads=bool(depth), single_copy_depth=unit,
+            edits=len(edits), reads=caps is not None, single_copy_depth=unit,
             removed=sorted(removed, key=lambda s: int(s[1:])),
             left_out=sorted((s for s in optional if not visits.get(s)), key=lambda s: int(s[1:])),
             repeats={s: n for s, n in visits.items() if n > 1}, over_cap=dict(over),
