@@ -225,3 +225,27 @@ inexact at bin edges.
   classes). Crossing counts vs brute force. Window clipping. Verdicts and every rule in the table.
   Cache reuse and invalidation. Curator-join and curator-break detection, including a cut inside a
   contig.
+
+### Results (2026-12-15)
+
+Runs under `dnadis/hic_validation/` of the project tree (drivers `run_*.sh`, code from exported commits).
+
+* **Index.** La9669 A2h1/A2h2/P2 (7.5–10 GB BAMs, 39–55 M pairs): 3–4 min, 1.3–1.6 GB each. Only 11% of
+  A2 pairs and 34% of P2 pairs are unique at MAPQ ≥ 10 (A2 and A2' are 98.6% identical). kss015 (48 GB, 262 M
+  pairs): 19–22 min, 2.4 GB.
+* **La9669 YaHS joins** (`dnadis assess` on the three scaffold sets, sisters the run plus
+  `collab_vs_dips_A+P+T`, `--misjoin-break-scaffold-gaps`). Of 270/295/226 joins, 221/245/196 are supported,
+  none contradicted, the rest uninformative (mostly `hic_low_mapq`). All 33 junctions are `sister_supported`,
+  and Hi-C supports most and contradicts none, so no call changed.
+* **End pairs.** A2h1 scaffold_14:L–scaffold_26:R ranks first (obs/exp 277, strong). A2h2 ranks s3R–s26R and
+  s14L–s24R first (both strong). The raw counts in `end_links.py` favored the L ends of s24 and s26, but those
+  ends have more coverage: per unit coverage, contacts rise toward the R ends. The unjoined pieces read as
+  expected: A2h1 chr5 s16L–s24R is strong, while s21 is not linked to either; chr6 s11R–s22L is strong; chr20
+  s19–s25 sits at the 75th percentile; P2 chr20P s19R–s22L is mutual best but at the 86th percentile only.
+* **kss015 chr20.** j2 (the gap end of the 70 kb chr17A insert) contradicts: 46 pairs at the 65–70 kb window
+  clipped to the insert, against a control median of 908–972. Unclipped, it would read as low MAPQ, with a 1 Mb
+  ratio of 0.70. Its call is `insertion`, so it is flagged and stays `review`. j1 is `hic_low_coverage` (near
+  flank 0.29 of controls) and stays a split-read `break`. Hi-C changed no kss015 call compared with the same
+  run without it. Partner ends point to chr17:L once short sequences are excluded.
+* **La2018.** The 202612.02 rerun already cuts h2tg000007l at 640 kb (b1 in A2 scaffold_2, b2 in A1
+  scaffold_20), so there is no junction left to test.
