@@ -178,6 +178,7 @@ def write_contig_summary_tsv(
         "organelle_ssc",
         "organelle_ref",
         "organelle_ref_margin",
+        "organelle_graph",
         "depth_mean",
         "depth_median",
         "depth_std",
@@ -443,6 +444,7 @@ def write_contig_summary_tsv(
                         (clf.organelle_ref or "") if clf else "",
                         (f"{clf.organelle_ref_margin:.4f}"
                          if clf and clf.organelle_ref_margin is not None else ""),
+                        (clf.organelle_graph or "") if clf else "",
                         depth_mean,
                         depth_median,
                         depth_std,

@@ -576,6 +576,21 @@ Working files are in `al-tolerance/results/chrM_input_comparison/`.
 
 ## CLI and output changes
 
+**Status (implemented in `dnadis/detection/organelle_graph.py`).** Built:
+`--chrM-master-circle {auto,off}` (default `off` until the open tests below
+are done), `--chrM-circle-min-ratio`, `--organelle-graph-k`,
+`--organelle-repeat-max-div`; the circle in `*.organelles.fasta.gz`, the
+carrier contig as `chrM_walk`, the `organelle_graph` column, and
+`<asm>.chrM_graph.nodes.tsv` / `.junctions.tsv`. The circle runs in
+phase 12 (after the read-depth re-pick, while the depth BAM exists), not in
+`call_organelles()`, because it needs the reads. Its inputs are every
+contig assigned to chrM, not only the selected ones: L53's release call
+kept two of the four contigs, which cannot close. Reads are those with a
+primary alignment on the inputs in the depth BAM; on L53 they give the same
+circle as all reads mapped directly (678,923 bp, identical). Not built yet:
+`--assembly-gfa` and `dnadis/io/gfa.py`, `<asm>.chrM_graph.gfa`,
+`suspect_polish`, and the summary's `chrM_n_contigs`.
+
 New behavior applies to chrM, and to any organelle not in `cut_units`. It
 runs when a complete or partial-set call exists and its length ratio exceeds
 a threshold, or always when the option is on:

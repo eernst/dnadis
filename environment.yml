@@ -17,6 +17,7 @@ dependencies:
   # Cap <3.14: ragtag depends on pysam, which does not yet ship 3.14 wheels.
   - python >=3.11,<3.14
   - intervaltree
+  - scipy        # chrM master circle (--chrM-master-circle): integer program (HiGHS)
 
   # --- Alignment & synteny ---
   - miniprot

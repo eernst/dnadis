@@ -80,6 +80,7 @@ def write_classified_fastas(
     scaffolded_seqs: Optional[Dict[str, str]] = None,
     compress: bool = True,
     threads: int = 1,
+    constructed: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Path]:
     """Write the classified FASTA files (bgzip-compressed by default).
 
@@ -87,6 +88,10 @@ def write_classified_fastas(
     *scaffolded_seqs* is given, the pseudomolecules are written to
     ``{prefix}.chrs.scaffolds.fasta.gz``; if they are identical to the
     contigs (no joins), that file is a symlink to the chrs FASTA.
+
+    *constructed* maps a contig to the sequence written for it instead (a
+    constructed organelle circle, already oriented and rotated); the contig
+    itself goes to the organelle_fragments FASTA as ``<name>_walk``.
 
     Returns dict mapping category -> output path:
     - one per ``FASTA_CATEGORIES`` entry
@@ -112,6 +117,9 @@ def write_classified_fastas(
             orig_seq = sequences.get(clf.original_name, "")
             if not orig_seq:
                 continue
+            if constructed and clf.original_name in constructed:
+                out_seqs[clf.new_name] = constructed[clf.original_name]
+                continue
             if clf.organelle_unit is not None or clf.organelle_layout is not None:
                 # The unit cut from a concatemer (or the contig), on the
                 # reference's strand, rotated to its start
@@ -131,6 +139,12 @@ def write_classified_fastas(
                     start, end, _ = clf.organelle_unit
                     suffix = "concatemer" if len(whole) >= 2 * (end - start) else "untrimmed"
                     out_seqs[f"{clf.new_name}_{suffix}"] = whole
+            # The contig a constructed circle replaced, as assembled
+            for clf in classifications:
+                if constructed and clf.original_name in constructed:
+                    whole = sequences.get(clf.original_name)
+                    if whole:
+                        out_seqs[f"{clf.new_name}_walk"] = whole
 
         sorted_seqs = dict(sorted(out_seqs.items(), key=lambda x: sort_key(x[0])))
         write_fasta_if_changed(sorted_seqs, output_path, threads=threads)

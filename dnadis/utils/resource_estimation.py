@@ -456,6 +456,13 @@ def estimate_read_test_resources(config: ClusterConfig) -> ResourceSpec:
     return clamp_resources(spec, config)
 
 
+def estimate_organelle_graph_resources(config: ClusterConfig) -> ResourceSpec:
+    """Resources for the chrM master circle (phase 12): the reads on the
+    chrM contigs mapped to the graph nodes, a small integer program."""
+    spec = ResourceSpec(cores=8, memory_gb=16.0, time_minutes=120, job_name="organelle_graph")
+    return clamp_resources(spec, config)
+
+
 def estimate_depth_resources(
     reads_path: Path,
     assembly_path: Path,

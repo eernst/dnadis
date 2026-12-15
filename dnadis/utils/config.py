@@ -130,6 +130,10 @@ CONFIG_SCHEMA: Dict[str, Dict[str, str]] = {
         "chrM_min_len_ratio": "chrM_min_len_ratio",
         "chrM_max_len_ratio": "chrM_max_len_ratio",
         "organelle_same_genome_identity": "organelle_same_genome_identity",
+        "chrM_master_circle": "chrM_master_circle",
+        "chrM_circle_min_ratio": "chrM_circle_min_ratio",
+        "organelle_graph_k": "organelle_graph_k",
+        "organelle_repeat_max_div": "organelle_repeat_max_div",
     },
     "thresholds_rdna": {
         "rdna_min_cov": "rdna_min_cov",

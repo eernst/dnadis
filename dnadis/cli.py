@@ -126,6 +126,7 @@ from dnadis.utils.sequence_utils import (
     check_gc_cache,
     check_ref_gc_cache,
     read_fasta_lengths,
+    read_fasta_sequences,
     read_gc_content_tsv,
     read_ref_gc_tsv,
     resolve_circular_contigs,
@@ -702,6 +703,71 @@ def no_haplotype_alignment_reason(mode: str, split: Optional[bool]) -> str:
     if mode == "auto" and split is None:
         return "read MAPQ not measured (see phase 2); --haplotype-alignment on makes it"
     return "the per-haplotype alignment failed (see phase 2)"
+
+
+# Read mapping preset for the chrM graph, by --reads-type
+_ORGANELLE_GRAPH_PRESETS = {"lrhq": "lr:hq", "r9": "map-ont", "sr": "sr"}
+
+
+def _organelle_graph_spec(cluster_config):
+    from dnadis.utils.resource_estimation import estimate_organelle_graph_resources
+    return estimate_organelle_graph_resources(cluster_config)
+
+
+def _attach_master_circle(
+    args, calls: OrganelleCalls, classifications, qry: Path, ref_ctx: ReferenceContext,
+    work_dir: Path, outprefix: Path, circular: Set[str], alignment: Optional[Path],
+    have_reads: bool, executor, resource_spec,
+) -> None:
+    """--chrM-master-circle auto: build the chrM circle from every chrM
+    contig and attach it to the chrM call (organelle_graph.py). Optional:
+    on any failure the call stays as it was."""
+    from dnadis.classification.classifier import apply_master_circle
+    from dnadis.detection.organelle import _read_selected_sequences
+    from dnadis.detection.organelle_graph import (
+        GraphSettings, build_master_circle, master_circle_inputs,
+    )
+
+    picked = master_circle_inputs(calls, classifications, "chrM", args.chrM_circle_min_ratio)
+    if picked is None:
+        logger.info("chrM master circle: not built (no partial set, and no complete chrM "
+                    f"contig longer than {args.chrM_circle_min_ratio} x the reference)")
+        return
+    carrier, inputs = picked
+    refs = read_fasta_sequences(ref_ctx.chrM_ref)
+    ref_name = calls.ref_name.get("chrM", "chrM")
+    ref = {ref_name: refs[ref_name]} if ref_name in refs else dict([next(iter(refs.items()))])
+    chrC = [calls.chrC_contig] if calls.chrC_contig else list(calls.partial.get("chrC", []))
+    seqs = _read_selected_sequences(qry, set(inputs) | set(chrC))
+    decoy = {f"decoy_{c}": seqs[c] for c in chrC if c in seqs}
+    if not decoy and ref_ctx.chrC_ref:
+        decoy = {f"decoy_{n}": s for n, s in read_fasta_sequences(ref_ctx.chrC_ref).items()}
+    logger.info(f"chrM master circle: {len(inputs)} chrM contigs "
+                f"({sum(len(seqs[c]) for c in inputs):,} bp), reads "
+                f"{'from ' + str(alignment) if alignment else 'none'}")
+    try:
+        circle = executor.submit(
+            build_master_circle,
+            "chrM", {c: seqs[c] for c in inputs}, set(circular) & set(inputs), ref,
+            work_dir / "organelle_graph",
+            threads=max(1, getattr(resource_spec, "cores", 0) or args.threads),
+            settings=GraphSettings(k=args.organelle_graph_k,
+                                   max_div=args.organelle_repeat_max_div),
+            bam=alignment, decoy=decoy,
+            read_preset=_ORGANELLE_GRAPH_PRESETS.get(args.reads_type, "map-ont"),
+            tables_prefix=outprefix, reads_expected=have_reads,
+            resource_spec=resource_spec,
+        ).result()
+    except Exception as e:  # optional: the contigs stay as called
+        logger.warning(f"chrM master circle failed: {e}")
+        return
+    if circle is None:
+        logger.warning("chrM master circle: none built; the chrM call stays as assembled")
+        return
+    apply_master_circle(classifications, calls, "chrM", carrier, circle,
+                        len(next(iter(ref.values()))))
+    logger.done(f"chrM master circle: {len(circle.sequence):,} bp from {len(inputs)} contigs, "
+                f"attached to {carrier} ({circle.summary()})")
 
 
 def _run_assembly_phases(
@@ -1779,6 +1845,20 @@ def _run_assembly_phases(
             f"({heterozygosity.strand_biased:,} two-base sites left out: both bases not "
             f"on reads of both strands alike)"
         )
+    # chrM master circle: built from every chrM contig, with the reads on
+    # them while the depth alignment still exists
+    if getattr(args, "chrM_master_circle", "off") == "auto" and ref_ctx.chrM_ref:
+        _attach_master_circle(
+            args, organelle_calls, classifications, qry, ref_ctx, work_dir, outprefix,
+            circular_contigs if circular_known else set(),
+            alignment, bool(reads), executor,
+            _organelle_graph_spec(cluster_config) if use_cluster else None,
+        )
+        assign_contig_names(
+            classifications, qry_lengths, args.add_subgenome_suffix,
+            ref_norm_to_orig=ref_norm_to_orig, overwrite=True,
+        )
+
     if alignment is not None or hap_bam is not None:
         # A rerun reuses this depth output (and the cached test results)
         # without the alignment; without this record it realigns the reads.
@@ -2106,6 +2186,11 @@ def _run_assembly_phases(
         scaffolded_seqs=scaffolded_seqs if args.scaffold else None,
         compress=compress_fasta,
         threads=args.threads,
+        constructed={
+            getattr(organelle_calls, f"{org}_contig"): circle.sequence
+            for org, circle in organelle_calls.circles.items()
+            if getattr(organelle_calls, f"{org}_contig", None)
+        },
     )
 
     # Per-subgenome splits (for polyploid pairwise synteny).  Pairwise synteny
@@ -2966,6 +3051,33 @@ def build_pipeline_parser(command: str = "dnadis") -> argparse.ArgumentParser:
              "the one with at least twice the assembled sequence of the next, "
              "else all are ranked together [0.99]",
     )
+    org_thresh.add_argument(
+        "--chrM-master-circle", choices=("auto", "off"), default="off",
+        help="auto: replace the chrM call with one circle built from every "
+             "contig assigned to chrM (a repeat-collapsed de Bruijn graph, the "
+             "shortest closed walk through it; with --reads, read depth sets "
+             "repeat copy numbers and drops unsupported sequence), when the "
+             "call is a partial set or its contig is longer than "
+             "--chrM-circle-min-ratio x the reference; the chrM contig is "
+             "written whole to the organelle_fragments FASTA as chrM_walk. "
+             "Needs scipy. off: the chosen contig(s) as assembled [off]",
+    )
+    org_thresh.add_argument(
+        "--chrM-circle-min-ratio", type=float, default=1.2,
+        help="With --chrM-master-circle auto: min length ratio of a complete "
+             "chrM contig to the reference for building the circle [1.2]",
+    )
+    org_thresh.add_argument(
+        "--organelle-graph-k", type=int, default=1001,
+        help="k (odd) of the chrM graph: repeats of at least k bp collapse into "
+             "one node [1001]",
+    )
+    org_thresh.add_argument(
+        "--organelle-repeat-max-div", type=float, default=0.01,
+        help="Repeat copies in the chrM graph that differ by at most this "
+             "fraction are made identical (the copy with more input copies "
+             "is kept) [0.01]",
+    )
     for removed in ("--chrC-len-tolerance", "--chrM-len-tolerance"):
         org_thresh.add_argument(  # replaced by the min/max length ratios
             removed, action=_RemovedOrganelleTolerance, default=argparse.SUPPRESS,
@@ -3493,6 +3605,16 @@ def _check_pipeline_args(p: argparse.ArgumentParser, args, required) -> bool:
 
     if args.synteny_mode == "protein" and not args.ref_gff3:
         sys.exit("[error] --ref-gff3 is required when using --synteny-mode protein")
+
+    if getattr(args, "chrM_master_circle", "off") == "auto":
+        if args.organelle_graph_k < 31 or args.organelle_graph_k % 2 == 0:
+            sys.exit("[error] --organelle-graph-k must be odd and at least 31")
+        if not 0.0 <= args.organelle_repeat_max_div < 0.1:
+            sys.exit("[error] --organelle-repeat-max-div must be in [0, 0.1)")
+        try:
+            import scipy.optimize  # noqa: F401
+        except ImportError:
+            sys.exit("[error] --chrM-master-circle auto needs scipy (conda install scipy)")
 
     if args.sister_anchoring and not is_multi:
         sys.exit("[error] --sister-anchoring requires multi-assembly mode (--fofn or --assembly-dir)")

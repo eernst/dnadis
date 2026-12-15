@@ -28,6 +28,7 @@ from dnadis.models import (
     CobiontHit,
     ContigClassification,
     DebrisHit,
+    OrganelleCalls,
     OrganelleHit,
     RdnaHit,
     TelomereResult,
@@ -2474,6 +2475,57 @@ def apply_organelle_swaps(
             for k, v in organelle_fields(organelle_hits.get(old), clf.classification,
                                          clf.contig_len).items():
                 setattr(clf, k, v)
+
+
+def apply_master_circle(
+    classifications: List[ContigClassification],
+    calls: OrganelleCalls,
+    organelle: str,
+    carrier: str,
+    circle,
+    ref_len: int,
+) -> None:
+    """Attach a constructed circle (``organelle_graph.MasterCircle``) to
+    *carrier*: it becomes the ``organelle_complete`` contig written as the
+    circle, and the other members of a partial set become
+    ``organelle_fragment``.  Updates *calls* the same way.  Call
+    ``assign_contig_names(overwrite=True)`` afterwards."""
+    members = [c for c in calls.partial.pop(organelle, []) if c != carrier]
+    by_name = {c.original_name: c for c in classifications}
+    for name in members:
+        hit = calls.hits.get(name)
+        if hit is not None:
+            hit.status = "debris"
+        calls.debris.add(name)
+        clf = by_name.get(name)
+        if clf is not None:
+            clf.classification = "organelle_fragment"
+            clf.new_name = ""
+            clf.classification_confidence = "medium"
+            for k, v in organelle_fields(hit, clf.classification, clf.contig_len).items():
+                setattr(clf, k, v)
+    hit = calls.hits.get(carrier)
+    if hit is not None:
+        hit.status = "complete"
+    calls.debris.discard(carrier)
+    setattr(calls, f"{organelle}_contig", carrier)
+    calls.set_ref_coverage[organelle] = circle.ref_coverage
+    calls.circles[organelle] = circle
+    clf = by_name.get(carrier)
+    if clf is None:
+        return
+    clf.classification = "organelle_complete"
+    clf.new_name = organelle
+    clf.classification_confidence = "high" if circle.reads else "medium"
+    for k, v in organelle_fields(hit, clf.classification, clf.contig_len).items():
+        setattr(clf, k, v)
+    # The circle, not the contig: oriented and rotated already
+    clf.organelle_ref_cov = circle.ref_coverage
+    clf.organelle_query_cov = circle.query_coverage
+    clf.organelle_len_ratio = len(circle.sequence) / ref_len if ref_len else None
+    clf.organelle_unit = None
+    clf.organelle_layout = None
+    clf.organelle_graph = circle.summary()
 
 
 def assign_contig_names(

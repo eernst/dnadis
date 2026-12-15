@@ -9,7 +9,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
+
+if TYPE_CHECKING:
+    from dnadis.detection.organelle_graph import MasterCircle
 
 
 # ----------------------------
@@ -246,6 +249,9 @@ class ContigClassification:
     # margin over the next species' reference of the same organelle
     organelle_ref: Optional[str] = None
     organelle_ref_margin: Optional[float] = None
+    # How a constructed organelle circle was built (--chrM-master-circle;
+    # MasterCircle.summary()); the circle is written instead of the contig
+    organelle_graph: Optional[str] = None
     classification_confidence: Optional[str] = None  # high/medium/low
     # Read depth fields (optional, from --reads analysis)
     depth_mean: Optional[float] = None
@@ -485,6 +491,9 @@ class OrganelleCalls:
     # assigned contig (for the read-depth re-pick after depth analysis)
     complete_candidates: Dict[str, List[str]] = field(default_factory=dict)
     genome_groups: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    # Organelle -> its constructed circle (organelle_graph.MasterCircle),
+    # written in place of the complete contig it is attached to
+    circles: Dict[str, "MasterCircle"] = field(default_factory=dict)
 
     def organelle_contigs(self) -> Set[str]:
         """Every contig with an organelle call (complete, partial or debris)."""
