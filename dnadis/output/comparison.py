@@ -6,11 +6,16 @@ comparison TSVs after all assemblies have been processed.
 """
 from __future__ import annotations
 
+import gzip
+import math
 from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from dnadis.utils.reference_utils import is_nuclear_chromosome
+from dnadis.analysis.copy_number import copy_groups as _copy_groups
+from dnadis.analysis.copy_number import n_collapsed_copies as _n_collapsed_copies
+from dnadis.utils.logging_config import get_logger
+from dnadis.utils.reference_utils import is_nuclear_chromosome, is_sex_chromosome
 from dnadis.models import (
     AssemblyResult,
     ChromRefSummary,
@@ -20,6 +25,8 @@ from dnadis.models import (
     DepthStats,
     RdnaArray,
 )
+
+logger = get_logger("comparison")
 
 
 # Per-reference-chromosome assembly states (best → missing).  Mirrors the R
@@ -55,10 +62,7 @@ def _chrom_contiguity_state(
     """
     if not anchors:
         return ("fragments_only" if n_fragment > 0 else "absent"), 0
-    copies: Dict[Optional[int], List[ContigClassification]] = defaultdict(list)
-    placed = [c for c in anchors if c.ref_copy is not None]
-    for c in placed or anchors:
-        copies[c.ref_copy].append(c)
+    copies = _copy_groups(anchors)
     order = {s: i for i, s in enumerate(CHROM_STATE_LEVELS)}
     state = "T2T"
     for members in copies.values():
@@ -142,6 +146,8 @@ def build_assembly_result(
     qry_gaps: Optional[Dict[str, List[Tuple[int, int]]]] = None,
     organelle_ref_cov: Optional[Dict[str, float]] = None,
     organelle_ref_name: Optional[Dict[str, str]] = None,
+    single_copy_depth: Optional[float] = None,
+    heterozygosity: Optional[float] = None,
 ) -> AssemblyResult:
     """Build an AssemblyResult summarizing one assembly's analysis.
 
@@ -160,6 +166,8 @@ def build_assembly_result(
             contig or partial set (OrganelleCalls.set_ref_coverage).
         organelle_ref_name: Organelle -> reference of that call, e.g. chrC_A
             (OrganelleCalls.ref_name).
+        single_copy_depth: Read depth of one copy
+            (copy_number.annotate_copy_number); None without read depth.
         rdna_arrays: List of detected rDNA arrays.
         depth_stats: Dict mapping contig name -> DepthStats.
         chimera_primary_frac: Primary fraction threshold for chimera detection.
@@ -194,11 +202,12 @@ def build_assembly_result(
         classification_counts[clf.classification] += 1
         if clf.organelle_unit is not None:
             # One unit is written as the organelle and the whole concatemer to
-            # the debris FASTA; count the unit as organelle and the rest as
-            # debris so class totals still sum to the assembly size
+            # the organelle-fragment FASTA; count the unit as organelle and the
+            # rest as organelle fragment so class totals still sum to the
+            # assembly size
             start, end, _ = clf.organelle_unit
             classification_bp[clf.classification] += end - start
-            classification_bp["debris"] += clf.contig_len - (end - start)
+            classification_bp["organelle_fragment"] += clf.contig_len - (end - start)
         else:
             classification_bp[clf.classification] += clf.contig_len
 
@@ -241,6 +250,8 @@ def build_assembly_result(
     #   sum(seq_identity_vs_ref * best_ref_union_bp) / sum(contig_len)
     # Unmapped query bp contribute 0, so the metric reflects both alignment
     # breadth and identity rather than identity within aligned regions only.
+    # It describes the chrom_assigned contigs only (missing chromosomes do not
+    # lower it), so the comparison sorts by ref_coverage_identity instead.
     #
     # Only defined in nucleotide mode.  In protein mode, best_ref_union_bp is
     # the bp under protein hits (coding exons), so best_bp/contig_len collapses
@@ -310,6 +321,13 @@ def build_assembly_result(
         if chrom_depths:
             mean_chrom_depth = sum(chrom_depths) / len(chrom_depths)
 
+    # Chromosome-set bp at collapsed depth (None without read depth)
+    chrom_set = [c for c in classifications
+                 if c.classification in ("chrom_assigned", "chrom_fragment")]
+    collapsed_total: Optional[int] = None
+    if any(c.collapsed_bp is not None for c in chrom_set):
+        collapsed_total = sum(c.collapsed_bp or 0 for c in chrom_set)
+
     # --- Per-reference-chromosome detail ---
     chrom_ref_coverage: Dict[str, ChromRefSummary] = {}
     # Group chrom_assigned by assigned_ref_id (drives the Overview pill heatmap:
@@ -367,7 +385,52 @@ def build_assembly_result(
             n_copies=n_copies,
             state=state,
             n_gaps=sum(c.n_gaps for c in contigs_for_ref),
+            n_collapsed=_n_collapsed_copies(contigs_for_ref) if contigs_for_ref else 0,
         )
+
+    # Identity-weighted reference coverage, the comparison sort key:
+    #   sum over nuclear ref chromosomes of ref_len * best copy's score
+    #   / sum(nuclear ref_len)
+    # where a copy's score is min(1, summed ref_coverage of its pieces) times
+    # their coverage-weighted identity (copies by ref_copy, copy_groups(): the
+    # pieces of one copy tile the reference, different copies overlap on it,
+    # so a second copy adds nothing).  A missing chromosome counts 0, so an
+    # assembly with only a few chromosome-length contigs ranks below one that
+    # represents the whole reference, however well those few align
+    # (weighted_identity divides by the chrom_assigned contigs' own length and
+    # cannot see what is missing).  A sex chromosome with no contig is left
+    # out when the assembly holds another sex chromosome, since an assembly of
+    # the other sex cannot hold it.  None in protein
+    # mode, like weighted_identity: the sort falls back to mean_identity there.
+    ref_coverage_identity: Optional[float] = None
+    if synteny_mode != "protein":
+        chrom_scores: Dict[str, Tuple[int, float]] = {}
+        for ref_id, ref_len in ref_lengths_norm.items():
+            if not is_nuclear_chromosome(ref_id) or ref_len <= 0:
+                continue
+            best = 0.0
+            for members in _copy_groups(ref_groups.get(ref_id, [])).values():
+                covs = [(c.ref_coverage, c.seq_identity_vs_ref) for c in members
+                        if c.ref_coverage and c.seq_identity_vs_ref is not None]
+                cov_sum = sum(cv for cv, _ in covs)
+                if cov_sum > 0:
+                    ident = sum(cv * i for cv, i in covs) / cov_sum
+                    best = max(best, min(1.0, cov_sum) * ident)
+            chrom_scores[ref_id] = (ref_len, best)
+        # An absent sex chromosome is left out only when the assembly holds
+        # another one (X without Y: an XX individual); with none at all, every
+        # sex chromosome counts 0 like an autosome, so failing to assemble X
+        # does not raise the score.
+        has_sex_chrom = any(score > 0 for rid, (_, score) in chrom_scores.items()
+                            if is_sex_chromosome(rid))
+        rci_num = 0.0
+        rci_den = 0
+        for ref_id, (ref_len, best) in chrom_scores.items():
+            if best == 0.0 and has_sex_chrom and is_sex_chromosome(ref_id):
+                continue
+            rci_num += ref_len * best
+            rci_den += ref_len
+        ref_coverage_identity = rci_num / rci_den if rci_den > 0 else None
 
     return AssemblyResult(
         assembly_name=assembly_name,
@@ -389,6 +452,7 @@ def build_assembly_result(
         n_chimeric=n_chimeric,
         mean_identity=mean_identity,
         weighted_identity=weighted_identity,
+        ref_coverage_identity=ref_coverage_identity,
         mean_collinearity=mean_collinearity,
         mean_gc_deviation=mean_gc_deviation,
         n_cobionts=n_cobionts,
@@ -406,6 +470,9 @@ def build_assembly_result(
         chrC_ref_name=(organelle_ref_name or {}).get("chrC") if organelle_found["chrC"] != "no" else None,
         chrM_ref_name=(organelle_ref_name or {}).get("chrM") if organelle_found["chrM"] != "no" else None,
         mean_chrom_depth=mean_chrom_depth,
+        single_copy_depth=single_copy_depth,
+        collapsed_bp=collapsed_total,
+        heterozygosity=heterozygosity,
         chrom_ref_coverage=chrom_ref_coverage,
         classifications=classifications,
         summary_tsv=summary_tsv,
@@ -463,6 +530,7 @@ def write_comparison_summary_tsv(
         "n_chr_single",
         "n_chr_split",
         "n_chr_multi_copy",
+        "n_chr_collapsed",
         "n_chr_with_fragments",
         "n_chr_fragments_only",
         "n_chr_absent",
@@ -473,6 +541,7 @@ def write_comparison_summary_tsv(
         "n_chimeric",
         "mean_identity",
         "weighted_identity",
+        "ref_coverage_identity",
         "mean_collinearity",
         "mean_gc_deviation",
         "n_cobionts",
@@ -490,9 +559,15 @@ def write_comparison_summary_tsv(
         "chrC_ref_name",
         "chrM_ref_name",
         "organelle_bp",
-        "debris_bp",
-        "unclassified_bp",
+        "haplotypic_duplication_bp",
+        "false_duplication_bp",
+        "extra_copy_bp",
+        "redundant_bp",
+        "unplaced_bp",
         "mean_chrom_depth",
+        "single_copy_depth",
+        "collapsed_bp",
+        "heterozygosity",
         "compleasm_lineage",
         "compleasm_chrs_N",
         "compleasm_chrs_S",
@@ -519,22 +594,23 @@ def write_comparison_summary_tsv(
         for r in results:
             organelle_bp = sum(
                 r.classification_bp.get(c, 0)
-                for c in ("organelle_complete", "organelle_partial", "organelle_debris")
+                for c in ("organelle_complete", "organelle_partial", "organelle_fragment")
             )
-            debris_bp = r.classification_bp.get("debris", 0) + r.classification_bp.get("chrom_debris", 0)
-            unclassified_bp = r.classification_bp.get("unclassified", 0)
 
             # Per-chromosome state tally (excludes absent refs below chr scale is
             # already handled upstream; here we count every reference chromosome).
             state_counts = defaultdict(int)
             n_chr_with_fragments = 0
             n_chr_multi_copy = 0
+            n_chr_collapsed = 0
             for crs in r.chrom_ref_coverage.values():
                 state_counts[crs.state] += 1
                 if crs.n_fragment > 0:
                     n_chr_with_fragments += 1
                 if crs.n_copies > 1:
                     n_chr_multi_copy += 1
+                if crs.n_collapsed > 0:
+                    n_chr_collapsed += 1
 
             row = [
                 r.assembly_name,
@@ -559,6 +635,8 @@ def write_comparison_summary_tsv(
                 str(state_counts.get("single", 0)),
                 str(state_counts.get("split", 0)),
                 str(n_chr_multi_copy),
+                # Empty when collapse was not assessed (no window depths)
+                "" if r.collapsed_bp is None else str(n_chr_collapsed),
                 str(n_chr_with_fragments),
                 str(state_counts.get("fragments_only", 0)),
                 str(state_counts.get("absent", 0)),
@@ -569,6 +647,7 @@ def write_comparison_summary_tsv(
                 str(r.n_chimeric),
                 _fmt(r.mean_identity),
                 _fmt(r.weighted_identity),
+                _fmt(r.ref_coverage_identity),
                 _fmt(r.mean_collinearity),
                 _fmt(r.mean_gc_deviation),
                 str(r.n_cobionts),
@@ -586,9 +665,13 @@ def write_comparison_summary_tsv(
                 r.chrC_ref_name or "",
                 r.chrM_ref_name or "",
                 str(organelle_bp),
-                str(debris_bp),
-                str(unclassified_bp),
+                *(str(r.classification_bp.get(c, 0)) for c in (
+                    "haplotypic_duplication", "false_duplication", "extra_copy",
+                    "redundant", "unplaced")),
                 _fmt(r.mean_chrom_depth, ".2f"),
+                _fmt(r.single_copy_depth, ".2f"),
+                "" if r.collapsed_bp is None else str(r.collapsed_bp),
+                _fmt(r.heterozygosity, ".6f"),
                 # Compleasm columns
                 r.compleasm_chrs.lineage if r.compleasm_chrs else "",
                 *(r.compleasm_chrs.tsv_fields() if r.compleasm_chrs else [""] * 6),
@@ -631,6 +714,7 @@ def write_chromosome_completeness_tsv(
         "n_copies",
         "state",
         "n_gaps",
+        "n_collapsed",
     ]
 
     def _fmt(val, fmt_str=".4f"):
@@ -647,6 +731,9 @@ def write_chromosome_completeness_tsv(
             ref_len = ref_lengths_norm[ref_id]
             for r in results:
                 crs = r.chrom_ref_coverage.get(ref_id)
+                # Empty when collapse was not assessed (no window depths),
+                # as n_chr_collapsed in comparison_summary.tsv
+                assessed = r.collapsed_bp is not None
                 if crs:
                     row = [
                         norm_to_orig.get(ref_id, ref_id),
@@ -662,6 +749,7 @@ def write_chromosome_completeness_tsv(
                         str(crs.n_copies),
                         crs.state,
                         str(crs.n_gaps),
+                        str(crs.n_collapsed) if assessed else "",
                     ]
                 else:
                     row = [
@@ -678,5 +766,106 @@ def write_chromosome_completeness_tsv(
                         "0",
                         "absent",
                         "0",
+                        "0" if assessed else "",
                     ]
                 fh.write("\t".join(row) + "\n")
+
+
+# Window-depth histogram of the chromosome contigs (comparison report, Read
+# Depth).  Bins cover 0 to DEPTH_HIST_CLIP x the assembly's median window depth,
+# with one overflow bin above, so collapsed repeats at hundreds or thousands of
+# times single-copy depth do not flatten the plot.  Bins are a whole number of
+# depth units wide and centered on whole depths: a long read usually spans a
+# whole 1 kb window, so window depths cluster near whole numbers, and bins of any
+# other width alternately catch one cluster or none (a sawtooth).  The width is
+# the smallest that keeps the bins at DEPTH_HIST_MAX_BINS or fewer.
+DEPTH_HIST_MAX_BINS = 300
+DEPTH_HIST_CLIP = 3.0
+
+
+def _weighted_median(bp_by_value: Dict[float, int]) -> float:
+    """Median of values weighted by their bp: {value: bp}."""
+    total = sum(bp_by_value.values())
+    if total <= 0:
+        return 0.0
+    half, acc = total / 2, 0
+    ordered = sorted(bp_by_value)
+    for value in ordered:
+        acc += bp_by_value[value]
+        if acc >= half:
+            return value
+    return ordered[-1]
+
+
+def chromosome_window_depths(regions_bed: Path, contigs: set) -> Tuple[Dict[float, int], int]:
+    """Window bp per depth value over the mosdepth windows on the given
+    contigs, and the window size (the most common window length).
+
+    Depths are summed per value rather than kept per window: mosdepth writes
+    two decimals, so there are few distinct values even for a large genome.
+    """
+    bp_by_depth: Dict[float, int] = defaultdict(int)
+    n_by_len: Dict[int, int] = defaultdict(int)
+    with gzip.open(regions_bed, "rt") as fh:
+        for line in fh:
+            f = line.split("\t")
+            if len(f) < 4 or f[0] not in contigs:
+                continue
+            bp = int(f[2]) - int(f[1])
+            if bp > 0:
+                bp_by_depth[float(f[3])] += bp
+                n_by_len[bp] += 1
+    window = max(n_by_len, key=n_by_len.get) if n_by_len else 0
+    return dict(bp_by_depth), window
+
+
+def write_chromosome_depth_hist_tsv(path: Path, results: List[AssemblyResult]) -> bool:
+    """Write the read depth of every window on each assembly's chromosome contigs
+    (``chrom_assigned``) as a histogram, one block of rows per assembly.
+
+    Columns: assembly, depth_lo, depth_hi (``Inf`` for the overflow bin), bp (window
+    bp in the bin), median_depth (bp-weighted median window depth of the
+    assembly's chromosome contigs; its single-copy depth where most of them are
+    assembled once), window_bp (the mosdepth window size).  Bins are centered on
+    whole depths (0, w, 2w, ...; the first starts at 0, as depths do), w the
+    smallest whole width that keeps them at DEPTH_HIST_MAX_BINS or fewer up to
+    DEPTH_HIST_CLIP x median_depth.  Assemblies with read depth that cannot be
+    plotted are logged and left out.  Returns False when no assembly has
+    window depths; the file is then removed if an earlier run left one.
+    """
+    rows: List[str] = []
+    for r in results:
+        bed = getattr(r, "depth_regions_bed", None)
+        if bed is None:
+            continue
+        if not Path(bed).exists():
+            logger.warning(f"{r.assembly_name}: depth windows not found ({bed}); "
+                           "left out of the Read Depth plot")
+            continue
+        chroms = {c.original_name for c in r.classifications
+                  if c.classification == "chrom_assigned"}
+        bp_by_depth, window = (chromosome_window_depths(Path(bed), chroms)
+                               if chroms else ({}, 0))
+        median = _weighted_median(bp_by_depth)
+        if median <= 0:
+            logger.warning(f"{r.assembly_name}: "
+                           + ("no chromosome contigs" if not chroms else
+                              "median read depth of its chromosome contigs is 0")
+                           + "; left out of the Read Depth plot")
+            continue
+        width = max(1, math.ceil(DEPTH_HIST_CLIP * median / DEPTH_HIST_MAX_BINS))
+        n = max(1, round(DEPTH_HIST_CLIP * median / width))   # bins centered on 0, w, ..., n*w
+        bins = [0] * (n + 2)                                  # + overflow
+        for depth, bp in bp_by_depth.items():
+            bins[min(int((depth + width / 2) // width), n + 1)] += bp
+        for i, bp in enumerate(bins):
+            lo = max(0.0, (i - 0.5) * width)
+            hi = "Inf" if i == n + 1 else f"{(i + 0.5) * width:.4f}"
+            rows.append(f"{r.assembly_name}\t{lo:.4f}\t{hi}\t{bp}\t{median:.4f}\t{window}")
+    if not rows:
+        path.unlink(missing_ok=True)
+        return False
+    with path.open("w") as fh:
+        fh.write("assembly\tdepth_lo\tdepth_hi\tbp\tmedian_depth\twindow_bp\n")
+        fh.write("\n".join(rows) + "\n")
+    return True

@@ -263,7 +263,7 @@ def estimate_synteny_resources(
     synteny_mode: str,
     config: ClusterConfig,
 ) -> ResourceSpec:
-    """Estimate resources for synteny alignment (phase 2)."""
+    """Estimate resources for synteny alignment (phase 3)."""
     ref_bp = estimate_fasta_bp(ref_path)
     qry_bp = estimate_fasta_bp(qry_path)
 
@@ -311,7 +311,7 @@ def estimate_debris_resources(
     query_path: Path,
     config: ClusterConfig,
 ) -> ResourceSpec:
-    """Estimate resources for chromosome debris detection (phase 5)."""
+    """Estimate resources for chromosome debris detection (phase 6)."""
     qry_bp = estimate_fasta_bp(query_path)
     mem_gb = max(2.0, qry_bp * 8 / 1e9 + 1.0)
     time_min = _scale_time(30, qry_bp)
@@ -325,11 +325,39 @@ def estimate_debris_resources(
     return clamp_resources(spec, config)
 
 
+def estimate_reference_homology_resources(
+    ref_path: Path,
+    query_bp: int,
+    config: ClusterConfig,
+) -> ResourceSpec:
+    """Estimate resources for the reference homology alignment of contigs
+    left after the earlier phases (phase 8): *query_bp* bases of them,
+    aligned to the whole reference with minimap2's default mini-batch.
+
+    Time grows with the query and with the reference: these contigs failed the
+    synteny gate and are often repeat-dense, so each seeds hits across a larger
+    reference, and indexing it takes ~10 minutes per Gb.
+    """
+    ref_bp = estimate_fasta_bp(ref_path)
+    mem_gb = max(4.0, minimap2_memory_gb(ref_bp, _MM2_DEFAULT_BATCH_BP, query_bp)
+                 / _MM2_MEMORY_HEADROOM)
+    ref_factor = max(1.0, ref_bp / 1_000_000_000)
+    time_minutes = (_scale_time(60, int(query_bp * ref_factor))
+                    + int(math.ceil(10 * ref_bp / 1_000_000_000)))
+    spec = ResourceSpec(
+        cores=min(16, config.max_threads),
+        memory_gb=mem_gb,
+        time_minutes=time_minutes,
+        job_name="ref_homology",
+    )
+    return clamp_resources(spec, config)
+
+
 def estimate_cobiont_resources(
     centrifuger_idx: str,
     config: ClusterConfig,
 ) -> ResourceSpec:
-    """Estimate resources for cobiont detection (phase 6)."""
+    """Estimate resources for cobiont detection (phase 7)."""
     # Index size drives memory; try .1.cfr first, fall back to prefix.cfr
     idx_path = Path(centrifuger_idx + ".1.cfr")
     if not idx_path.exists():
@@ -406,7 +434,7 @@ def estimate_compleasm_resources(
     fasta_path: Path,
     config: ClusterConfig,
 ) -> ResourceSpec:
-    """Estimate resources for compleasm BUSCO evaluation (phase 18)."""
+    """Estimate resources for compleasm BUSCO evaluation (phase 15)."""
     qry_bp = estimate_fasta_bp(fasta_path)
     # compleasm/miniprot: memory scales modestly with genome size
     mem_gb = max(4.0, qry_bp * 4 / 1e9 + 2.0)
@@ -421,19 +449,32 @@ def estimate_compleasm_resources(
     return clamp_resources(spec, config)
 
 
+def estimate_read_test_resources(config: ClusterConfig) -> ResourceSpec:
+    """Resources for one read test on the depth alignment (phase 12): the copy
+    read test or the heterozygosity estimate (pysam, one core)."""
+    spec = ResourceSpec(cores=1, memory_gb=4.0, time_minutes=240, job_name="read_test")
+    return clamp_resources(spec, config)
+
+
 def estimate_depth_resources(
     reads_path: Path,
     assembly_path: Path,
     config: ClusterConfig,
+    haplotypes: int = 0,
 ) -> ResourceSpec:
-    """Estimate resources for read depth analysis (phase 13)."""
+    """Estimate resources for read depth analysis (phase 2).
+
+    *haplotypes*: haplotype groups the reads are also aligned to one by one
+    (``read_depth.ensure_haplotype_alignment``); each pass adds about the
+    time of the whole-assembly alignment, and none needs more memory.
+    """
     asm_bp = estimate_fasta_bp(assembly_path)
     reads_bytes = _file_size_bytes(reads_path)
 
     # Memory: index + sort buffer (8 GB sort budget to reduce NFS spill)
     mem_gb = max(32.0, asm_bp * 8 / 1e9 + 8.0)
     # Time scales with reads file size (alignment dominates)
-    time_min = _scale_time(60, reads_bytes, scale_bp=2_000_000_000)
+    time_min = _scale_time(60, reads_bytes, scale_bp=2_000_000_000) * (1 + max(0, haplotypes))
 
     spec = ResourceSpec(
         cores=min(32, config.max_threads),

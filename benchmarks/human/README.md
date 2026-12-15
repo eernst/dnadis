@@ -54,10 +54,10 @@ size and md5 are skipped on reruns. Writes
 sbatch -c 4 --mem 128G -t 2-0 --wrap "benchmarks/human/run_dnadis.sh DATA_DIR OUT_DIR --cluster --partition cpuq --max-threads-dist 32 --max-mem-dist 128"
 ```
 
-`run_dnadis.sh` runs nucleotide mode with the vertebrate telomere motif
+`run_dnadis.sh` runs `dnadis assess` in nucleotide mode with the vertebrate telomere motif
 (`TTAGGG`) and the bundled human 45S rDNA unit (`--rdna-ref human`), and
 skips compleasm, rDNA consensus and the HTML report. Extra arguments go to
-dnadis. Each query is a whole-genome alignment of 3–6 Gb,
+`dnadis assess`. Each query is a whole-genome alignment of 3–6 Gb,
 so do not run it on a login node.
 
 ```bash
@@ -91,7 +91,7 @@ derived from the truth files that `fetch_data.sh` downloads:
 |---|---|
 | CHM13 v1.0→v1.1 rDNA patch BED | the five v1.0 rDNA arrays (`none`) |
 | CHM13v2.0 PAR BED | HG002 pseudoautosomal regions (`no_call`, `info`) |
-| GIAB GRCh38 GRC exclusions BED (Aganezov et al. 2022) | GRCh38 false duplications: within-chromosome copies (`none`), unlocalized scaffolds made of them (`class:chrom_debris`) |
+| GIAB GRCh38 GRC exclusions BED (Aganezov et al. 2022) | GRCh38 false duplications: within-chromosome copies (`none`), unlocalized scaffolds made of them (`class:redundant`: copies, with no reads to call them false duplications) |
 | Porubsky et al. 2023, Additional file 2, Table S4 | all 70 regions where GRCh38 and CHM13 differ in orientation (26 GRCh38 misorientations, 33 GRCh38 and 11 CHM13 minor alleles) |
 | Porubsky et al. 2023, Additional file 2, Table S1 | inversions HG002 (NA24385) carries relative to CHM13, phased genotype and Arbigent verdict `pass` |
 
@@ -110,7 +110,7 @@ Columns:
 | `start`, `end` | 0-based half-open interval in the named coordinate system; empty for whole sequences |
 | `type` | what the difference is (`inversion`, `rdna_model`, `par`, `false_duplication`, `satellite`, `chromosome`, `absent_chromosome`, `organelle`, `unplaced`, `negative_control`, `subgenome`, `fission`, ...) |
 | `size_bp` | size of the difference |
-| `expected` | the dnadis output that should show it (see `evaluate.py`: `inversion`, `no_call`, `state:`, `copies:`, `class:`, `not_class:`, `call:` (a call type on the chromosome, optionally on contigs with a name prefix: `call:fission@ptr_`), `subgenome:` (`hsa_=s1,ptr_=s2`: `query_subgenome` by name prefix; `none`: not split), `none`) |
+| `expected` | the dnadis output that should show it (see `benchmarks/scoring.py`, shared with the Arabidopsis benchmark: `inversion`, `no_call`, `state:`, `copies:`, `class:`, `not_class:`, `call:` (a call type on the chromosome, optionally on contigs with a name prefix: `call:fission@ptr_`), `subgenome:` (`hsa_=s1,ptr_=s2`: `query_subgenome` by name prefix; `none`: not split), `telomere:` (`both`/`start`/`end`/`neither`: telomere ends in reference orientation), `none`) |
 | `check` | `hard` (must pass), `scored` (counts towards recall), `info` (reported only) |
 | `verified` | `yes` when the coordinates and the direction of the difference come from the cited source; unverified rows are always `info` |
 | `source` | citation (DOI, table) |
@@ -130,6 +130,30 @@ expected inversion nor a chromosome-wide call over a small one counts.
 Translocation and fusion calls carry reference coordinates on their partner
 chromosome, and are compared on it.
 
+## Baseline
+
+dnadis with the reference-span gate measured on chain ranges and alignment
+blocks (#108, 2026-12-09), `run_dnadis.sh --cluster`, all five queries in
+one run (1 h 56 min from scratch on 1e14c9e; the reruns reused its
+alignments):
+
+| Query | hard | scored | unmatched calls |
+|---|---|---|---|
+| `chm13v1.0` | 7/7 | | 0 |
+| `chm13v2.0_noY` | 6/6 | | 0 |
+| `grch38` | 7/7 | class 2/2, copies 1/1, inversion 15/23 | 65 |
+| `hg002v1.1` | 8/8 | inversion 18/24 | 176 |
+| `hsa_ptr_hybrid` | 8/8 | | 389 |
+
+Before rearrangement runs needed a reference span of at least half their
+contig span (1e14c9e), the unmatched calls were 75, 202 and 456, with the
+same hard and scored results: the gate (#106) removed 170 calls, mostly
+medium reciprocal translocations and low translocations, none of them an
+expected inversion. Measuring it on alignment blocks as well (#108)
+removed 7 more, all unmatched: inversions of 0.2-3.8 Mb in segmental
+duplications and around the GRCh38 chr15 and chrX centromeres, whose chains
+join hits far apart on the reference, and one reciprocal translocation.
+
 ## Known blind spots
 
 - **Sequence present twice in the reference.** Nucleotide mode seeds only
@@ -145,5 +169,5 @@ chromosome, and are compared on it.
 - **rDNA arrays inside chromosomes.** The rDNA arrays of CHM13 and HG002 lie
   in assembled acrocentric chromosomes, which stay `chrom_assigned`; the
   GRCh38 unplaced scaffolds that carry rDNA units (`chrUn_GL000220v1`,
-  `chr22_KI270733v1_random`) are mostly other sequence and stay
-  `chrom_debris`. No row tests the `rDNA` class.
+  `chr22_KI270733v1_random`) are mostly other sequence and are copy
+  classes (`redundant` without reads). No row tests the `rDNA` class.

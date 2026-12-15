@@ -686,7 +686,7 @@ def call_organelles(
                         f"(< {thresholds.same_genome_identity:.1%} identity to each other). Using "
                         f"the one with the most {organelle} sequence in the assembly "
                         f"({group_bp.get(main, 0):,} vs {group_bp.get(runner_up, 0):,} bp); "
-                        f"kept as organelle_debris: " + ", ".join(others)
+                        f"kept as organelle_fragment: " + ", ".join(others)
                     )
                 else:
                     logger.warning(

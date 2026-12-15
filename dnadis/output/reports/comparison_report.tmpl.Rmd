@@ -5,6 +5,7 @@ params:
   comparison_tsv: "__COMPARISON_TSV__"
   completeness_tsv: "__COMPLETENESS_TSV__"
   ref_lengths_tsv: "__REF_LENGTHS_TSV__"
+  depth_hist_tsv: "__DEPTH_HIST_TSV__"
   per_assembly_summary_tsvs: "__PER_ASM_TSVS__"
   assembly_names: "__ASM_NAMES__"
   per_assembly_macro_blocks_tsvs: "__PER_ASM_MACRO_TSVS__"
@@ -15,6 +16,7 @@ params:
   pairwise_macro_blocks_tsvs: "__PAIRWISE_MACRO_TSVS__"
   pairwise_names: "__PAIRWISE_NAMES__"
   reference_name: "__REFNAME__"
+  reference_compleasm_tsv: "__REF_COMPLEASM__"
   comparison_name: "__CMP_NAME__"
   synteny_mode: "__SYNTENY_MODE__"
   chr_like_minlen: "__CHRLIKE__"
@@ -24,7 +26,7 @@ params:
   # Version of the TSV columns and values this template reads.  Bump it when
   # the template starts to need columns or values that older dnadis runs did
   # not write; refresh_reports.py then refuses to re-render older outputs.
-  output_schema: 6
+  output_schema: 11
 output:
   html_document:
     self_contained: __SELF_CONTAINED__
@@ -111,11 +113,12 @@ contig_sg_group <- function(assigned_subgenome, assigned_ref_id) {
 comp_df <- read_dnadis_tsv(params$comparison_tsv)
 compl_df <- read_dnadis_tsv(params$completeness_tsv)
 require_columns(comp_df, c("n_chr_t2t", "n_chr_gapped", "n_chr_split", "n_chr_multi_copy",
-                           "n_chromosome_scale", "contig_n50", "n_gaps"),
+                           "n_chromosome_scale", "contig_n50", "n_gaps",
+                           "mean_identity", "ref_coverage_identity"),
                 "comparison_summary.tsv")
 require_columns(ref_lengths, c("has_5p_telomere", "has_3p_telomere"), "ref_lengths.tsv")
 require_columns(compl_df, c("n_contigs", "is_chromosome_scale", "has_both_telomeres",
-                            "n_fragment", "n_copies", "state", "n_gaps"),
+                            "n_fragment", "n_copies", "state", "n_gaps", "n_collapsed"),
                 "chromosome_completeness.tsv")
 # Scaffold gaps (N runs) in the input sequences, for the contig-level N50s.
 any_gaps <- any(comp_df$n_gaps > 0, na.rm = TRUE)
@@ -192,28 +195,16 @@ gap_free_pieces <- function(ctg_df) {
 # the riparian plot, and per-assembly tag-by-index loops below all follow
 # the same order as the bar plots.
 if (params$assembly_sort_order == "identity" && has_per_asm) {
-  # Mirrors comparison.py:build_assembly_result() so the R ordering matches
-  # the Python ordering used for FOFN-adjacent pairwise jobs:
-  #   sum(seq_identity_vs_ref * best_ref_union_bp) / sum(length)
-  # In protein mode best_ref_union_bp is coding-exon bp, so that ratio
-  # collapses to gene density; fall back to mean seq identity to match the
-  # Python None-handling in cli.py.
-  ident_sort <- all_summary_df %>%
-    filter(classification == "chrom_assigned", !is.na(seq_identity_vs_ref)) %>%
-    group_by(assembly) %>%
-    summarise(
-      weighted_ident = if (params$synteny_mode == "protein") {
-        mean(seq_identity_vs_ref, na.rm = TRUE)
-      } else {
-        sum(seq_identity_vs_ref *
-              ifelse(is.na(best_ref_union_bp), 0,
-                     as.numeric(best_ref_union_bp)),
-            na.rm = TRUE) /
-          sum(as.numeric(length), na.rm = TRUE)
-      },
-      .groups = "drop"
-    ) %>%
-    arrange(desc(weighted_ident))
+  # Same key as the Python sort in cli.py (FOFN-adjacent pairwise jobs):
+  # comparison_summary.tsv's ref_coverage_identity (identity-weighted
+  # reference coverage; missing chromosomes count 0), or mean_identity where
+  # it is empty (protein mode).  Assemblies with neither go last.
+  ident_sort <- comp_df %>%
+    transmute(assembly,
+              sort_key = coalesce(as.numeric(ref_coverage_identity),
+                                  as.numeric(mean_identity))) %>%
+    filter(!is.na(sort_key)) %>%
+    arrange(desc(sort_key))
   asm_names <- c(intersect(ident_sort$assembly, asm_names),
                  setdiff(asm_names, ident_sort$assembly))
   asm_colors <- setNames(rep_len(asm_pal, n_asm), asm_names)
@@ -240,7 +231,9 @@ if (params$assembly_sort_order == "identity" && has_per_asm) {
 
 has_any_chrom <- any(comp_df$n_chrom_assigned > 0, na.rm = TRUE)
 has_any_cobiont <- any(comp_df$n_cobionts > 0, na.rm = TRUE)
-has_any_depth <- any(!is.na(comp_df$mean_chrom_depth) & comp_df$mean_chrom_depth > 0)
+# The Read Depth section plots the chromosome contigs' window depths
+# (chromosome_depth_hist.tsv; written only when some assembly has read depth).
+has_any_depth <- nzchar(params$depth_hist_tsv) && file.exists(params$depth_hist_tsv)
 
 chr_like_minlen <- as.numeric(params$chr_like_minlen)
 
@@ -648,13 +641,15 @@ clf_short <- c(
   "chrom_unassigned"   = "Unasgn",
   "organelle_complete" = "Org",
   "organelle_partial"  = "OrgP",
-  "organelle_debris"   = "OrgD",
+  "organelle_fragment" = "OrgF",
   "rDNA"               = "rDNA",
   "cobiont"            = "Cob",
   "circular_element"   = "Circ",
-  "chrom_debris"       = "ChrD",
-  "debris"             = "Debris",
-  "unclassified"       = "Unclf"
+  "haplotypic_duplication" = "HapDup",
+  "false_duplication"  = "FalseDup",
+  "extra_copy"         = "Extra",
+  "redundant"          = "Copy",
+  "unplaced"           = "Unpl"
 )
 
 col_labels <- setNames(
@@ -793,6 +788,8 @@ scaf_gt_df %>%
 
 `r if (has_compleasm) "## BUSCO Completeness" else ""`
 
+`r if (has_compleasm) paste0('<p class="section-intro"><b>Chromosome-length</b>: ', if (is.finite(chr_like_minlen)) paste0('contigs at least ', fmt_length(chr_like_minlen), ' long') else 'contigs of chromosome length', ' (<code>&#45;&#45;chr-like-minlen</code>), with or without a reference assignment (<code>chrom_assigned</code>, <code>chrom_unassigned</code>). <b>Other</b>: every other contig, including chromosome fragments, copies, unplaced contigs and organelles. BUSCOs found in both count in each set. The reference row splits its nuclear chromosomes from its other sequences.</p>') else ""`
+
 ```{r compleasm_table, eval=has_compleasm, results='asis'}
 busco_colors <- c(
   "Single-copy"  = "#33a2c4",
@@ -820,7 +817,8 @@ make_busco_bar <- function(s, d, f, i, m) {
           bar_w, bar_h, rects)
 }
 
-# Build wide-format table: one row per assembly, paired columns for chrs / non-chrs
+# Build wide-format table: one row per assembly, paired columns for
+# chromosome-length (chrs) / other (non-chrs) contigs
 busco_df <- comp_df %>%
   transmute(
     Assembly = assembly,
@@ -835,7 +833,22 @@ busco_df <- comp_df %>%
     non_I  = as.numeric(compleasm_non_chrs_I),
     non_M  = as.numeric(compleasm_non_chrs_M)
   ) %>%
-  filter(!is.na(chrs_S)) %>%
+  filter(!is.na(chrs_S))
+
+# Reference baseline row (same lineage, nuclear chromosomes vs. the rest of
+# the reference), first and set apart from the assemblies
+compleasm_ref <- read_reference_compleasm(params$reference_compleasm_tsv)
+has_ref_busco <- !is.null(compleasm_ref) && !is.na(compleasm_ref$chrs_S)
+if (has_ref_busco) {
+  busco_df <- bind_rows(
+    compleasm_ref %>%
+      transmute(Assembly = sprintf("%s (reference)", reference),
+                chrs_S, chrs_D, chrs_F, chrs_I, chrs_M,
+                non_S, non_D, non_F, non_I, non_M),
+    busco_df)
+}
+
+busco_df <- busco_df %>%
   rowwise() %>%
   mutate(
     chrs_bar = make_busco_bar(chrs_S, chrs_D, chrs_F, chrs_I, chrs_M),
@@ -850,14 +863,22 @@ busco_df <- comp_df %>%
 
 lineage_name <- comp_df$compleasm_lineage[!is.na(comp_df$compleasm_lineage) &
                                            comp_df$compleasm_lineage != ""][1]
+# Rows linking to an assembly report (all but the reference row)
+asm_rows <- setdiff(seq_len(nrow(busco_df)), if (has_ref_busco) 1L)
 
 busco_df %>%
   gt() %>%
   fmt(columns = c(chrs_bar, non_bar), fns = function(x) lapply(x, html)) %>%
-  fmt(columns = Assembly, fns = function(x) lapply(asm_report_link(x), html)) %>%
+  fmt(columns = Assembly, rows = asm_rows,
+      fns = function(x) lapply(asm_report_link(x), html)) %>%
   fmt_number(columns = c(chrs_S, chrs_D, chrs_F, chrs_I, chrs_M,
                           non_S, non_D, non_F, non_I, non_M),
              decimals = 1) %>%
+  { if (has_ref_busco)
+      tab_style(., style = list(cell_text(style = "italic"),
+                                cell_borders(sides = "bottom", weight = px(2))),
+                locations = cells_body(rows = 1))
+    else . } %>%
   cols_label(
     chrs_bar = "", chrs_S = "% S", chrs_D = "D", chrs_F = "F",
     chrs_I = "I", chrs_M = "M",
@@ -865,9 +886,9 @@ busco_df %>%
     non_bar = "", non_S = "% S", non_D = "D", non_F = "F",
     non_I = "I", non_M = "M"
   ) %>%
-  tab_spanner(label = "Chromosomes",
+  tab_spanner(label = "Chromosome-length",
               columns = c(chrs_bar, chrs_S, chrs_D, chrs_F, chrs_I, chrs_M)) %>%
-  tab_spanner(label = "Non-chromosomes",
+  tab_spanner(label = "Other",
               columns = c(non_bar, non_S, non_D, non_F, non_I, non_M)) %>%
   cols_width(c(chrs_bar, non_bar) ~ px(160)) %>%
   cols_width(c(chrs_S, chrs_D, chrs_F, chrs_I, chrs_M,
@@ -1005,11 +1026,12 @@ if (has_per_asm) {
       scale_color_manual(values = asm_colors, name = NULL) +
       labs(x = "Nx (%)", y = "Contig length (Mb)") +
       theme_minimal(base_size = base_font_pt, base_family = base_family) +
+      report_text_theme +
       axis_theme +
       theme(legend.position = "bottom")
     p_nx <- apply_legend_theme(p_nx)
 
-    girafe_styled(ggobj = p_nx, width_svg = 10, height_svg = 5)
+    girafe_styled(ggobj = p_nx, height_svg = 5)
   } else {
     cat("No contig data available for Nx curves.")
   }
@@ -1200,8 +1222,7 @@ if (has_any_chrom) {
   hm_width  <- max(6, n_chroms * 0.45 + n_sg_gaps * 0.8 + 2.5)
   hm_height <- max(3, n_asm * 0.5 + 2.0)
   pdf_w     <- min(7.2, hm_width)
-  html_w    <- min(13, hm_width * 1.4)
-  pdf_h     <- max(3, pdf_w * hm_height / html_w)
+  pdf_h     <- max(3, pdf_w * hm_height / html_plot_width_in)
 
   # Effective x-extent in plot units (column count + inter-subgenome gaps).
   x_range_units <- max(x_positions$x_center) - min(x_positions$x_center) + 1.0
@@ -1372,7 +1393,7 @@ if (has_any_chrom) {
   p_hm <- p_hm +
     geom_text(data = x_positions,
               aes(x = x_center, y = label_y, label = chrom_label),
-              size = base_font_pt / .pt * 0.8, family = base_family,
+              size = base_font_pt / .pt, family = base_family,
               hjust = 0.5)
 
   # 6. Assembly labels (left of grid)
@@ -1380,7 +1401,7 @@ if (has_any_chrom) {
   p_hm <- p_hm +
     geom_text(data = y_positions,
               aes(x = x_left_edge, y = y_center, label = assembly),
-              size = base_font_pt / .pt * 0.8, hjust = 1, family = base_family)
+              size = base_font_pt / .pt, hjust = 1, family = base_family)
 
   # Scales and theme
   p_hm <- p_hm +
@@ -1392,12 +1413,14 @@ if (has_any_chrom) {
     )) +
     theme_void(base_size = base_font_pt, base_family = base_family) +
     theme(
+      # Left margin for the assembly labels: about 0.55 em per character.
       plot.margin = margin(0, 2, 2,
-                           max(25, max(nchar(as.character(asm_names))) * 3)),
+                           max(25, max(nchar(as.character(asm_names))) *
+                                     base_font_pt * 0.55)),
       plot.caption = element_text(size = 6, hjust = 0, color = "#666")
     )
 
-  # Figure dimensions (hm_width, pdf_w, html_w, pdf_h) are computed earlier
+  # Figure dimensions (hm_width, pdf_w, pdf_h) are computed earlier
   # so pill_hw can be derived from pdf_w; reuse them here.
   # PDF height is scaled to match HTML aspect ratio so pills keep the same
   # proportions across the two media.
@@ -1416,9 +1439,7 @@ if (has_any_chrom) {
   p_hm_html <- add_multi_labels(p_hm, base_font_pt + 2)
 
   save_pdf(pdf_heatmap, p_hm_pdf, width = pdf_w, height = pdf_h)
-  girafe_styled(ggobj = p_hm_html,
-                width_svg = html_w,
-                height_svg = hm_height)
+  girafe_styled(ggobj = p_hm_html, height_svg = hm_height)
 } else {
   cat("No chromosome-assigned contigs found in any assembly.")
 }
@@ -1462,7 +1483,7 @@ ct_has <- has_any_chrom
 ```
 
 ```{r contiguity_cmp_intro, eval=ct_has, results='asis'}
-cat('<p class="section-intro">Per-reference-chromosome <b>assembly state</b> across assemblies — a companion to <b>Overview</b> (which encodes copy number and identity). Cell colour reflects how the chromosome is reconstructed from its assigned contigs. Assigned contigs that overlap on the reference are separate copies; contigs that tile it are pieces of one copy. <b>T2T</b>: every copy is one contig with telomeres at both ends and no scaffold gaps; <b>T2T with gaps</b>: as T2T, but at least one copy contains scaffold gaps (N runs) from the input; <b>single contig</b>: every copy is one contig; <b>split</b>: at least one copy is in two or more pieces; <b>fragments only</b>: only chromosome fragments (below the chromosome-length cutoff) are assigned; <b>absent</b>: nothing is assigned. A <b>&times;N badge</b> marks chromosomes assembled in N copies. A <b>+N badge</b> marks chromosomes that also carry N fragment contigs (often divergent duplicates or eccDNA rather than a broken chromosome); it does not change the state colour.</p>')
+cat('<p class="section-intro">Per-reference-chromosome <b>assembly state</b> across assemblies — a companion to <b>Overview</b> (which encodes copy number and identity). Cell color reflects how the chromosome is reconstructed from its assigned contigs. Assigned contigs that overlap on the reference are separate copies; contigs that tile it are pieces of one copy. <b>T2T</b>: every copy is one contig with telomeres at both ends and no scaffold gaps; <b>T2T with gaps</b>: as T2T, but at least one copy contains scaffold gaps (N runs) from the input; <b>single contig</b>: every copy is one contig; <b>split</b>: at least one copy is in two or more pieces; <b>fragments only</b>: only chromosome fragments (below the chromosome-length cutoff) are assigned; <b>absent</b>: nothing is assigned. A <b>&times;N badge</b> marks chromosomes assembled in N copies. A <b>+N badge</b> marks chromosomes that also carry N fragment contigs (often divergent duplicates or eccDNA rather than a broken chromosome); it does not change the state color. A <b>+Nc badge</b> marks N collapsed copies: copies with at least half their length at 1.5&times; single-copy read depth or more, which hold two or more copies of the chromosome assembled as one.</p>')
 ```
 
 ```{r contiguity_cmp_heatmap, eval=ct_has, fig.width=10, fig.height=max(3, n_asm * 0.34 + 2.4)}
@@ -1470,6 +1491,8 @@ organelle_ids <- organelle_ref_ids(ref_lengths)
 
 ctdf <- compl_df %>%
   filter(!ref_id %in% organelle_ids) %>%
+  # Empty (not assessed) without read depth
+  mutate(n_collapsed = coalesce(as.integer(n_collapsed), 0L)) %>%
   left_join(ref_lengths %>% select(ref_id, chrom_id, subgenome, sg_group), by = "ref_id") %>%
   mutate(
     sg = factor(sg_group, levels = sg_group_levels),
@@ -1482,11 +1505,19 @@ ctdf <- compl_df %>%
                      "\nState: ", chrom_state_labels[as.character(state)],
                      "\nAssigned contigs: ", n_contigs,
                      "\nCopies: ", n_copies,
+                     ifelse(n_collapsed > 0,
+                            paste0(" (", n_collapsed, " collapsed: \u22651.5\u00d7 single-copy depth)"), ""),
                      "\nFragment contigs: ", n_fragment,
                      ifelse(n_gaps > 0, paste0("\nScaffold gaps: ", n_gaps), "")),
     badge = trimws(paste0(ifelse(n_copies > 1, paste0("\u00d7", n_copies), ""),
-                          ifelse(n_fragment > 0, paste0(" +", n_fragment), "")))
+                          ifelse(n_fragment > 0, paste0(" +", n_fragment), ""),
+                          ifelse(n_collapsed > 0, paste0(" +", n_collapsed, "c"), "")))
   )
+
+# Chromosome numbers alternate between two rows where two-digit numbers
+# would run together in the 7.2-in PDF (about 6.3 in of columns).
+n_ct_cols <- nrow(distinct(ctdf, sg, chrom_num))
+ct_label_rows <- if (6.3 * 72 / n_ct_cols < 1.4 * base_font_pt) 2 else 1
 
 p_ct_hm <- ggplot(ctdf, aes(x = chrom_num, y = assembly, fill = state)) +
   ggiraph::geom_tile_interactive(
@@ -1495,8 +1526,9 @@ p_ct_hm <- ggplot(ctdf, aes(x = chrom_num, y = assembly, fill = state)) +
     # ggplot2 >= 3.5 draws no key for a state absent from the data unless
     # the layer asks for one, leaving a label without a swatch.
     show.legend = TRUE) +
-  # ×N copy badge and +N fragment-load badge (fragment contigs on top of the
-  # assigned ones).  A small white chip keeps it legible over any fill.
+  # ×N copy badge, +N fragment-load badge (fragment contigs on top of the
+  # assigned ones) and +Nc collapsed-copy badge.  A small white chip keeps it
+  # legible over any fill.
   ggiraph::geom_label_interactive(
     data = ctdf %>% filter(nzchar(badge)),
     aes(label = badge, tooltip = tooltip,
@@ -1507,17 +1539,18 @@ p_ct_hm <- ggplot(ctdf, aes(x = chrom_num, y = assembly, fill = state)) +
     label.r = unit(0.05, "lines")) +
   scale_fill_manual(values = chrom_state_colors, labels = chrom_state_labels,
                     drop = FALSE, name = "State") +
+  scale_x_discrete(guide = guide_axis(n.dodge = ct_label_rows)) +
   { if (has_subgenomes) facet_grid(cols = vars(sg), scales = "free_x", space = "free_x") } +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
+  report_text_theme +
   theme(panel.grid = element_blank(),
-        axis.text.x = element_text(size = base_font_pt - 2),
         legend.position = "bottom") +
   labs(title = "Per-chromosome assembly state across assemblies",
        x = "Chromosome", y = NULL)
 
 pdf_ct_hm <- paste0(params$out_prefix, ".chromosome_contiguity.pdf")
 save_pdf(pdf_ct_hm, p_ct_hm, width = 7.2, height = max(2.4, n_asm * 0.22 + 1.8))
-girafe_styled(ggobj = p_ct_hm, width_svg = 10, height_svg = max(3, n_asm * 0.34 + 2.4))
+girafe_styled(ggobj = p_ct_hm, height_svg = max(3, n_asm * 0.34 + 2.4))
 ```
 
 ```{r contiguity_cmp_bar, eval=ct_has, fig.width=10, fig.height=max(2.6, n_asm * 0.3 + 1.6)}
@@ -1530,12 +1563,13 @@ p_ct_bar <- ggplot(bar_df, aes(y = assembly, x = n, fill = state)) +
   scale_fill_manual(values = chrom_state_colors, labels = chrom_state_labels,
                     drop = FALSE, name = "State") +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
+  report_text_theme +
   axis_theme +
   theme(panel.grid.major.y = element_blank(), legend.position = "bottom") +
   labs(title = "Chromosome assembly-state composition by assembly",
        x = "Reference chromosomes", y = NULL)
 
-girafe_styled(ggobj = p_ct_bar, width_svg = 10, height_svg = max(3, n_asm * 0.3 + 1.6))
+girafe_styled(ggobj = p_ct_bar, height_svg = max(3, n_asm * 0.3 + 1.6))
 ```
 
 `r if (has_any_chrom) "## Chromosome Summary"`
@@ -1786,11 +1820,12 @@ p_si <- ggplot(si_df, aes(x = length_mb, y = seq_identity_vs_ref * 100,
   scale_y_continuous(limits = c(40, 100), breaks = seq(40, 100, 10)) +
   labs(x = "Contig length (Mb)", y = "Sequence identity vs reference (%)") +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
+  report_text_theme +
   axis_theme +
   theme(legend.position = "bottom")
 p_si <- apply_legend_theme(p_si)
 
-girafe_styled(ggobj = p_si, width_svg = 10, height_svg = 6)
+girafe_styled(ggobj = p_si, height_svg = 6)
 ```
 
 ```{r scatter_coverage_header, eval=(has_any_chrom && has_per_asm && exists("has_scatter_cov") && has_scatter_cov), results='asis'}
@@ -1815,11 +1850,12 @@ p_sc <- ggplot(sc_df, aes(x = length_mb, y = ref_coverage * 100, color = assembl
   scale_color_manual(values = asm_colors, name = NULL) +
   labs(x = "Contig length (Mb)", y = "Reference coverage (%)") +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
+  report_text_theme +
   axis_theme +
   theme(legend.position = "bottom")
 p_sc <- apply_legend_theme(p_sc)
 
-girafe_styled(ggobj = p_sc, width_svg = 10, height_svg = 6)
+girafe_styled(ggobj = p_sc, height_svg = 6)
 ```
 
 ```{r completeness_table_setup, include=FALSE}
@@ -2062,27 +2098,12 @@ if (!is.null(all_agp_df) && nrow(all_agp_df) > 0 && nrow(asm_lookup_df) > 0) {
   }
 }
 
-# --- Fix pairwise macro_blocks: map original contig names -> renamed names ---
-# Preserve the original names in parallel columns (orig_ref_id / orig_contig)
-# so ribbon tooltips can show "original (dnadis)" like the assembly report.
-if (!is.null(pairwise_macro_df) && nrow(asm_lookup_df) > 0) {
-  left_map <- asm_lookup_df %>%
-    distinct(assembly, original_name, .keep_all = TRUE) %>%
-    select(left_assembly = assembly, original_name, new_ref_id = contig)
-  right_map <- asm_lookup_df %>%
-    distinct(assembly, original_name, .keep_all = TRUE) %>%
-    select(right_assembly = assembly, original_name, new_contig = contig)
-  pairwise_macro_df <- pairwise_macro_df %>%
-    mutate(orig_ref_id = ref_id, orig_contig = contig) %>%
-    left_join(left_map, by = c("left_assembly", "ref_id" = "original_name")) %>%
-    mutate(ref_id = coalesce(new_ref_id, ref_id)) %>%
-    select(-new_ref_id) %>%
-    left_join(right_map, by = c("right_assembly", "contig" = "original_name")) %>%
-    mutate(contig = coalesce(new_contig, contig)) %>%
-    select(-new_contig)
-} else if (!is.null(pairwise_macro_df)) {
-  pairwise_macro_df <- pairwise_macro_df %>%
-    mutate(orig_ref_id = ref_id, orig_contig = contig)
+# --- Input names of pairwise contigs, for tooltips ---
+# Pairwise macro_blocks name contigs as in chrs.fasta.gz, i.e. by their dnadis
+# names, on both sides.  orig_ref_id / orig_contig hold the input names, so
+# ribbon tooltips can show "input (dnadis)" like the assembly report.
+if (!is.null(pairwise_macro_df)) {
+  pairwise_macro_df <- pairwise_input_names(pairwise_macro_df, asm_lookup_df)
 }
 
 # --- Reference-origin lookup for pairwise ribbon coloring ---
@@ -2152,29 +2173,9 @@ lookup_ref_origin_segments <- function(asm, ctg, q_start, q_end) {
   mask <- t_qe > q_start & t_qs < q_end
   if (!any(mask)) return(na_result)
 
-  h_qs <- t_qs[mask]; h_qe <- t_qe[mask]; h_cid <- t_cid[mask]
-  clipped_start <- pmax(h_qs, q_start)
-  clipped_end <- pmin(h_qe, q_end)
-  overlap <- clipped_end - clipped_start
-  keep <- overlap > 0
-  if (!any(keep)) return(na_result)
-
-  cids <- h_cid[keep]; cs <- clipped_start[keep]; ce <- clipped_end[keep]; ov <- overlap[keep]
-
-  # Aggregate by ref_chrom_id
-  uq <- unique(cids)
-  s_qs <- vapply(uq, function(c) min(cs[cids == c]), numeric(1))
-  s_qe <- vapply(uq, function(c) max(ce[cids == c]), numeric(1))
-  s_bp <- vapply(uq, function(c) sum(ov[cids == c]), numeric(1))
-  ord <- order(s_qs)
-  list(qstart = s_qs[ord], qend = s_qe[ord], cid = uq[ord], total_bp = s_bp[ord])
-}
-
-# Simple wrapper for cases that just need a single chrom_id
-lookup_ref_origin <- function(asm, ctg, q_start, q_end) {
-  segs <- lookup_ref_origin_segments(asm, ctg, q_start, q_end)
-  if (length(segs$cid) == 0 || all(is.na(segs$cid))) return(NA_character_)
-  segs$cid[which.max(segs$total_bp)]
+  segs <- origin_segments(t_qs[mask], t_qe[mask], t_cid[mask], q_start, q_end)
+  if (length(segs$cid) == 0) return(na_result)
+  segs
 }
 
 # --- Nuclear chromosomes sorted by (subgenome, chrom_num) ---
@@ -2273,6 +2274,7 @@ build_synteny_plot <- function(sg) {
   # chr2A_c1 + chr2A_c2 which need more horizontal space).
   max_ref_len <- max(sg_chr$ref_len)
   x_scale <- max_ref_len / 0.8  # ref pill up to 0.8 units for the largest chrom
+  ribbon_min_width <- 0.005     # narrowest ribbon drawn, in plot units
 
   pill_gap <- 0.40  # gap between adjacent pills within the same column
 
@@ -2537,7 +2539,7 @@ build_synteny_plot <- function(sg) {
   # Per-ribbon metadata for tooltip merging (indexed by group_id)
   # Consecutive ribbons with the same (top_row, top_contig, bot_row, bot_contig, chrom_id)
   # will share a merged tooltip showing the aggregate span.
-  ribbon_meta <- list()  # ribbon_meta[[group_id]] = list(top_row, top_ctg, bot_row, bot_ctg, cid, l_start, l_end, r_start, r_end, union_bp, ident, strand)
+  ribbon_meta <- list()  # ribbon_meta[[group_id]] = list(top_row, top_ctg, bot_row, bot_ctg, cid, l_start, l_end, r_start, r_end, union_bp, n_blocks, ident, strand)
 
   # Pre-allocated ribbon buffers (grown in chunks if needed)
   buf_cap <- 50000L  # initial capacity in points
@@ -2615,16 +2617,32 @@ build_synteny_plot <- function(sg) {
   # Presence set for (row_name, chrom_id) — used by non-adjacent ribbon coverage check
   pill_chrom_set <- unique(paste(pill_lookup$row_name, pill_lookup$chrom_id, sep = "\x01"))
 
+  # Neighboring collinear blocks are drawn as one ribbon when their gaps are
+  # narrower than the narrowest ribbon drawn (ribbon_min_width).
+  ribbon_max_gap_bp <- ribbon_min_width * x_scale
+  # Runs drawn need min_span aligned, or less where that is wider than the
+  # narrowest ribbon drawn (small chromosomes).  In protein mode union_bp is
+  # coding-exon bp, so the summed query extent of a run's blocks is used.
+  ribbon_min_bp <- min(min_span, ribbon_max_gap_bp)
+  ribbon_aligned <- params$synteny_mode != "protein"
+
   # Pre-split pairwise macro_blocks by (left_assembly, right_assembly) for O(1) lookup
   pairwise_by_pair <- if (!is.null(pairwise_macro_df)) {
-    pw_filtered <- pairwise_macro_df %>% filter(qspan_bp >= min_span)
+    pw_filtered <- pairwise_macro_df
     if (n_subgenomes > 1) pw_filtered <- pw_filtered %>% filter(subgenome == sg)
-    split(pw_filtered, paste(pw_filtered$left_assembly, pw_filtered$right_assembly, sep = "\x01"))
+    # Merged before the min_span filter, so collinear runs of shorter blocks
+    # are drawn, as for reference rows.
+    lapply(split(pw_filtered, paste(pw_filtered$left_assembly, pw_filtered$right_assembly,
+                                    sep = "\x01")),
+           ribbon_runs, max_gap_bp = ribbon_max_gap_bp, min_bp = ribbon_min_bp,
+           aligned = ribbon_aligned)
   } else { NULL }
 
   # Pre-split per-assembly macro_blocks by assembly for O(1) lookup
   per_asm_by_asm <- if (!is.null(per_asm_macro_df)) {
-    split(per_asm_macro_df, per_asm_macro_df$assembly)
+    lapply(split(per_asm_macro_df, per_asm_macro_df$assembly),
+           ribbon_runs, max_gap_bp = ribbon_max_gap_bp, min_bp = ribbon_min_bp,
+           aligned = ribbon_aligned)
   } else { NULL }
 
   # --- Build ribbon polygons ---
@@ -2656,8 +2674,8 @@ build_synteny_plot <- function(sg) {
     ms_contig_new <- if ("contig_new" %in% names(macro_src)) as.character(macro_src$contig_new) else NULL
     ms_contig    <- as.character(macro_src$contig)
     # Original (pre-rename) contig names for tooltip "input (dnadis)" display.
-    # orig_ref_id / orig_contig exist on pairwise macros (see :1467); for
-    # per-assembly macros the `contig` column is already the original.
+    # orig_ref_id / orig_contig exist on pairwise macros (pairwise_input_names());
+    # for per-assembly macros the `contig` column is already the original.
     ms_orig_ref_id <- if ("orig_ref_id" %in% names(macro_src))
       as.character(macro_src$orig_ref_id) else NULL
     ms_orig_contig <- if ("orig_contig" %in% names(macro_src))
@@ -2669,6 +2687,14 @@ build_synteny_plot <- function(sg) {
     ms_strand    <- as.character(macro_src$strand)
     ms_identity  <- as.numeric(macro_src$identity)
     ms_union_bp  <- as.numeric(macro_src$union_bp)
+    ms_n_blocks  <- if ("n_blocks" %in% names(macro_src))
+      as.numeric(macro_src$n_blocks) else rep(1, nrow(macro_src))
+    # Anchors of merged pairwise runs (merge_collinear_blocks()); reference
+    # rows have one piece per block and need none.
+    ms_q_anchors <- if (!gm$top_is_ref && "q_anchors" %in% names(macro_src))
+      macro_src$q_anchors else NULL
+    ms_r_anchors <- if (!gm$top_is_ref && "r_anchors" %in% names(macro_src))
+      macro_src$r_anchors else NULL
     n_blk <- nrow(macro_src)
 
     for (b in seq_len(n_blk)) {
@@ -2746,13 +2772,17 @@ build_synteny_plot <- function(sg) {
         frac_e <- cs_frac_end[seg_i]
         cid <- cs_cid[seg_i]
 
-        # Interpolate top and bottom x-coordinates for this fraction
-        seg_tx_left  <- pos_to_x(l_start + frac_s * (l_end - l_start), top_len, top_xl, top_w)
-        seg_tx_right <- pos_to_x(l_start + frac_e * (l_end - l_start), top_len, top_xl, top_w)
+        # Fractions are along the bottom contig; top_range() maps them to the
+        # top, through the blocks of a merged run.
+        top <- top_range(frac_s, frac_e, l_start, l_end, r_start, r_end, strand_val,
+                         if (!is.null(ms_q_anchors)) ms_q_anchors[[b]],
+                         if (!is.null(ms_r_anchors)) ms_r_anchors[[b]])
+        seg_tx_left  <- pos_to_x(top[1], top_len, top_xl, top_w)
+        seg_tx_right <- pos_to_x(top[2], top_len, top_xl, top_w)
 
         # Skip color segments too narrow to see — these create invisible SVG
         # polygons that cause ghost hovers on unrelated chromosomes
-        if (seg_tx_right - seg_tx_left < 0.005) next
+        if (seg_tx_right - seg_tx_left < ribbon_min_width) next
         seg_bx_left  <- pos_to_x(r_start + frac_s * (r_end - r_start), bot_len, bot_xl, bot_w)
         seg_bx_right <- pos_to_x(r_start + frac_e * (r_end - r_start), bot_len, bot_xl, bot_w)
 
@@ -2760,8 +2790,8 @@ build_synteny_plot <- function(sg) {
           tmp <- seg_bx_left; seg_bx_left <- seg_bx_right; seg_bx_right <- tmp
         }
 
-        seg_l_start <- l_start + frac_s * (l_end - l_start)
-        seg_l_end   <- l_start + frac_e * (l_end - l_start)
+        seg_l_start <- top[1]
+        seg_l_end   <- top[2]
         seg_r_start <- r_start + frac_s * (r_end - r_start)
         seg_r_end   <- r_start + frac_e * (r_end - r_start)
 
@@ -2779,7 +2809,9 @@ build_synteny_plot <- function(sg) {
           bot_orig = ms_orig_contig[b],
           cid = cid, l_start = seg_l_start, l_end = seg_l_end,
           r_start = seg_r_start, r_end = seg_r_end,
-          union_bp = ms_union_bp[b],
+          # The piece's share of the block's aligned bp.
+          union_bp = ms_union_bp[b] * (frac_e - frac_s),
+          n_blocks = ms_n_blocks[b],
           ident = ident_val, strand = strand_val)
       }
     }
@@ -2837,6 +2869,10 @@ build_synteny_plot <- function(sg) {
       pd_strand   <- as.character(pair_df$strand)
       pd_identity <- as.numeric(pair_df$identity)
       pd_union_bp <- as.numeric(pair_df$union_bp)
+      pd_n_blocks <- if ("n_blocks" %in% names(pair_df))
+        as.numeric(pair_df$n_blocks) else rep(1, nrow(pair_df))
+      pd_q_anchors <- if ("q_anchors" %in% names(pair_df)) pair_df$q_anchors else NULL
+      pd_r_anchors <- if ("r_anchors" %in% names(pair_df)) pair_df$r_anchors else NULL
 
       for (b in seq_len(nrow(pair_df))) {
         tp <- pill_idx[[paste(r_top_asm, pd_ref_id[b], sep = "\x01")]]
@@ -2853,48 +2889,74 @@ build_synteny_plot <- function(sg) {
 
         top_len <- tp$contig_len[1]; top_xl <- tp$x_left[1]; top_w <- tp$pill_width[1]
         bot_len <- bp$contig_len[1]; bot_xl <- bp$x_left[1]; bot_w <- bp$pill_width[1]
-        ref_cid <- lookup_ref_origin(
-          r_bot_asm, as.character(bp$contig[1]), pd_qstart[b], pd_qend[b])
-        cid <- if (!is.na(ref_cid)) ref_cid else as.character(bp$chrom_id[1])
-
-        # Skip if all intermediate rows have pills for this chromosome
-        if (length(mid_rows) > 0) {
-          mid_covered <- all(vapply(mid_rows, function(mr) {
-            paste(mr, cid, sep = "\x01") %in% pill_chrom_set
-          }, logical(1)))
-          if (mid_covered) next
-        }
-
         l_start <- max(0, pd_ref_start[b])
         l_end   <- min(top_len, pd_ref_end[b])
         r_start <- max(0, pd_qstart[b])
         r_end   <- min(bot_len, pd_qend[b])
         if (l_end <= l_start || r_end <= r_start) next
-        tx_left  <- pos_to_x(l_start, top_len, top_xl, top_w)
-        tx_right <- pos_to_x(l_end,   top_len, top_xl, top_w)
-        bx_left  <- pos_to_x(r_start, bot_len, bot_xl, bot_w)
-        bx_right <- pos_to_x(r_end,   bot_len, bot_xl, bot_w)
         strand_val <- pd_strand[b]
-        if (strand_val == "-") { tmp <- bx_left; bx_left <- bx_right; bx_right <- tmp }
         ident_val <- pd_identity[b]
         alpha_ribbon <- 0.8 + 0.15 * min(1, ident_val)
 
-        ribbon_idx <- ribbon_idx + 1
-        append_ribbon(
-          gz_span[1], gz_span[2], tx_left, tx_right, bx_left, bx_right,
-          chrom_id_val = cid, alpha_val = alpha_ribbon,
-          tooltip_text = "", subgenome_val = sg,
-          data_id_val = cid, group_id_val = ribbon_idx
-        )
-        ribbon_meta[[ribbon_idx]] <- list(
-          top_row = r_top_asm, top_ctg = tp$contig[1],
-          bot_row = r_bot_asm, bot_ctg = bp$contig[1],
-          top_orig = pd_orig_ref_id[b],
-          bot_orig = pd_orig_contig[b],
-          cid = cid, l_start = l_start, l_end = l_end,
-          r_start = r_start, r_end = r_end,
-          union_bp = pd_union_bp[b],
-          ident = ident_val, strand = strand_val)
+        # Reference-origin color segments along the bottom contig, as for
+        # adjacent rows.
+        segs <- lookup_ref_origin_segments(
+          r_bot_asm, as.character(bp$contig[1]), r_start, r_end)
+        if (length(segs$cid) == 0 || all(is.na(segs$cid))) {
+          cs_frac_start <- 0; cs_frac_end <- 1
+          cs_cid <- as.character(bp$chrom_id[1])
+        } else {
+          cs_frac_start <- pmax(0, (segs$qstart - r_start) / (r_end - r_start))
+          cs_frac_end   <- pmin(1, (segs$qend   - r_start) / (r_end - r_start))
+          keep <- cs_frac_end > cs_frac_start
+          cs_frac_start <- cs_frac_start[keep]
+          cs_frac_end <- cs_frac_end[keep]
+          cs_cid <- segs$cid[keep]
+        }
+
+        for (seg_i in seq_along(cs_cid)) {
+          cid <- cs_cid[seg_i]
+          # Skip if all intermediate rows have pills for this chromosome
+          # (adjacent ribbons already cover it).
+          if (length(mid_rows) > 0) {
+            mid_covered <- all(vapply(mid_rows, function(mr) {
+              paste(mr, cid, sep = "\x01") %in% pill_chrom_set
+            }, logical(1)))
+            if (mid_covered) next
+          }
+          frac_s <- cs_frac_start[seg_i]; frac_e <- cs_frac_end[seg_i]
+          top <- top_range(frac_s, frac_e, l_start, l_end, r_start, r_end, strand_val,
+                           if (!is.null(pd_q_anchors)) pd_q_anchors[[b]],
+                           if (!is.null(pd_r_anchors)) pd_r_anchors[[b]])
+          seg_l_start <- top[1]
+          seg_l_end   <- top[2]
+          seg_r_start <- r_start + frac_s * (r_end - r_start)
+          seg_r_end   <- r_start + frac_e * (r_end - r_start)
+          tx_left  <- pos_to_x(seg_l_start, top_len, top_xl, top_w)
+          tx_right <- pos_to_x(seg_l_end,   top_len, top_xl, top_w)
+          if (tx_right - tx_left < ribbon_min_width) next
+          bx_left  <- pos_to_x(seg_r_start, bot_len, bot_xl, bot_w)
+          bx_right <- pos_to_x(seg_r_end,   bot_len, bot_xl, bot_w)
+          if (strand_val == "-") { tmp <- bx_left; bx_left <- bx_right; bx_right <- tmp }
+
+          ribbon_idx <- ribbon_idx + 1
+          append_ribbon(
+            gz_span[1], gz_span[2], tx_left, tx_right, bx_left, bx_right,
+            chrom_id_val = cid, alpha_val = alpha_ribbon,
+            tooltip_text = "", subgenome_val = sg,
+            data_id_val = cid, group_id_val = ribbon_idx
+          )
+          ribbon_meta[[ribbon_idx]] <- list(
+            top_row = r_top_asm, top_ctg = tp$contig[1],
+            bot_row = r_bot_asm, bot_ctg = bp$contig[1],
+            top_orig = pd_orig_ref_id[b],
+            bot_orig = pd_orig_contig[b],
+            cid = cid, l_start = seg_l_start, l_end = seg_l_end,
+            r_start = seg_r_start, r_end = seg_r_end,
+            union_bp = pd_union_bp[b] * (frac_e - frac_s),
+            n_blocks = pd_n_blocks[b],
+            ident = ident_val, strand = strand_val)
+        }
       }
     }
   }
@@ -2927,7 +2989,9 @@ build_synteny_plot <- function(sg) {
         agg_r_max <- max(vapply(grp, function(g) g$r_end, numeric(1)))
         agg_bp <- sum(vapply(grp, function(g) g$union_bp, numeric(1)))
         med_ident <- median(vapply(grp, function(g) g$ident, numeric(1)))
-        n_blocks <- length(grp)
+        # Alignment blocks behind the group's ribbons (merged runs count
+        # their blocks).
+        n_blocks <- sum(vapply(grp, function(g) g$n_blocks, numeric(1)))
         cid <- m$cid
         # Show "original (dnadis)" when the renamed pill name differs from
         # the original input name (always true for assembly contigs after
@@ -3092,6 +3156,7 @@ build_synteny_plot <- function(sg) {
   # Theme
   p <- p +
     theme_minimal(base_size = base_font_pt, base_family = base_family) +
+    report_text_theme +
     theme(
       axis.text.x.bottom = element_text(size = base_font_pt, face = "bold",
                                        family = base_family, margin = margin(t = 2)),
@@ -3152,7 +3217,7 @@ for (sg_i in seq_along(subgenome_order)) {
 
   # Render interactive HTML widget
   g <- ggiraph::girafe(ggobj = result$plot,
-                       width_svg = min(13, result$width + 2),
+                       width_svg = html_plot_width_in,
                        height_svg = result$height)
   g <- ggiraph::girafe_options(g,
     ggiraph::opts_tooltip(css = paste0(
@@ -3375,9 +3440,9 @@ cat("## Weighted Identity\n\n")
 ```{r quality_weighted_identity_plot, eval=(has_any_chrom && has_per_asm && exists("has_weighted_ident") && has_weighted_ident), fig.width=10, fig.height=ridge_h}
 # Per-contig aligned-bp-weighted identity:
 #   seq_identity_vs_ref * (best_ref_union_bp / length)
-# Per-contig analog of the assembly-level weighted_identity used for sort
-# ordering; the bp-weighted mean across an assembly's chrom_assigned contigs
-# matches `weighted_identity` in comparison_summary.tsv.
+# Per-contig analog of the assembly-level weighted_identity; the bp-weighted
+# mean across an assembly's chrom_assigned contigs matches `weighted_identity`
+# in comparison_summary.tsv.
 wident_df <- chrom_df %>%
   filter(!is.na(seq_identity_vs_ref),
          !is.na(best_ref_union_bp), !is.na(length), length > 0) %>%
@@ -3417,6 +3482,7 @@ p_wident <- ggplot(wident_df, aes(x = value, y = assembly, fill = sg, color = sg
   labs(x = "Per-contig weighted identity (%)\n(seq identity × fraction of contig aligned to assigned reference)",
        y = NULL) +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
+  report_text_theme +
   axis_theme +
   theme(panel.grid.major.y = element_blank())
 
@@ -3454,6 +3520,7 @@ p_ident <- ggplot(ident_df, aes(x = value, y = assembly, fill = sg, color = sg))
   }} +
   labs(x = "Sequence identity vs reference (%)", y = NULL) +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
+  report_text_theme +
   axis_theme +
   theme(panel.grid.major.y = element_blank())
 
@@ -3491,6 +3558,7 @@ p_collin <- ggplot(collin_df, aes(x = value, y = assembly, fill = sg, color = sg
   }} +
   labs(x = "Collinearity (%)", y = NULL) +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
+  report_text_theme +
   axis_theme +
   theme(panel.grid.major.y = element_blank())
 
@@ -3528,6 +3596,7 @@ p_gc <- ggplot(gc_df, aes(x = value, y = assembly, fill = sg, color = sg)) +
   }} +
   labs(x = "|GC deviation| (std devs from reference)", y = NULL) +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
+  report_text_theme +
   axis_theme +
   theme(panel.grid.major.y = element_blank())
 
@@ -3538,48 +3607,95 @@ girafe_styled(ggobj = p_gc, height_svg = ridge_h)  # girafe for SVG device
 `r if (has_any_depth) "# 5. Read Depth" else ""`
 
 ```{r depth_section, eval=(has_any_depth && has_per_asm), fig.width=10, fig.height=ridge_h}
-depth_df <- all_summary_df %>%
-  filter(classification == "chrom_assigned", !is.na(depth_mean))
+dh <- read_dnadis_tsv(params$depth_hist_tsv,
+  col_types = cols(.default = col_character(), depth_lo = col_double(),
+                   depth_hi = col_double(), bp = col_double(),
+                   median_depth = col_double(), window_bp = col_double()))
+require_columns(dh, c("assembly", "depth_lo", "depth_hi", "bp", "median_depth", "window_bp"),
+                "chromosome_depth_hist.tsv")
+dh <- dh %>% filter(assembly %in% asm_names)
 
-if (nrow(depth_df) > 0) {
-  # Add subgenome info
-  if (has_subgenomes && "assigned_subgenome" %in% names(depth_df)) {
-    depth_df <- depth_df %>%
-      mutate(sg = contig_sg_group(assigned_subgenome, assigned_ref_id))
-  } else {
-    depth_df$sg <- "All"
-  }
+size_kb_mb <- function(bp) ifelse(bp >= 1e6, sprintf("%.1f Mb", bp / 1e6),
+                                  sprintf("%.0f kb", bp / 1e3))
+# "1 kb", "500 bp": the mosdepth window size (--depth-window-size)
+window_label <- function(bp) ifelse(bp >= 1000 & bp %% 1000 == 0, sprintf("%g kb", bp / 1000),
+                                    sprintf("%g bp", bp))
+depth_windows <- paste(window_label(sort(unique(dh$window_bp))), collapse = " / ")
+depth_plotted <- FALSE
+if (nrow(dh) > 0) {
+  asm_levels <- rev(asm_names[asm_names %in% dh$assembly])
+  dh <- dh %>%
+    group_by(assembly) %>%
+    mutate(frac = bp / sum(bp)) %>%
+    ungroup() %>%
+    mutate(assembly = factor(assembly, levels = asm_levels))
+  bins <- dh %>% filter(is.finite(depth_hi)) %>%
+    group_by(assembly) %>%
+    mutate(height = if (max(frac) > 0) 0.9 * frac / max(frac) else 0) %>%
+    ungroup()
+  # Curve through the bin centers (whole depths; bins are fine enough to read
+  # as smooth, and with no kernel a drop near zero or a peak at 2x stays
+  # sharp), closed at the right end.  Bins are centered on 0, w, 2w, ...; the
+  # first is cut at 0, as depths are, so it is plotted at 0 like a full bin.
+  steps <- bins %>%
+    group_by(assembly) %>%
+    mutate(x = depth_hi - max(depth_hi - depth_lo) / 2) %>%
+    ungroup() %>%
+    select(assembly, x, height)
+  steps <- bind_rows(steps,
+                     bins %>% group_by(assembly) %>%
+                       summarise(x = max(depth_hi), height = 0, .groups = "drop")) %>%
+    arrange(assembly, x)
+  stats <- dh %>% group_by(assembly) %>%
+    summarise(median_depth = first(median_depth),
+              clip = max(depth_hi[is.finite(depth_hi)]),
+              over = sum(frac[!is.finite(depth_hi)]),
+              over_bp = sum(bp[!is.finite(depth_hi)]), .groups = "drop") %>%
+    mutate(y = as.numeric(assembly),
+           tooltip = sprintf("%s\nMedian window depth: %.1fx\nAbove %.1fx: %s (%.2f%% of chromosome length)",
+                             assembly, median_depth, clip, size_kb_mb(over_bp), 100 * over),
+           over_label = sprintf("> %.1fx: %s (%.2f%%)", clip, size_kb_mb(over_bp), 100 * over))
+  chrom_ticks <- all_summary_df %>%
+    filter(classification == "chrom_assigned", !is.na(depth_median),
+           assembly %in% levels(dh$assembly)) %>%
+    mutate(assembly = factor(assembly, levels = asm_levels),
+           y = as.numeric(assembly) - 0.08,
+           depth_plot = pmin(depth_median, max(stats$clip)),
+           tooltip = sprintf("%s\n%s (%s)\nMedian depth: %.1fx", assembly, contig,
+                             assigned_ref_id, depth_median))
+  x_max <- max(stats$clip)
 
-  depth_df <- depth_df %>%
-    mutate(assembly = factor(assembly, levels = rev(asm_names)))
-
-  n_depth_sg <- length(unique(depth_df$sg))
-
-  p_depth <- ggplot(depth_df, aes(x = depth_mean, y = assembly, fill = sg, color = sg)) +
-    geom_density_ridges(alpha = 0.6, scale = 1.4, linewidth = 0.4,
-                        rel_min_height = 0.01,
-                        quantile_lines = TRUE, quantiles = 2) +
-    { if (has_subgenomes && n_depth_sg > 1) {
-      list(
-        facet_wrap(~ sg, ncol = n_depth_sg),
-        scale_fill_manual(values = sg_cols_light, guide = "none"),
-        scale_color_manual(values = sg_cols_dark, guide = "none")
-      )
-    } else {
-      list(
-        scale_fill_manual(values = c("All" = lighten(oi[5], 0.4)), guide = "none"),
-        scale_color_manual(values = c("All" = oi[5]), guide = "none")
-      )
-    }} +
-    labs(x = "Mean read depth (chromosome contigs)", y = NULL) +
+  p_depth <- ggplot() +
+    geom_ridgeline(data = steps, aes(x = x, y = assembly, height = height),
+                   fill = lighten(oi[5], 0.4), color = oi[5], linewidth = 0.3,
+                   alpha = 0.7, min_height = -1) +
+    ggiraph::geom_segment_interactive(
+      data = stats,
+      aes(x = median_depth, xend = median_depth, y = y, yend = y + 0.9, tooltip = tooltip),
+      color = darken(oi[5], 0.3), linewidth = 0.6) +
+    ggiraph::geom_point_interactive(
+      data = chrom_ticks, aes(x = depth_plot, y = y, tooltip = tooltip),
+      shape = "|", size = 2.5, color = darken(oi[5], 0.3)) +
+    geom_text(data = stats, aes(x = x_max, y = y + 0.45, label = over_label),
+              hjust = 1, size = (base_font_pt - 1) / ggplot2::.pt,
+              family = base_family, color = "grey35") +
+    scale_x_continuous(limits = c(0, x_max), expand = expansion(mult = c(0, 0.01))) +
+    scale_y_discrete(expand = expansion(add = c(0.3, 1))) +
+    labs(x = sprintf("Read depth of %s windows on chromosome contigs", depth_windows), y = NULL) +
     theme_minimal(base_size = base_font_pt, base_family = base_family) +
+    report_text_theme +
     axis_theme +
     theme(panel.grid.major.y = element_blank())
 
+  depth_plotted <- TRUE
   girafe_styled(ggobj = p_depth, height_svg = ridge_h)  # girafe for SVG device
 } else {
   cat("No depth data available for chromosome-assigned contigs.")
 }
+```
+
+```{r depth_legend, eval=(has_any_depth && has_per_asm), results='asis'}
+if (depth_plotted) cat('<p class="section-intro">Read depth of every ', depth_windows, ' window on each assembly\'s chromosome contigs, as the share of their length at each depth. The dark line is the median window depth: single-copy depth where most chromosomes are assembled once. Ticks under each distribution are the median depths of its chromosome contigs, one per contig. The axis stops at 3&times; the median; the share of chromosome length above it (collapsed repeats such as rDNA arrays, or plastid and mitochondrial insertions that take the organelle reads when the assembly has no organelle contig) is given at the right end. Depths are absolute: they compare directly only between assemblies given the same reads.</p>', sep = '')
 ```
 
 

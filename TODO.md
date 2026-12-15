@@ -1,84 +1,44 @@
 # TODO
 
-## Phase order: evidence before classification
+## Copy classes: open items
 
-Read depth (phase 13) runs after classification (phase 11) and rearrangement
-detection (phase 12), so no class can use it. Read alignment does not depend
-on classification, so it can move earlier. Reorder the phases once:
+The copy classes (`classification/copies.py`) replaced `chrom_debris`,
+`debris` and `unclassified`. Still open:
 
-1. Evidence: read alignment and depth first, then synteny, organelle, rDNA,
-   own-assembly redundancy, cobiont and telomere detection.
-2. Classification, using depth.
-3. Annotation: rearrangements, rDNA consensus, compleasm.
-4. Scaffolding, with join checks from split reads on the contigs (no
-   remapping of reads to the scaffolds).
-5. Outputs.
-
-Renumber the phases in `cli.py`, the logs, CLAUDE.md and the README in the
-same change. This unblocks the classes below.
-
-## Stage 2: haplotig, assembly duplicate and extra-copy classes
-
-Stage 1 (`detection/redundancy.py`) writes the `redundancy_*` and
-`target_depth_ratio` contig_summary columns: the best window of each
-non-chromosome-length contig on the assembly's chromosome-length contigs,
-its gap-compressed identity, and the depth of the contig and of the matched
-region. Classes do not use them yet. Stage 2 dissolves `chrom_debris` and
-`debris` and sorts their contigs on two axes:
-
-1. Relation to the assembly's own chromosomes, within the contig's own
-   subgenome set: redundant (a collinear match over ≥ ~80% of the contig),
-   partial, or unique (scattered repeat-only hits).
-2. Depth of the contig and of the region it matches (needs `--reads`).
-
-| Class | Evidence | FASTA |
-|---|---|---|
-| `chrom_fragment` | unique, placed on the reference (unchanged) | chrs |
-| `haplotig` | redundant, ≥ 98% and < 99.9% identical, contig and matched region both ~0.5× (reads separate the alleles) | haplotigs |
-| `assembly_duplicate` | redundant, ≥ 99.9% identical with reads split between the copies (mosdepth runs without a MAPQ filter, so each reads ~0.5×), or contig < 0.3× | duplicates |
-| `extra_copy` | redundant, contig ≥ ~0.8×: a segmental duplication or an extra homeolog of a region at ~1×, flagged as collapsed or amplified at ≥ 1.5× (`depth_ratio`) | extra_copies |
-| `foreign` (candidate) | low depth, closer to the reference or a sister assembly than to the contig's own chromosomes | foreign, or cobionts |
-| `redundant` | redundant, but no read depth | redundant |
-
-Each class gets its own report colour and comparison columns. The
-non-synteny `debris` class (reference coverage > 50% or ≥ 2 protein hits,
-no `best_ref`) goes too: its contigs are sorted on the same axes, and those
-with no evidence become `unclassified`. `organelle_debris` could become
-`organelle_fragment` (likely nuclear insertions of organelle DNA, or partial
-organelle genomes).
-
-Without reads, unique contigs and contigs with no evidence are sorted as
-above, and redundant ones go to `redundant`, since haplotig, duplicate and
-extra copy differ only in depth. Still to decide: whether ≥ 99.9% copies
-without reads are `assembly_duplicate` (as `is_own_assembly_copy()` already
-treats them for scaffolding and sister anchoring, where only the haplotig
-arm needs depth) or `redundant` with the rest.
-
-Cases it has to cover:
-
-- On a chromosome split into query subgenome sets, a fragment whose
-  reference footprint every full-length copy already covers, but that is
-  not near-identical to any of them, is flagged `subgenome_basis =
-  extra_copy` and left without a set. It stays `chrom_fragment` (in
-  `chrs.fasta.gz`); scaffolding emits it on its own and phylogeny BUSCO
-  extraction skips it.
-- Full-depth homeologous copies ≥ 98% identical still become `chrom_debris`
-  through the phase-5 gate. `is_own_assembly_copy()` needs the depth test
-  there too.
-- In a polyploid, a fragment of one subgenome set aligns at 95–99% to the
-  other set's chromosome. Compare a fragment only with chromosomes of its
-  own set, at an identity above the assembly's identity between sets.
-- The footprint-containment route to `chrom_debris` gates on chain identity
-  to the *reference* (`--fragment-debris-min-identity`, 0.98 gap-compressed
-  in nucleotide mode), which a divergent reference never reaches. Coverage
-  by the assembled copies catches these contigs whatever the reference
-  distance.
-
-Depends on the phase reorder above.
+- **Foreign copies.** A low-depth contig closer to the reference or to a
+  sister assembly than to the contig's own chromosomes (contamination by a
+  related line, or a sample mix-up) is now `false_duplication` (contig
+  < 0.3×) or `unplaced`. A `foreign` class (or a cobiont route) needs the
+  sister or reference identity next to the own-assembly one.
+- **Subgenome sets.** The redundancy alignment takes the best window on any
+  chromosome-length contig. In a polyploid, a fragment of one subgenome set
+  aligns at 95–99% to the other set's chromosome; at full depth it is
+  `extra_copy` (a `chrom_fragment` stays), but at half depth beside a
+  half-depth homeolog it can read as an allelic pair. Compare a fragment
+  only with chromosomes of its own set, at an identity above the assembly's
+  identity between sets.
+- **Fragments flagged `subgenome_basis = extra_copy`.** On a chromosome split
+  into query subgenome sets, a fragment whose reference footprint every
+  full-length copy already covers, but that is not near-identical to any of
+  them, stays `chrom_fragment` without a set; scaffolding emits it on its own
+  and phylogeny BUSCO extraction skips it. The copy classes leave it there
+  unless it is a haplotypic or false duplication.
+- **Full-depth homeologs through the phase-6 gate.** Full-depth homeologous
+  copies ≥ 98% identical become interim `chrom_debris` and then `extra_copy`,
+  not `chrom_fragment`. Judging them by their own set (above) would keep
+  them placed.
+- **Dosage of `extra_copy`.** The class holds both full-depth copies and
+  half-dosage third copies; a column for the copy's dosage (from
+  `depth_ratio`) would separate them in the reports.
+- **ENA list files.** Write the chromosome and unlocalised lists from
+  `insdc_role` (and AGP for scaffolds) for submission.
+- **Read test without the alignment.** A rerun whose depth BAM was removed
+  reuses the pairs it tested before; new pairs go untested. Realigning only
+  the reads of those pairs' regions would avoid a full realignment.
 
 ## True contaminant (adapter / vector) detection phase
 
-The centrifuger screen (phase 6) classifies contigs by taxonomy and is best
+The centrifuger screen (phase 7) classifies contigs by taxonomy and is best
 understood as **cobiont** detection — it flags sequence from organisms that
 co-occur with the target (symbionts, commensals, gut/endophytic microbiota,
 co-purified organisms). These are biologically real and not necessarily
@@ -112,12 +72,42 @@ plots. Most other report sections still describe contigs:
   RagTag location/orientation confidence, and the contigs left on their own
   with the reason: `scaffold_exclusion` (`own_assembly_copy`,
   `out_of_reference_order`, `chimeric_fragment`, `gap_ambiguous`,
-  `no_gap_bracket`) or, without one, rDNA, sister-placed, `extra_copy` and
+  `no_gap_bracket`, `telomere_inward`, `beyond_telomere`) or, without one, rDNA, sister-placed, `extra_copy` and
   RagTag-unplaced contigs.
 - `comparison_summary.tsv` has no scaffolding columns (joined Mb, joins,
   scaffold N50, chromosomes in one scaffold).
 - Joins between copy sets or against sister-assembly evidence are not flagged
   in either report.
+
+## BUSCO tables: choose the contig sets
+
+The BUSCO tables in both reports have two fixed sets, Chromosome-length
+(`chrom_assigned`, `chrom_unassigned`) and Other (every other contig). Make
+each a picker instead:
+
+- Chromosome-length, with an option to add `chrom_fragment` contigs: for
+  contig-level assemblies, whose chromosome sequence is mostly fragments, that
+  is the useful view.
+- Other: All other by default, with a radio list to show one class at a time
+  (`chrom_fragment`, the copy classes, `unplaced`, organelles, rDNA, …), so a
+  duplicated BUSCO can be traced to the class that holds it.
+
+The derived summaries are fixed at run time (`compleasm_chrs/`,
+`compleasm_non_chrs/`), so this needs the per-class S/D/F/M counts written
+out: per class from the full table, and for the chromosome-length set with and
+without fragments, since D counts across contigs and does not add up between
+sets. The report then switches between precomputed rows in the browser.
+
+## Read evidence for scaffold joins
+
+Reads are aligned to the input contigs (phase 2), never to the scaffolds, so
+no read evidence backs a scaffold join or a fragment placed in a gap. Check
+each join from the contig-level alignment instead of remapping: reads
+leaving the end of one contig with a supplementary alignment at the facing
+end of the contig placed beside it support the join; reads that stop at both
+ends, with none crossing, argue against it. Report the counts per join (AGP
+and the scaffolding summary in the reports) before using them to keep or
+drop joins.
 
 ## Reference-order guard for split-copy pieces
 
@@ -157,3 +147,79 @@ shows only when it passes both. The confidence labels show call counts per
 level; with both filters, those counts should reflect the current span
 threshold. Check whether the comparison report's rearrangement summaries
 (the `Rearr` count per assembly) need the same control.
+
+## Other ways to call rearrangements
+
+dnadis calls rearrangements from macro blocks of each assembly against one
+reference (`detection/rearrangements.py`: runs along the query, gated by
+span, aligned content and reference-span ratio), and checks
+reference-chromosome switches along contigs against sister assemblies
+(`dnadis misjoin`: every switch, or the fusion calls in the multi-assembly
+pass). Compare this with:
+
+- **SyRI**: synteny and rearrangements (inversions, translocations,
+  duplications, plus SNPs and indels inside syntenic regions) from a
+  whole-genome alignment of two chromosome-level assemblies. It compares
+  homologous chromosomes as single sequences with matching names and the
+  same orientation, so it would need one sequence per chromosome copy (the
+  scaffolds, or chromosome-scale contigs) renamed to the reference names,
+  not `chrs` with its split-copy pieces and fragments.
+- **Pangenome graphs** built from every assembly of a multi-assembly run:
+  Minigraph (structural variants ≥ 50 bp on a reference backbone, fast),
+  Minigraph-Cactus (base-level, anchored on one or more references) and
+  PGGB (all-to-all alignment, no reference). Inversions appear as bubbles
+  across the assemblies rather than per assembly against one reference,
+  which could replace pairwise synteny and part of sister anchoring. Both
+  Minigraph-Cactus and PGGB build one graph component per chromosome, so a
+  segment moved between chromosomes is not a bubble: it lands in the other
+  chromosome's component or is left out.
+
+Background: Kopalli et al. 2025, *GigaScience* 14, giaf121
+([doi:10.1093/gigascience/giaf121](https://doi.org/10.1093/gigascience/giaf121)),
+compare Minigraph, PGGB and Minigraph-Cactus on sorghum assemblies with
+metrics for completeness, duplication and structural-variant fidelity, and
+apply them to soybean, barley and oilseed rape (an allopolyploid).
+
+To find out, on the Arabidopsis and human benchmarks and an allopolyploid
+multi-assembly set:
+
+- Which expected inversions and translocations each method finds that
+  `rearrangements.tsv` misses, and the reverse; how each handles repeat-copy
+  runs (what the reference-span gate removes) and centromeres.
+- How each represents translocations between chromosomes.
+- Whether homeologs stay apart in a graph or collapse, and whether
+  homeologous exchanges can be told from best-hit switches.
+- Run time and memory at multi-assembly scale (PGGB's all-to-all alignment
+  grows with the square of the assembly count).
+- Whether to use one as an optional backend, as a check on dnadis calls, or
+  only as a benchmark comparison.
+
+## Flexible synteny plot order (all-pairs alignment)
+
+The comparison synteny plot draws assembly-to-assembly ribbons only between
+neighbors in the `--assembly-sort-order` order, plus the non-adjacent pairs
+`_submit_nonadj_pairs()` adds to bridge a chromosome an intermediate
+assembly lacks (`cli.py`). Pairwise results are cached as
+`pairwise/{left}_vs_{right}.macro_blocks.tsv`, so any change of order (a new
+sort rule, an added or dropped assembly) realigns every new neighbor pair: a
+maize run with 5 assemblies spent ~40 min on new pairwise minimap2 jobs after
+the sort change in #117, against ~18 min for the per-assembly pipelines. A
+flipped pair (`B_vs_A` when `A_vs_B` is cached) is realigned too.
+
+Investigate aligning every pair once (n(n-1)/2: 10 for 5 assemblies, 28 for
+8) and making the order a plotting choice rather than a compute choice:
+
+- Store each pair in one fixed direction (e.g. names sorted) and swap the
+  left/right columns of `macro_blocks.tsv` when the plot needs the other
+  direction. Block rows are per query contig (chains filtered per contig,
+  minimap2 `tp`/MAPQ are query-relative), so the swap is fine for drawing
+  ribbons but the stored direction must not depend on the sort order, or
+  results would depend on cache history.
+- With all pairs available, let the comparison report reorder the tracks
+  interactively (drag or a select list), redrawing ribbons from the
+  precomputed pairs; the static PDF keeps the `--assembly-sort-order` order.
+- Non-adjacent bridging pairs become lookups instead of extra jobs.
+- Cost: first run aligns about twice as many pairs as now for 5 assemblies,
+  growing with the square of the assembly count; consider an option
+  (`--pairwise all|adjacent`) and a size cap above which it falls back to
+  adjacent pairs. Check report size with all ribbon sets embedded.

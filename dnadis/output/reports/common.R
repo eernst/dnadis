@@ -89,7 +89,15 @@ showtext_auto()
 # ---------------------------------------------------------------------------
 # Shared theming
 # ---------------------------------------------------------------------------
-base_font_pt <- 8
+# HTML plots are drawn report_content_px wide (the content column's maximum
+# width, common.css) at 96 px per inch, so a point in a plot is a CSS point
+# when the column is at full width.  Plot text is then the size of the table
+# text (table_font_px: gt_theme() and the .gt_table rule in common.css):
+# 11 px = 8.25 pt.
+report_content_px <- 1024
+html_plot_width_in <- report_content_px / 96
+table_font_px <- 11
+base_font_pt <- table_font_px * 72 / 96
 axis_title_margin_pt <- 4
 axis_text_margin_pt <- 4
 
@@ -101,6 +109,16 @@ axis_theme <- theme(
   axis.text.x = element_text(size = base_font_pt, family = base_family,
                                margin = margin(t = axis_text_margin_pt)),
   axis.text.y = element_text(size = base_font_pt, family = base_family)
+)
+
+# Added after theme_classic()/theme_minimal(base_size = base_font_pt): those
+# set tick labels, legend text and facet labels to 0.8 of the base size,
+# smaller than the table text.
+report_text_theme <- theme(
+  axis.text = element_text(size = base_font_pt),
+  legend.text = element_text(size = base_font_pt),
+  legend.title = element_text(size = base_font_pt),
+  strip.text = element_text(size = base_font_pt)
 )
 
 apply_legend_theme <- function(p, text_pt = base_font_pt, key_pt = base_font_pt,
@@ -148,13 +166,15 @@ classification_colors <- c(
   "chrom_unassigned"   = oi[2],
   "organelle_complete" = oi[3],
   "organelle_partial"  = lighten(oi[3], amount = 0.4),
-  "organelle_debris"   = oi[4],
+  "organelle_fragment" = oi[4],
   "rDNA"               = oi[1],
   "cobiont"        = oi[7],
   "circular_element"   = "#8856a7",  # dedicated purple (distinct from chrM=oi[6] in depth plot)
-  "chrom_debris"       = lighten(oi[5], amount = 0.5),
-  "debris"             = oi[9],
-  "unclassified"       = oi[8]
+  "haplotypic_duplication" = lighten(oi[5], amount = 0.5),
+  "false_duplication"  = lighten(oi[6], amount = 0.45),
+  "extra_copy"         = darken(oi[5], amount = 0.45),
+  "redundant"          = lighten(oi[8], amount = 0.45),
+  "unplaced"           = oi[8]
 )
 
 classification_labels <- c(
@@ -163,13 +183,15 @@ classification_labels <- c(
   "chrom_unassigned"   = "Chromosome (unassigned)",
   "organelle_complete" = "Organelle (complete)",
   "organelle_partial"  = "Organelle (partial set)",
-  "organelle_debris"   = "Organelle (debris)",
+  "organelle_fragment" = "Organelle (fragment)",
   "rDNA"               = "rDNA",
   "cobiont"        = "Cobiont",
   "circular_element"   = "Circular element",
-  "chrom_debris"       = "Chromosome debris",
-  "debris"             = "Debris",
-  "unclassified"       = "Unclassified"
+  "haplotypic_duplication" = "Haplotypic duplication",
+  "false_duplication"  = "False duplication",
+  "extra_copy"         = "Extra copy",
+  "redundant"          = "Copy (kind undecided)",
+  "unplaced"           = "Unplaced"
 )
 
 clf_labels_short <- c(
@@ -178,19 +200,21 @@ clf_labels_short <- c(
   "chrom_unassigned"   = "Chr unassigned",
   "organelle_complete" = "Organelle",
   "organelle_partial"  = "Organelle partial",
-  "organelle_debris"   = "Organelle debris",
+  "organelle_fragment" = "Organelle fragment",
   "rDNA"               = "rDNA",
   "cobiont"        = "Cobiont",
   "circular_element"   = "Circular element",
-  "chrom_debris"       = "Chr debris",
-  "debris"             = "Debris",
-  "unclassified"       = "Unclassified"
+  "haplotypic_duplication" = "Haplotypic dup",
+  "false_duplication"  = "False dup",
+  "extra_copy"         = "Extra copy",
+  "redundant"          = "Copy (undecided)",
+  "unplaced"           = "Unplaced"
 )
 
 classification_levels <- c(
   "chrom_assigned", "chrom_fragment", "chrom_unassigned", "organelle_complete",
-  "organelle_partial", "organelle_debris", "rDNA", "cobiont", "circular_element", "chrom_debris",
-  "debris", "unclassified"
+  "organelle_partial", "organelle_fragment", "rDNA", "cobiont", "circular_element",
+  "haplotypic_duplication", "false_duplication", "extra_copy", "redundant", "unplaced"
 )
 
 # ---------------------------------------------------------------------------
@@ -212,7 +236,7 @@ save_pdf <- function(path, plot, width = 7.2, height = 5, dpi = 300) {
   invisible(ggsave(path, plot, width = width, height = height, dpi = dpi, device = dev))
 }
 
-girafe_styled <- function(ggobj, width_svg = 10, height_svg = 6.9) {
+girafe_styled <- function(ggobj, width_svg = html_plot_width_in, height_svg = 6.9) {
   g <- ggiraph::girafe(ggobj = ggobj, width_svg = width_svg, height_svg = height_svg)
   ggiraph::girafe_options(g,
     ggiraph::opts_tooltip(css = paste0(
@@ -227,7 +251,7 @@ girafe_styled <- function(ggobj, width_svg = 10, height_svg = 6.9) {
 gt_theme <- function(gt_obj) {
   gt_obj %>%
     tab_options(
-      table.font.size = px(11),
+      table.font.size = px(table_font_px),
       column_labels.font.weight = "bold",
       column_labels.border.top.style = "none",
       column_labels.border.bottom.width = px(2),
@@ -242,6 +266,13 @@ gt_theme <- function(gt_obj) {
 }
 
 fmt_mb <- function(x) sprintf("%.1f", x / 1e6)
+
+# A length in report text: "37.5 Mb", "57 kb", "800 bp".
+fmt_length <- function(bp) {
+  # Switch units where rounding would reach the next one ("1000 kb").
+  ifelse(bp >= 999500, sprintf("%.1f Mb", bp / 1e6),
+         ifelse(bp >= 999.5, sprintf("%.0f kb", bp / 1e3), sprintf("%.0f bp", bp)))
+}
 
 # ---------------------------------------------------------------------------
 # Reference chromosome order and labels
@@ -302,6 +333,33 @@ require_columns <- function(df, cols, what) {
   invisible(df)
 }
 
+# The reference's BUSCO completeness (reference/reference.compleasm_summary.tsv:
+# one row, comparison_summary.tsv's compleasm_* columns, with chrs = nuclear
+# chromosomes and non_chrs = every other reference sequence), as a one-row
+# tibble with columns reference, lineage, chrs_N..chrs_M, non_N..non_M.
+# NULL when the path is empty or missing (compleasm off, or a run that
+# predates the reference baseline).
+read_reference_compleasm <- function(path) {
+  if (is.null(path) || !nzchar(path) || !file.exists(path)) return(NULL)
+  df <- readr::read_tsv(path, col_types = readr::cols(.default = readr::col_character()),
+                        show_col_types = FALSE)
+  if (nrow(df) == 0) return(NULL)
+  sets <- c("chrs", "non_chrs")
+  codes <- c("N", "S", "D", "F", "I", "M")
+  require_columns(df, c("reference", "compleasm_lineage",
+                        as.vector(outer(paste0("compleasm_", sets, "_"), codes, paste0))),
+                  "reference.compleasm_summary.tsv")
+  out <- tibble::tibble(reference = df$reference[1], lineage = df$compleasm_lineage[1])
+  for (set in sets) {
+    short <- if (set == "chrs") "chrs" else "non"
+    for (code in codes) {
+      out[[paste0(short, "_", code)]] <-
+        suppressWarnings(as.numeric(df[[paste0("compleasm_", set, "_", code)]][1]))
+    }
+  }
+  out
+}
+
 # ---------------------------------------------------------------------------
 # Per-chromosome contiguity / under-assembly accounting
 # ---------------------------------------------------------------------------
@@ -337,7 +395,7 @@ merge_intervals_bp <- function(starts, ends) {
 # Returns a tibble with one row per reference chromosome:
 #   ref_id, chrom_id, subgenome, ref_len, n_contigs, n_anchor, n_frag,
 #   n_copies, assembled_bp, union_bp, coverage (0-1), both_telo (logical),
-#   n_gaps, state.
+#   n_gaps, n_collapsed, state.
 # state in: T2T, gapped, single, split, fragments_only, absent.
 #
 # n_anchor counts chrom_assigned contigs (substantial, gate-passing chromosome
@@ -353,6 +411,9 @@ merge_intervals_bp <- function(starts, ends) {
 # the reference) are left out unless no anchor has one; then they are taken as
 # one copy.  both_telo: at least one anchor has telomeres at both ends.
 # n_gaps: scaffold gaps (N runs) summed over the anchors.
+# n_collapsed: copies with at least half their length (collapsed_bp, bp at
+# >= 1.5x single-copy read depth) collapsed: each holds two or more copies of
+# the chromosome assembled as one.  0 without read depth.
 # Mirrors comparison.py:_chrom_contiguity_state; tests/test_report_templates.py
 # checks that the two agree.
 compute_chrom_contiguity <- function(summary_df, ref_lengths, macro_df = NULL,
@@ -360,13 +421,14 @@ compute_chrom_contiguity <- function(summary_df, ref_lengths, macro_df = NULL,
   yn <- function(x) !is.na(x) & x == "yes"
   require_columns(summary_df, c("classification", "assigned_ref_id", "length",
                                 "ref_copy", "ref_piece", "has_5p_telomere",
-                                "has_3p_telomere", "n_gaps"),
+                                "has_3p_telomere", "n_gaps", "collapsed_bp"),
                   "contig_summary.tsv")
 
   chrom_contigs <- summary_df %>%
     filter(classification %in% c("chrom_assigned", "chrom_fragment"),
            !is.na(assigned_ref_id), nzchar(assigned_ref_id)) %>%
-    mutate(n_gaps = coalesce(as.integer(n_gaps), 0L))
+    mutate(n_gaps = coalesce(as.integer(n_gaps), 0L),
+           collapsed_bp = coalesce(as.numeric(collapsed_bp), 0))
 
   # Union coverage per ref_id from macro-block reference intervals, restricted
   # to each chromosomal contig's own assigned reference.
@@ -406,6 +468,8 @@ compute_chrom_contiguity <- function(summary_df, ref_lengths, macro_df = NULL,
       telo     = (n() == 1 & yn(has_5p_telomere[1]) & yn(has_3p_telomere[1])) |
                  fission,
       gaps     = sum(n_gaps),
+      # Mirrors copy_number.COLLAPSED_COPY_FRAC
+      collapsed = sum(length) > 0 & sum(collapsed_bp) >= 0.5 * sum(length),
       .groups  = "drop"
     ) %>%
     mutate(copy_rank = dplyr::case_when(n_pieces > 1 & !fission ~ 4L,
@@ -413,7 +477,8 @@ compute_chrom_contiguity <- function(summary_df, ref_lengths, macro_df = NULL,
                                         telo ~ 2L,
                                         TRUE ~ 3L)) %>%
     group_by(ref_id) %>%
-    summarise(n_copies = n(), copy_rank = max(copy_rank), .groups = "drop")
+    summarise(n_copies = n(), copy_rank = max(copy_rank),
+              n_collapsed = sum(collapsed), .groups = "drop")
 
   # Reference chromosomes to display: any with an assigned contig, plus
   # chromosome-scale references with none (absent), excluding small scaffolds.
@@ -429,6 +494,7 @@ compute_chrom_contiguity <- function(summary_df, ref_lengths, macro_df = NULL,
       n_anchor     = coalesce(n_anchor, 0L),
       n_frag       = coalesce(n_frag, 0L),
       n_copies     = coalesce(n_copies, 0L),
+      n_collapsed  = coalesce(n_collapsed, 0L),
       assembled_bp = coalesce(assembled_bp, 0),
       both_telo    = coalesce(both_telo, FALSE),
       n_gaps       = coalesce(n_gaps, 0L),
@@ -590,4 +656,218 @@ hide_strong_supports <- function(labels, kinds) {
     if (length(parts) != length(kinds) || anyNA(parts)) return(lbl)
     if (all(parts >= thr)) "" else lbl
   }, character(1), USE.NAMES = FALSE)
+}
+
+# Joins neighboring synteny blocks of one contig pair (ref_id, contig) and
+# strand whose query and reference gaps are both at most max_gap_bp, the
+# reference gap taken in the direction the strand gives (a step back of up to
+# max_gap_bp, as from a short tandem duplication, joins too).  Blocks are the
+# pieces chaining leaves between indels and repeat insertions; at plot
+# resolution their gaps cannot be seen, and drawn one by one most are too
+# narrow to draw at all.  A block of another reference or strand spanning at
+# least min_break_bp of query, with its midpoint past the run's last block,
+# ends the run, so an insert from elsewhere is not drawn over.  A block that
+# continues no open run starts one beside them (a repeat copy or duplicated
+# stretch elsewhere on the reference), leaving them open.  Coordinates
+# become the run's extent, union_bp the sum and identity the union_bp-weighted
+# mean, n_blocks the number of blocks; when df has a block_bp column, it
+# becomes the query bp the run's blocks cover (overlaps counted once).  Other
+# columns come from the run's first block.  A run of several blocks gets
+# q_anchors and r_anchors (list columns): the query and reference positions
+# of its blocks' ends, which top_range() maps positions through.
+merge_collinear_blocks <- function(df, max_gap_bp, min_break_bp = 0) {
+  if (is.null(df) || nrow(df) < 2) return(df)
+  df <- df[order(df$contig, df$qstart, df$qend), , drop = FALSE]
+  n <- nrow(df)
+  ctg <- as.character(df$contig); ref <- as.character(df$ref_id)
+  strand <- as.character(df$strand)
+  qs <- as.numeric(df$qstart); qe <- as.numeric(df$qend)
+  rs <- as.numeric(df$ref_start); re <- as.numeric(df$ref_end)
+  key <- paste(ref, strand, sep = "\x01")
+  run <- integer(n)
+  n_run <- 0L
+  df$n_blocks <- 1L
+  # Open runs of the current contig: run id, reference and strand, query end,
+  # and the reference end the next block continues from.  One reference and
+  # strand can have several open runs, so a block aligned elsewhere on the
+  # same reference (a repeat copy) does not cut the run it lies in.
+  open_id <- integer(0); open_k <- character(0)
+  open_q <- numeric(0); open_r <- numeric(0)
+  for (i in seq_len(n)) {
+    if (i == 1 || ctg[i] != ctg[i - 1]) {
+      open_id <- integer(0); open_k <- character(0)
+      open_q <- numeric(0); open_r <- numeric(0)
+    }
+    k <- key[i]
+    minus <- strand[i] == "-"
+    # Runs the query has moved past can no longer be joined.
+    shut <- open_q < qs[i] - max_gap_bp
+    if (qe[i] - qs[i] >= min_break_bp) {
+      mid <- (qs[i] + qe[i]) / 2
+      shut <- shut | (open_k != k & open_q < mid)
+    }
+    open_id <- open_id[!shut]; open_k <- open_k[!shut]
+    open_q <- open_q[!shut]; open_r <- open_r[!shut]
+    target <- 0L
+    same <- which(open_k == k)
+    if (length(same) > 0) {
+      q_gap <- qs[i] - open_q[same]
+      r_gap <- if (minus) open_r[same] - re[i] else rs[i] - open_r[same]
+      ok <- abs(q_gap) <= max_gap_bp & abs(r_gap) <= max_gap_bp
+      if (any(ok)) target <- same[ok][which.min(abs(r_gap[ok]))]
+    }
+    if (target > 0L) {
+      run[i] <- open_id[target]
+      open_q[target] <- max(open_q[target], qe[i])
+      open_r[target] <- if (minus) min(open_r[target], rs[i]) else max(open_r[target], re[i])
+    } else {
+      n_run <- n_run + 1L
+      run[i] <- n_run
+      open_id <- c(open_id, n_run); open_k <- c(open_k, k)
+      open_q <- c(open_q, qe[i]); open_r <- c(open_r, if (minus) rs[i] else re[i])
+    }
+  }
+  if (n_run == n) return(df)
+  first <- !duplicated(run)
+  out <- df[first, , drop = FALSE]
+  bp <- as.numeric(df$union_bp)
+  out$qstart <- as.vector(tapply(qs, run, min))
+  out$qend <- as.vector(tapply(qe, run, max))
+  out$ref_start <- as.vector(tapply(rs, run, min))
+  out$ref_end <- as.vector(tapply(re, run, max))
+  out$union_bp <- as.vector(tapply(bp, run, sum, na.rm = TRUE))
+  members <- split(seq_len(n), run)
+  if ("block_bp" %in% names(df))
+    out$block_bp <- vapply(members, function(ix) {
+      # Blocks are in query start order; overlapping ones are merged.
+      covered <- 0; cs <- qs[ix[1]]; ce <- qe[ix[1]]
+      for (j in ix[-1]) {
+        if (qs[j] <= ce) { ce <- max(ce, qe[j]); next }
+        covered <- covered + ce - cs; cs <- qs[j]; ce <- qe[j]
+      }
+      covered + ce - cs
+    }, numeric(1), USE.NAMES = FALSE)
+  if ("identity" %in% names(df)) {
+    ident <- as.numeric(df$identity)
+    w <- ifelse(is.na(bp) | bp <= 0, 1, bp)
+    w[is.na(ident)] <- 0
+    ident[is.na(ident)] <- 0
+    w_sum <- as.vector(tapply(w, run, sum))
+    out$identity <- ifelse(w_sum > 0,
+                           as.vector(tapply(ident * w, run, sum)) / w_sum,
+                           NA_real_)
+  }
+  if ("qspan_bp" %in% names(df)) out$qspan_bp <- out$qend - out$qstart
+  out$n_blocks <- as.vector(tabulate(run, nbins = n_run))
+  out$q_anchors <- I(lapply(members, function(ix)
+    if (length(ix) < 2) NULL else as.vector(rbind(qs[ix], qe[ix]))))
+  out$r_anchors <- I(lapply(members, function(ix)
+    if (length(ix) < 2) NULL
+    else if (strand[ix[1]] == "-") as.vector(rbind(re[ix], rs[ix]))
+    else as.vector(rbind(rs[ix], re[ix]))))
+  out
+}
+
+# The runs of merge_collinear_blocks() drawn as ribbons: those with at least
+# min_bp aligned, at least min_density of their query extent.  Runs join
+# across gaps of up to max_gap_bp, so short hits scattered over a repeat array
+# or satellite region can make a run megabases wide with little aligned; the
+# density floor leaves those out, while collinear runs of short blocks stay.
+# With aligned = FALSE (protein mode, where union_bp is coding-exon bp) the
+# query bp the run's blocks cover (block_bp) takes the place of aligned bp.
+ribbon_runs <- function(df, max_gap_bp, min_bp, min_density = 0.2,
+                        aligned = TRUE) {
+  if (is.null(df) || nrow(df) == 0) return(df)
+  if (!aligned) df$block_bp <- as.numeric(df$qend) - as.numeric(df$qstart)
+  df <- merge_collinear_blocks(df, max_gap_bp, min_break_bp = min_bp)
+  span <- as.numeric(df$qend) - as.numeric(df$qstart)
+  bp <- as.numeric(if (aligned) df$union_bp else df$block_bp)
+  df[which(bp >= min_bp & bp >= min_density * span), , drop = FALSE]
+}
+
+# Reference (top) range of the piece of a ribbon between fractions frac_s and
+# frac_e of its query (bottom) span [r_start, r_end], within the ribbon's
+# reference span [l_start, l_end].  With the anchors of a merged run
+# (merge_collinear_blocks()), positions are mapped through the run's blocks,
+# so a piece boundary lands where its block puts it rather than where the
+# run's overall ratio of reference to query would; otherwise linearly,
+# reversed on the - strand.  Returns c(start, end).
+top_range <- function(frac_s, frac_e, l_start, l_end, r_start, r_end, strand,
+                      q_anchors = NULL, r_anchors = NULL) {
+  if (length(q_anchors) >= 2 && length(q_anchors) == length(r_anchors)) {
+    p <- r_start + c(frac_s, frac_e) * (r_end - r_start)
+    t <- stats::approx(q_anchors, r_anchors, xout = p, rule = 2,
+                       ties = mean)$y
+    t <- pmin(pmax(t, l_start), l_end)
+    return(c(min(t), max(t)))
+  }
+  top_s <- if (strand == "-") 1 - frac_e else frac_s
+  top_e <- if (strand == "-") 1 - frac_s else frac_e
+  c(l_start + top_s * (l_end - l_start), l_start + top_e * (l_end - l_start))
+}
+
+# Adds the input names of pairwise contigs (orig_ref_id for the left assembly,
+# orig_contig for the right) to pairwise macro_blocks, whose ref_id and contig
+# are dnadis names (pairwise alignments read chrs.fasta.gz).  lookup has the
+# columns assembly, contig (dnadis name) and original_name; names it lacks
+# (scaffolds) are kept.
+pairwise_input_names <- function(pw, lookup) {
+  pw$orig_ref_id <- as.character(pw$ref_id)
+  pw$orig_contig <- as.character(pw$contig)
+  if (is.null(lookup) || nrow(lookup) == 0) return(pw)
+  map <- setNames(as.character(lookup$original_name),
+                  paste(lookup$assembly, lookup$contig, sep = "\x01"))
+  left <- map[paste(pw$left_assembly, pw$ref_id, sep = "\x01")]
+  right <- map[paste(pw$right_assembly, pw$contig, sep = "\x01")]
+  pw$orig_ref_id <- ifelse(is.na(left), pw$orig_ref_id, unname(left))
+  pw$orig_contig <- ifelse(is.na(right), pw$orig_contig, unname(right))
+  pw
+}
+
+# Reference-origin segments of the query stretch [q_start, q_end) from
+# intervals (qs, qe) of a contig aligned to reference chromosomes cid: in
+# query order, consecutive intervals of one chromosome joined, each clipped to
+# the stretch and to the end of the segment before it, after intervals at
+# least half covered by a longer one of another chromosome are dropped.  The
+# segments then cover the whole stretch: each reaches to the start of the
+# next, the first from q_start and the last to q_end.  Returns list(qstart,
+# qend, cid, total_bp), total_bp the aligned bp of each segment.
+origin_segments <- function(qs, qe, cid, q_start, q_end) {
+  cs <- pmax(qs, q_start); ce <- pmin(qe, q_end)
+  keep <- ce > cs
+  cs <- cs[keep]; ce <- ce[keep]; cid <- as.character(cid[keep])
+  empty <- list(qstart = numeric(0), qend = numeric(0), cid = character(0),
+                total_bp = numeric(0))
+  if (length(cs) == 0) return(empty)
+  # An interval at least half covered by a longer one of another chromosome
+  # (a stretch aligned to both, e.g. a duplicated segment) gives way to it,
+  # whichever starts first.
+  len <- ce - cs
+  covered <- vapply(seq_along(cs), function(i) {
+    other <- cid != cid[i] & len > len[i]
+    any(other) &&
+      any(pmin(ce[other], ce[i]) - pmax(cs[other], cs[i]) >= 0.5 * len[i])
+  }, logical(1))
+  cs <- cs[!covered]; ce <- ce[!covered]; cid <- cid[!covered]
+  ord <- order(cs, ce)
+  cs <- cs[ord]; ce <- ce[ord]; cid <- cid[ord]
+  s_qs <- numeric(0); s_qe <- numeric(0); s_cid <- character(0); s_bp <- numeric(0)
+  for (i in seq_along(cs)) {
+    n <- length(s_cid)
+    if (n > 0 && s_cid[n] == cid[i]) {
+      s_bp[n] <- s_bp[n] + max(0, ce[i] - max(cs[i], s_qe[n]))
+      s_qe[n] <- max(s_qe[n], ce[i])
+    } else {
+      start <- if (n > 0) max(cs[i], s_qe[n]) else cs[i]
+      if (ce[i] <= start) next
+      s_qs <- c(s_qs, start); s_qe <- c(s_qe, ce[i]); s_cid <- c(s_cid, cid[i])
+      s_bp <- c(s_bp, ce[i] - start)
+    }
+  }
+  n <- length(s_cid)
+  if (n == 0) return(empty)
+  s_qs[1] <- q_start
+  if (n > 1) s_qe[-n] <- s_qs[-1]
+  s_qe[n] <- q_end
+  list(qstart = s_qs, qend = s_qe, cid = s_cid, total_bp = s_bp)
 }

@@ -1,0 +1,16 @@
+# Inputs of the Arabidopsis benchmark. fetch_data.sh downloads each row to
+# DEST_DIR/<file>, checks the size and (where published) the md5, and writes
+# DEST_DIR/assemblies.tsv from the query rows.
+# md5 "-" = none published; size is checked instead. TAIR, GitHub and
+# 1001genomes publish no md5: rows from them carry the md5 computed on the
+# first download (2026-12-09).
+# The tair10 query is the reference file itself (negative control).
+# role: reference | query
+name	role	file	url	md5	size_bytes	description
+tair10_ref	reference	TAIR10_chr_all.fas.gz	https://www.arabidopsis.org/api/download-files/download?filePath=Genes/TAIR10_genome_release/TAIR10_chromosome_files/TAIR10_chr_all.fas.gz	a47c008ed948fee0a5380e4ad8586dc1	35981237	TAIR10 (= TAIR9 assembly): Chr1-Chr5 (TAIR9 assembly, unchanged in TAIR10), ChrC (AP000423.1, Col-0) and, in this download, ChrM = the Col-0 mitogenome BK010421.1 (367,808 bp; TAIR10 as released carried the 366,924 bp Y08501 mitogenome, which is C24: Sloan et al. 2018) (Lamesch et al. 2012)
+tair10	query	TAIR10_chr_all.fas.gz	https://www.arabidopsis.org/api/download-files/download?filePath=Genes/TAIR10_genome_release/TAIR10_chromosome_files/TAIR10_chr_all.fas.gz	a47c008ed948fee0a5380e4ad8586dc1	35981237	Negative control: the reference itself
+colcen_v1.2	query	Col-CEN_v1.2.fasta.gz	https://raw.githubusercontent.com/schatzlab/Col-CEN/main/v1.2/Col-CEN_v1.2.fasta.gz	6743036480a64381476e3b2c0725850a	38265592	Col-CEN v1.2: Chr1-Chr5 gap-free through the centromeres, NORs not assembled; TAIR10 ChrC and ChrM appended (Naish et al. 2021)
+colxjtu	query	GWHBDNP00000000.1.genome.fasta.gz	https://download.cncb.ac.cn/gwh/Plants/Arabidopsis_thaliana_AT_GWHBDNP00000000.1/GWHBDNP00000000.1.genome.fasta.gz	de7a5caa60ebe131fc9483ec2701c54f	36645224	Col-XJTU (GWH GWHBDNP00000000.1): five chromosomes, gaps in CEN1 and CEN2, no organelles (Wang et al. 2022)
+colpek	query	GWHBFWQ00000000.1.genome.fasta.gz	https://download.cncb.ac.cn/gwh/Plants/Arabidopsis_thaliana_Col-PEK_GWHBFWQ00000000.1/GWHBFWQ00000000.1.genome.fasta.gz	0ad50ee137ec2918e599fc4e7ec11a32	36673869	Col-PEK (GWH GWHBFWQ00000000.1): five chromosomes, no organelles (Hou et al. 2022)
+colcc_v2	query	Col-CC_v2_plus_organelles.fas.gz	https://www.arabidopsis.org/api/download-files/download?filePath=Sequences/Assemblies/Col-CC_v2/Col-CC_v2_plus_organelles.fas.gz	ce6c0ba1db6c053c5cba909fa64743fb	37002174	Col-CC v2 (GCA_028009825.2; the TAIR12 assembly, GCA_978657495.1) with NOR2 and NOR4 assembled, plus ChrC (AP000423.1) and the Col-0 mitogenome ChrM (BK010421.1), as served by TAIR
+ler_v2.0	query	Ler.chr.all.v2.0.fasta.gz	https://1001genomes.org/data/legacy_projects/MPIPZ/MPIPZJiao2020/releases/current/strains/Ler/Ler.chr.all.v2.0.fasta.gz	68df901e330902677e4ea3e14a7abb30	36687898	Landsberg erecta Ler-0 v2.0: gapped chromosomes chr1-chr5 and unplaced contigs (Jiao & Schneeberger 2020); a different accession

@@ -588,7 +588,7 @@ def test_ragtag_agp_expands_reversed_composite(tmp_path):
         "chr1A_RagTag\t41\t140\t2\tU\t100\tscaffold\tyes\talign_genus\n"
         "chr1A_RagTag\t141\t230\t3\tW\ta\t1\t90\t-\n"
     )
-    seq, lines, unplaced, _ = _scaffold_from_ragtag_agp(
+    seq, lines, unplaced, *_ = _scaffold_from_ragtag_agp(
         agp, seqs, "chr1A", 5, "chr1A", composites=composites,
     )
     assert unplaced == []

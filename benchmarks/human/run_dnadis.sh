@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run dnadis on the human-assembly benchmark inputs fetched by fetch_data.sh.
+# Run dnadis assess on the human-assembly benchmark inputs fetched by fetch_data.sh.
 #
 #   benchmarks/human/run_dnadis.sh DATA_DIR OUT_DIR [extra dnadis args...]
 #
@@ -37,7 +37,7 @@ plot=(--skip-plot)
 [[ "${DNADIS_BENCH_PLOT:-0}" == "1" ]] && plot=()
 
 mkdir -p "$out"
-exec python "$dnadis" \
+exec python "$dnadis" assess \
     -r "$data/reference.fa.gz" \
     --fofn "$data/assemblies.tsv" \
     -o "$out" \

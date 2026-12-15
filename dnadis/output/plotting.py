@@ -149,6 +149,11 @@ def _check_r_dependencies() -> bool:
     return True
 
 
+def _existing(path: Optional[Path]) -> str:
+    """Escaped absolute path of an optional input, or "" when it is absent."""
+    return _abs_esc(path) if path and Path(path).exists() else ""
+
+
 def run_assembly_report(
     summary_tsv: Path,
     ref_lengths_tsv: Path,
@@ -168,6 +173,7 @@ def run_assembly_report(
     gaps_bed: Optional[Path] = None,
     compleasm_chrs_summary: Optional[Path] = None,
     compleasm_non_chrs_summary: Optional[Path] = None,
+    reference_compleasm_tsv: Optional[Path] = None,
     top_n_cobionts: int = 10,
     rearrangements_tsv: Optional[Path] = None,
     self_contained: bool = False,
@@ -205,7 +211,8 @@ def run_assembly_report(
     rearr_str = _abs_esc(rearrangements_tsv) if rearrangements_tsv and rearrangements_tsv.exists() else ""
 
     filled = (
-        tmpl.replace("__SUMMARY__", _abs_esc(summary_tsv))
+        tmpl.replace("__REF_COMPLEASM__", _existing(reference_compleasm_tsv))
+        .replace("__SUMMARY__", _abs_esc(summary_tsv))
         .replace("__REF__", _abs_esc(ref_lengths_tsv))
         .replace("__SEGMENTS__", _abs_esc(segments_tsv))
         .replace("__EVIDENCE__", _abs_esc(chain_summary_tsv))
@@ -248,6 +255,7 @@ def run_comparison_report(
     outprefix: Path,
     chr_like_minlen: int,
     synteny_mode: str,
+    depth_hist_tsv: Optional[Path] = None,
     reference_name: str = "",
     comparison_name: str = "",
     pairwise_pairs: Optional[List[tuple]] = None,
@@ -255,6 +263,7 @@ def run_comparison_report(
     assembly_sort_order: str = "input",
     phylogeny_treefile: Optional[Path] = None,
     phylogeny_outgroup: Optional[str] = None,
+    reference_compleasm_tsv: Optional[Path] = None,
 ) -> bool:
     """Generate cross-assembly comparison HTML report.
 
@@ -266,6 +275,8 @@ def run_comparison_report(
         comparison_tsv: Path to comparison_summary.tsv.
         completeness_tsv: Path to chromosome_completeness.tsv.
         ref_lengths_tsv: Path to reference lengths TSV.
+        depth_hist_tsv: Path to the chromosome window-depth histogram TSV
+            (``write_chromosome_depth_hist_tsv``), or None without read depth.
         assembly_results: List of :class:`AssemblyResult` objects.
         outprefix: Output prefix for the comparison report.
         chr_like_minlen: Minimum length threshold for chromosome-like contigs.
@@ -339,9 +350,11 @@ def run_comparison_report(
         pw_names_str = ""
 
     filled = (
-        tmpl.replace("__COMPARISON_TSV__", _abs_esc(comparison_tsv))
+        tmpl.replace("__REF_COMPLEASM__", _existing(reference_compleasm_tsv))
+        .replace("__COMPARISON_TSV__", _abs_esc(comparison_tsv))
         .replace("__COMPLETENESS_TSV__", _abs_esc(completeness_tsv))
         .replace("__REF_LENGTHS_TSV__", _abs_esc(ref_lengths_tsv))
+        .replace("__DEPTH_HIST_TSV__", _existing(depth_hist_tsv))
         .replace("__PER_ASM_TSVS__", per_asm_tsvs)
         .replace("__ASM_NAMES__", asm_names)
         .replace("__PER_ASM_MACRO_TSVS__", per_asm_macro_tsvs)

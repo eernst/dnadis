@@ -44,6 +44,9 @@ class ReferenceContext:
     # for the reference and every assembly
     telomere_motif: str = "TTTAGGG"
     telomere_caller: str = "builtin"
+    # Reference compleasm run (detection.compleasm.ReferenceCompleasm), set by
+    # main() inside the executor scope; None when compleasm is off
+    compleasm: Optional[object] = field(default=None, repr=False, compare=False)
 
 
 # ----------------------------
@@ -142,6 +145,9 @@ class ChainEvidenceResult:
     second_score: Dict[str, float]
     second_bp: Dict[str, int]
     chain_segments_rows: List[Tuple]
+    # One tuple per kept chain: the 19 macro_blocks.tsv columns, then the
+    # merged reference intervals of the chain's blocks and its merged query
+    # intervals (both tuples of (start, end); not written to the TSV)
     macro_block_rows: List[Tuple]
     chain_summary_rows: List[Tuple]
     # Reference span coverage (extent-based, robust to divergence)
@@ -178,15 +184,27 @@ class ContigClassification:
     - organelle_complete: Complete organelle genome (chrC or chrM) in one contig
     - organelle_partial: One of the contigs that together cover an organelle
       genome when no single contig does
-    - organelle_debris: Other organelle sequence
+    - organelle_fragment: Other organelle sequence
     - rDNA: Ribosomal DNA repeat unit
     - cobiont: Sequence from a co-occurring organism (symbiont, commensal, or other cobiont)
-    - chrom_debris: High-coverage duplicate of assembled chromosome
     - circular_element: Circular non-organelle/non-cobiont contig (extrachromosomal
       circular DNA candidate); circularity from the assembler, not part of a
       linear nuclear chromosome
-    - debris: Assembly fragment with reference homology
-    - unclassified: No classification evidence
+    - haplotypic_duplication: Copy of a chromosome region carrying the other
+      haplotype (contig and region together at about one chromosomal depth)
+    - false_duplication: Copy of a chromosome region that the reads show to be
+      the same sequence (assembly duplicate)
+    - extra_copy: Copy of a chromosome region at full depth (segmental
+      duplication, extra homeolog, collapsed repeat), or at haplotype depth
+      beside a full-depth region
+    - redundant: Copy of a chromosome region whose kind the evidence does not
+      decide (no read depth, no depth over the region, or no single window
+      of a chromosome contig holding it)
+    - unplaced: Unique sequence with no chromosome placement
+
+    During classification ``chrom_debris``, ``debris`` and ``unclassified``
+    are interim classes; ``classification/copies.py:apply_copy_classes()``
+    replaces them once read depth and the copy evidence are attached.
 
     Confidence levels (high/medium/low) are determined by:
     - Gene proportion: Fraction of reference genes aligned (for chromosomes)
@@ -197,7 +215,7 @@ class ContigClassification:
     """
     original_name: str
     new_name: str
-    classification: str  # chrom_assigned, chrom_unassigned, chrom_debris, organelle_complete, organelle_partial, organelle_debris, rDNA, cobiont, circular_element, debris, unclassified
+    classification: str  # see the class list above
     reversed: bool
     cobiont_taxid: Optional[int]  # NCBI taxonomy ID for cobionts
     cobiont_sci: Optional[str]  # Scientific name for cobionts
@@ -272,7 +290,10 @@ class ContigClassification:
     rearrangement_candidates: Optional[str] = None  # Comma-separated off-target chromosomes (e.g., "chr2A,chr5B")
     # Circularity + relative depth (orthogonal annotations; drive circular_element)
     is_circular: Optional[bool] = None  # Circular contig per assembler evidence; None if unknown
-    depth_ratio: Optional[float] = None  # depth_median / chromosomal-baseline median depth (copy-number signal)
+    depth_ratio: Optional[float] = None  # depth_median / single-copy depth (copy-number signal)
+    # bp in 10 kb depth bins at >= 1.5x single-copy depth (analysis/copy_number.py):
+    # copies assembled as one, or amplified sequence.  None without read depth.
+    collapsed_bp: Optional[int] = None
     # Own-assembly redundancy (detection/redundancy.py): the region of a
     # chromosome-length contig that best explains this contig, and the depth
     # of that region.  None for chromosome-length contigs and contigs with no
@@ -281,10 +302,15 @@ class ContigClassification:
     redundancy_region: Optional[str] = None  # "start-end" on the target (1-based)
     redundancy_cov: Optional[float] = None  # fraction of this contig in that region
     redundancy_identity: Optional[float] = None  # gap-compressed identity there
-    target_depth_ratio: Optional[float] = None  # median depth of the region / baseline
+    target_depth_ratio: Optional[float] = None  # median depth of the region / single-copy depth
+    # Pooled read support at the substitutions between the contig and its
+    # region (redundancy.SiteSupport.as_text: allelic/error/ambiguous/low-depth
+    # site counts) and the verdict it gives (allelic, error, or None).
+    copy_sites: Optional[str] = None
+    copy_verdict: Optional[str] = None
     # Why scaffolding kept this contig out of joins (own_assembly_copy,
     # chimeric_fragment, gap_ambiguous, no_gap_bracket,
-    # out_of_reference_order); None otherwise
+    # out_of_reference_order, telomere_inward, beyond_telomere); None otherwise
     scaffold_exclusion: Optional[str] = None
     # Sister-assembly anchoring (multi-assembly second pass; None when not a candidate)
     sister_decision: Optional[str] = None  # assigned, reassigned, confirmed, conflict_keep_ref, no_call_*, no_vote
@@ -531,7 +557,9 @@ class RdnaConsensus:
         sequence: The consensus/exemplar DNA sequence
         length: Length of the consensus sequence
         n_copies_extracted: Number of individual 45S copies extracted
-        n_copies_clustered: Number of copies in the largest cluster
+        n_copies_clustered: Number of copies in the largest cluster, among
+            the copies clustered (an even sample of at most
+            rdna_consensus.MAX_CLUSTER_COPIES when more were extracted)
         method: Method used to derive consensus ("cdhit+mafft", "cdhit_rep", "blast_central")
         sub_features: List of annotated sub-features (18S, ITS1, 5.8S, ITS2, 28S)
         source_contig: Contig from which the exemplar was extracted (if applicable)
@@ -748,6 +776,9 @@ class ChromRefSummary:
     n_copies: int = 0      # copies among the chrom_assigned contigs (ref_copy values)
     state: str = "absent"  # see comparison.CHROM_STATE_LEVELS
     n_gaps: int = 0        # scaffold gaps in its chrom_assigned contigs
+    # copies with >= copy_number.COLLAPSED_COPY_FRAC of their length at >= 1.5x
+    # single-copy depth: each holds two or more copies of the chromosome
+    n_collapsed: int = 0
 
 
 @dataclass
@@ -780,12 +811,19 @@ class AssemblyResult:
 
     # Quality (chrom_assigned contigs)
     mean_identity: Optional[float]
-    # Aligned-bp-weighted identity used for sort ordering:
+    # Aligned-bp-weighted identity of the chrom_assigned contigs:
     #   sum(seq_identity_vs_ref * best_ref_union_bp) / sum(contig_len)
     # Unmapped query bp contribute 0 to the numerator.  None in protein mode,
     # where best_ref_union_bp is coding-exon bp and the ratio collapses to gene
-    # density rather than alignment quality; the sort falls back to mean_identity.
+    # density rather than alignment quality.
     weighted_identity: Optional[float]
+    # Identity-weighted reference coverage, the --assembly-sort-order identity
+    # key: per nuclear reference chromosome, the best copy's min(1, summed
+    # ref_coverage of its pieces) x their coverage-weighted identity, averaged
+    # over chromosomes weighted by length (missing chromosomes count 0; a sex
+    # chromosome with no contig is left out when the assembly holds another).  None in protein mode; the sort
+    # falls back to mean_identity.
+    ref_coverage_identity: Optional[float]
     mean_collinearity: Optional[float]
     mean_gc_deviation: Optional[float]
 
@@ -818,6 +856,8 @@ class AssemblyResult:
     evidence_tsv: Path
     macro_blocks_tsv: Path
     cobionts_tsv: Optional[Path] = None
+    # Heterozygous sites per callable base in single-copy chromosome windows
+    heterozygosity: Optional[float] = None
     rdna_annotations_tsv: Optional[Path] = None
     rdna_arrays_tsv: Optional[Path] = None
     agp_tsv: Optional[Path] = None
@@ -830,8 +870,10 @@ class AssemblyResult:
     per_subgenome_chrs: Dict[str, Path] = field(default_factory=dict)
 
     # Compleasm (BUSCO) completeness results.  ``compleasm_full`` is the
-    # primary source (compleasm runs once on the full assembly); chrs and
-    # non_chrs are derived by joining the full-table with ContigClassification
+    # primary source (compleasm runs once on the full assembly); chrs
+    # (chromosome-length contigs: chrom_assigned, chrom_unassigned) and
+    # non_chrs (all other contigs) are derived by joining the full-table with
+    # ContigClassification
     # so the per-subset views in the assembly report and comparison TSV stay
     # consistent with the underlying compleasm output.
     compleasm_full: Optional['CompleasmResult'] = None
@@ -841,12 +883,20 @@ class AssemblyResult:
     # Rearrangement calls
     rearrangements: List['RearrangementCall'] = field(default_factory=list)
     rearrangements_tsv: Optional[Path] = None
+    # mosdepth window depths of the reads aligned to this assembly
+    # (read_depth/depth.regions.bed.gz); None without read depth.
+    depth_regions_bed: Optional[Path] = None
     # Scaffold gaps (N runs) in the input sequences, and N50/L50 of the
     # gap-free pieces (equal to n50/l50 when the input has no gaps).
     n_gaps: int = 0
     gap_bp: int = 0
     contig_n50: int = 0
     contig_l50: int = 0
+    # Read depth of one copy (analysis/copy_number.py:single_copy_depth) and the
+    # chromosome-set bp (chrom_assigned + chrom_fragment) at >= 1.5x that depth.
+    # None without read depth.
+    single_copy_depth: Optional[float] = None
+    collapsed_bp: Optional[int] = None
 
     # Organelle contigs (1 when complete, the set size when partial) and the
     # fraction of the organelle reference they cover

@@ -154,18 +154,34 @@ def _contiguity_cases():
                    ("frag", 1, False, False, 0)]),
         ("chr15", [("p1", 1, True, True, 0, 1), ("p2", 1, True, True, 0, 2),
                    ("h", 2, True, True, 0)]),
+        # Collapsed copies (_COLLAPSED_BP): a copy is collapsed when at least
+        # half its length is at collapsed depth, summed over its pieces.
+        ("chr16", [("c", 1, True, True, 0)]),
+        ("chr17", [("c", 1, True, True, 0), ("s", 2, True, True, 0)]),
+        ("chr18", [("a", 1, True, False, 0), ("b", 1, False, True, 0)]),
+        ("chr19", [("a", 1, True, False, 0), ("b", 1, False, True, 0)]),
     ]
+
+
+# collapsed_bp of the 1 Mb test contigs; the others have none.
+_COLLAPSED_BP = {
+    "chr16_c": 600_000,
+    "chr17_c": 900_000, "chr17_s": 200_000,
+    "chr18_a": 800_000, "chr18_b": 100_000,
+    "chr19_a": 900_000, "chr19_b": 300_000,
+}
 
 
 @pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
 def test_contiguity_state_python_and_r_agree(tmp_path):
     """comparison.py and common.R compute the same per-chromosome state,
-    copy count and telomere flag from the same contigs."""
+    copy count, telomere flag and collapsed-copy count from the same contigs."""
     from dnadis.models import ContigClassification
+    from dnadis.analysis.copy_number import n_collapsed_copies as _n_collapsed_copies
     from dnadis.output.comparison import _chrom_contiguity_state
 
     rows = ["contig\toriginal_name\tclassification\tassigned_ref_id\tlength\t"
-            "ref_copy\tref_piece\thas_5p_telomere\thas_3p_telomere\tn_gaps"]
+            "ref_copy\tref_piece\thas_5p_telomere\thas_3p_telomere\tn_gaps\tcollapsed_bp"]
     expected = {}
     for ref_id, contigs in _contiguity_cases():
         clfs = []
@@ -179,14 +195,16 @@ def test_contiguity_state_python_and_r_agree(tmp_path):
             )
             c.ref_copy, c.has_5p_telomere, c.has_3p_telomere = copy, t5, t3
             c.n_gaps, c.ref_piece = gaps, piece
+            c.collapsed_bp = _COLLAPSED_BP.get(name)
             clfs.append(c)
             yn = lambda v: "yes" if v else "no"
             rows.append(f"{name}\t{name}\tchrom_assigned\t{ref_id}\t1000000\t"
                         f"{'' if copy is None else copy}\t{'' if piece is None else piece}\t"
-                        f"{yn(t5)}\t{yn(t3)}\t{gaps}")
+                        f"{yn(t5)}\t{yn(t3)}\t{gaps}\t{_COLLAPSED_BP.get(name, '')}")
         state, n_copies = _chrom_contiguity_state(clfs, 0)
         both = any(c.has_5p_telomere and c.has_3p_telomere for c in clfs)
-        expected[ref_id] = f"{state}|{n_copies}|{'TRUE' if both else 'FALSE'}"
+        expected[ref_id] = (f"{state}|{n_copies}|{'TRUE' if both else 'FALSE'}"
+                            f"|{_n_collapsed_copies(clfs)}")
     summary = tmp_path / "x.contig_summary.tsv"
     summary.write_text("\n".join(rows) + "\n")
     refs = tmp_path / "ref_lengths.tsv"
@@ -198,7 +216,8 @@ suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
 s <- read_dnadis_tsv("{summary}")
 r <- read_dnadis_tsv("{refs}")
 ct <- compute_chrom_contiguity(s, r)
-cat(paste0(ct$ref_id, "=", ct$state, "|", ct$n_copies, "|", ct$both_telo), sep = "\\n")
+cat(paste0(ct$ref_id, "=", ct$state, "|", ct$n_copies, "|", ct$both_telo, "|",
+           ct$n_collapsed), sep = "\\n")
 """
     proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
                           timeout=300)
@@ -207,8 +226,10 @@ cat(paste0(ct$ref_id, "=", ct$state, "|", ct$n_copies, "|", ct$both_telo), sep =
     assert got == expected
     assert expected["chr8"].startswith("gapped|") and expected["chr9"].startswith("single|")
     assert expected["chr10"].startswith("gapped|") and expected["chr11"].startswith("single|")
-    assert expected["chr12"] == "T2T|1|TRUE" and expected["chr13"].startswith("gapped|1|")
-    assert expected["chr14"].startswith("split|1|") and expected["chr15"] == "T2T|2|TRUE"
+    assert expected["chr12"] == "T2T|1|TRUE|0" and expected["chr13"].startswith("gapped|1|")
+    assert expected["chr14"].startswith("split|1|") and expected["chr15"] == "T2T|2|TRUE|0"
+    assert expected["chr16"] == "T2T|1|TRUE|1" and expected["chr17"] == "T2T|2|TRUE|1"
+    assert expected["chr18"].endswith("|0") and expected["chr19"].endswith("|1")
 
 
 @pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
@@ -242,11 +263,50 @@ def test_generated_report_inlines_common_r():
         assert "compute_chrom_contiguity <- function" in filled
 
 
+def test_html_plots_are_drawn_at_the_content_width():
+    """Plot text matches the table text only when the HTML plots are drawn
+    as wide as the content column (common.css) at 96 px per inch."""
+    common_r = (REPORTS_DIR / "common.R").read_text()
+    content_px = int(re.search(r"^report_content_px <- (\d+)$", common_r, re.M).group(1))
+    assert re.search(r"^html_plot_width_in <- report_content_px / 96$", common_r, re.M)
+    css = (REPORTS_DIR / "common.css").read_text()
+    assert re.search(rf"max-width: calc\(\({content_px}px \+ 70px\) / 0\.75\)", css)
+    assert re.search(r"^girafe_styled <- function\(ggobj, width_svg = html_plot_width_in,",
+                     common_r, re.M)
+    table_px = int(re.search(r"^table_font_px <- (\d+)$", common_r, re.M).group(1))
+    assert re.search(rf"\.gt_table {{ font-size: {table_px}px !important; }}", css)
+    for template in TEMPLATES:
+        text = template.read_text()
+        widths = re.findall(r"width_svg\s*=\s*([^,)\s]+)", text)
+        assert set(widths) <= {"html_plot_width_in"}, (template.name, widths)
+        # Direct girafe() calls take ggiraph's default width unless given one.
+        for call in re.findall(r"ggiraph::girafe\((.*?)\)\s*$", text, re.M | re.S):
+            assert "width_svg" in call, (template.name, call[:80])
+
+
 def test_templates_declare_output_schema():
     import refresh_reports
 
     for template in TEMPLATES:
         assert refresh_reports.output_schema(template.read_text()) >= 1, template.name
+
+
+@pytest.mark.parametrize("template", TEMPLATES, ids=lambda p: p.name)
+def test_cli_flags_in_html_text_escape_their_dashes(template):
+    """Pandoc's smart punctuation turns ``--flag`` in report text into an en
+    dash, even inside ``<code>``; flags have to be written ``&#45;&#45;``."""
+    assert "<code>--" not in template.read_text()
+
+
+def test_busco_tables_split_chromosome_length_from_other():
+    """The BUSCO tables name the compleasm subsets after what they hold:
+    chromosome-length contigs and all other contigs."""
+    for name in ("assembly_report.tmpl.Rmd", "comparison_report.tmpl.Rmd"):
+        text = (REPORTS_DIR / name).read_text()
+        assert "Non-chromosomes" not in text
+        assert "<b>Chromosome-length</b>" in text
+    assert 'Dataset = "Chromosome-length"' in (REPORTS_DIR / "assembly_report.tmpl.Rmd").read_text()
+    assert 'tab_spanner(label = "Chromosome-length"' in (REPORTS_DIR / "comparison_report.tmpl.Rmd").read_text()
 
 
 def test_refresh_skips_reports_with_older_outputs(tmp_path, capsys):
@@ -291,6 +351,55 @@ def test_refresh_prefers_current_agp_name(tmp_path):
     values = refresh_reports.build_placeholder_values(
         "assembly_report", prefix, template, template)
     assert values["__AGP__"].endswith("asm.scaffolded.agp")
+
+
+def test_refresh_finds_reference_compleasm(tmp_path):
+    """Both reports find the reference BUSCO baseline in the run's reference/."""
+    import refresh_reports
+
+    template = 'params:\n  reference_compleasm_tsv: "__REF_COMPLEASM__"\n'
+    asm_prefix = tmp_path / "asm" / "asm"
+    asm_prefix.parent.mkdir()
+    cmp_prefix = tmp_path / "cmp"
+    for prefix in (asm_prefix, cmp_prefix):
+        values = refresh_reports.build_placeholder_values(
+            "assembly_report", prefix, template, "params:\n")
+        assert values["__REF_COMPLEASM__"] == ""  # older run: no reference row
+    tsv = tmp_path / "reference" / "reference.compleasm_summary.tsv"
+    tsv.parent.mkdir()
+    tsv.write_text("")
+    for prefix in (asm_prefix, cmp_prefix):
+        values = refresh_reports.build_placeholder_values(
+            "assembly_report", prefix, template, "params:\n")
+        assert values["__REF_COMPLEASM__"].endswith("reference/reference.compleasm_summary.tsv")
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_read_reference_compleasm(tmp_path):
+    """The shared R reader takes the TSV the pipeline writes."""
+    from dnadis.detection.compleasm import write_reference_compleasm_tsv
+    from dnadis.models import CompleasmResult
+
+    def res(s):
+        return CompleasmResult(
+            lineage="poales_odb10", n_total=10, n_single=s, n_duplicated=1,
+            n_fragmented=0, n_interspersed=0, n_missing=9 - s,
+            pct_single=10.0 * s, pct_duplicated=10.0, pct_fragmented=0.0,
+            pct_interspersed=0.0, pct_missing=10.0 * (9 - s),
+            summary_path=tmp_path / "summary.txt")
+
+    tsv = tmp_path / "ref.tsv"
+    write_reference_compleasm_tsv(tsv, "BTx623 v5.1", res(8), None)
+    script = f"""
+suppressMessages({{library(dplyr); source("{REPORTS_DIR / 'common.R'}")}})
+r <- read_reference_compleasm("{tsv}")
+stopifnot(r$reference == "BTx623 v5.1", r$lineage == "poales_odb10",
+          r$chrs_S == 80, r$chrs_N == 10, is.na(r$non_S))
+stopifnot(is.null(read_reference_compleasm("")),
+          is.null(read_reference_compleasm("{tmp_path / 'missing.tsv'}")))
+"""
+    res_ = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True)
+    assert res_.returncode == 0, res_.stderr
 
 
 @pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
@@ -409,3 +518,355 @@ cat(organelle_ref_ids(rl[, "ref_id"]), "\\n")
     lines = proc.stdout.splitlines()
     assert lines[0].split() == ["chrC_P", "chrM_P", "chrM"]
     assert lines[1].split() == ["chrM"]
+
+
+_MEDIAN_DEPTH_PLOTS = ["p_class_depth", "p_chrom_depth"]  # assembly report
+
+
+def test_assembly_depth_plots_use_median_depth():
+    """Per-contig depth plots map each contig's median window depth: a mean is
+    pulled up by collapsed repeats (a plastid insertion taking every plastome
+    read, a collapsed NOR), which makes assemblies that leave those sequences out
+    look deeper."""
+    text = (REPORTS_DIR / "assembly_report.tmpl.Rmd").read_text()
+    for plot in _MEDIAN_DEPTH_PLOTS:
+        m = re.search(rf"^\s*{plot}\s*<-\s*ggplot\((?P<args>[^\n]*)", text, re.MULTILINE)
+        assert m, f"{plot} not found"
+        assert re.search(r"\bx\s*=\s*depth_median\b", m.group("args")), (
+            f"{plot} does not map x = depth_median: {m.group('args')}")
+
+
+def test_comparison_depth_plot_uses_window_depths():
+    """The comparison report's Read Depth plot draws the window-depth histogram
+    of the chromosome contigs, not a density of a few per-chromosome values."""
+    text = (REPORTS_DIR / "comparison_report.tmpl.Rmd").read_text()
+    chunk = next(body for header, body in _chunks(text) if header.startswith("depth_section"))
+    assert "params$depth_hist_tsv" in chunk
+    assert "geom_density_ridges" not in chunk
+    for name in ("assembly_report.tmpl.Rmd", "comparison_report.tmpl.Rmd"):
+        assert not re.search(r"aes\(\s*x\s*=\s*depth_mean\b",
+                             (REPORTS_DIR / name).read_text()), f"{name} plots depth_mean"
+
+
+def _r_has(*packages: str) -> bool:
+    if not _r_packages_available():
+        return False
+    check = "; ".join(f"if (!requireNamespace('{p}', quietly = TRUE)) quit(status = 1)"
+                      for p in packages)
+    return subprocess.run(["Rscript", "-e", check], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
+@pytest.mark.skipif(not _r_has("ggplot2", "ggridges", "ggiraph", "colorspace"),
+                    reason="Rscript with ggplot2/ggridges/ggiraph/colorspace not available")
+def test_comparison_depth_section_runs(tmp_path):
+    """Run the comparison report's Read Depth chunks on a histogram written by
+    write_chromosome_depth_hist_tsv: the plot builds, labels the window size
+    and the overflow cutoff, and the explanation follows the plot."""
+    import gzip
+    from types import SimpleNamespace
+    sys.path.insert(0, str(REPO_DIR))
+    from dnadis.output.comparison import write_chromosome_depth_hist_tsv
+
+    results, summaries = [], []
+    for name, depth in (("asmA", 30.0), ("asmB", 45.0)):
+        bed = tmp_path / f"{name}.regions.bed.gz"
+        with gzip.open(bed, "wt") as fh:
+            for i in range(200):
+                fh.write(f"chr1\t{i * 500}\t{(i + 1) * 500}\t{depth + (i % 7) - 3}\n")
+            fh.write(f"chr2\t0\t500\t{depth * 50}\n")
+        results.append(SimpleNamespace(
+            assembly_name=name, depth_regions_bed=bed,
+            classifications=[SimpleNamespace(original_name=c, classification="chrom_assigned")
+                             for c in ("chr1", "chr2")]))
+        summary = tmp_path / f"{name}.contig_summary.tsv"
+        summary.write_text("contig\tclassification\tassigned_ref_id\tdepth_median\n"
+                           f"chr1\tchrom_assigned\t1\t{depth}\n"
+                           f"chr2\tchrom_assigned\t2\t{depth * 50}\n")
+        summaries.append(summary)
+    hist = tmp_path / "hist.tsv"
+    assert write_chromosome_depth_hist_tsv(hist, results)
+
+    text = (REPORTS_DIR / "comparison_report.tmpl.Rmd").read_text()
+    bodies = {header.split(",")[0].strip(): body for header, body in _chunks(text)}
+    section = bodies["depth_section"].replace(
+        "girafe_styled(ggobj = p_depth, height_svg = ridge_h)",
+        "invisible(ggplot2::ggplot_build(p_depth))")
+    (tmp_path / "section.R").write_text(section)
+    (tmp_path / "legend.R").write_text(bodies["depth_legend"])
+    script = f"""
+suppressMessages({{
+  source("{REPORTS_DIR / 'common.R'}")
+  pacman::p_load(ggridges, ggiraph, colorspace)
+}})
+params <- list(depth_hist_tsv = "{hist}")
+asm_names <- c("asmA", "asmB")
+all_summary_df <- dplyr::bind_rows(
+  read_dnadis_tsv("{summaries[0]}") %>% mutate(assembly = "asmA"),
+  read_dnadis_tsv("{summaries[1]}") %>% mutate(assembly = "asmB"))
+ridge_h <- 3
+source("{tmp_path / 'section.R'}")
+stopifnot(depth_plotted, p_depth$labels$x == "Read depth of 500 bp windows on chromosome contigs")
+stopifnot(all(grepl("^> [0-9]+\\\\.5x: ", stats$over_label)))
+stopifnot(min(steps$x) == 0)
+source("{tmp_path / 'legend.R'}")
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=600)
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    assert "Read depth of every 500 bp window" in proc.stdout
+    assert "the same reads" in proc.stdout
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_pairwise_ribbons_keep_dnadis_names():
+    """Pairwise macro_blocks already use dnadis names (chrs.fasta.gz), so the
+    names that place ribbons stay as they are; the input names are only added
+    for tooltips.  An input chr2 that dnadis named chr3 must not send a block
+    of dnadis chr2 to chr3."""
+    script = f"""
+suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
+pw <- data.frame(left_assembly = "a", right_assembly = "b",
+                 ref_id = c("chr2", "chr3"), contig = c("chr2", "chr3"))
+lookup <- data.frame(assembly = c("a", "a", "b", "b"),
+                     contig = c("chr2", "chr3", "chr2", "chr3"),
+                     original_name = c("chr2", "chr4", "chr3", "chr2"))
+out <- pairwise_input_names(pw, lookup)
+cat(out$ref_id, "\\n"); cat(out$contig, "\\n")
+cat(out$orig_ref_id, "\\n"); cat(out$orig_contig, "\\n")
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    lines = [line.split() for line in proc.stdout.splitlines()]
+    assert lines[0] == ["chr2", "chr3"]
+    assert lines[1] == ["chr2", "chr3"]
+    assert lines[2] == ["chr2", "chr4"]
+    assert lines[3] == ["chr3", "chr2"]
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_merge_collinear_blocks():
+    """Neighboring blocks of one contig pair and strand join when both gaps
+    are within max_gap_bp and the reference runs in strand order; a block of
+    another reference between them, a reference jump, a strand change or a
+    new contig does not join, and a duplicated stretch inside a run or a
+    repeat copy between its blocks leaves the run open."""
+    script = f"""
+suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
+blk <- function(ref, ctg, qs, qe, rs, re, strand = "+", bp = qe - qs, id = 0.9)
+  data.frame(ref_id = ref, contig = ctg, qstart = qs, qend = qe,
+             ref_start = rs, ref_end = re, strand = strand, union_bp = bp,
+             identity = id, qspan_bp = qe - qs)
+show <- function(df) for (i in seq_len(nrow(df)))
+  cat(df$ref_id[i], df$contig[i], df$strand[i],
+      sprintf("%.0f", c(df$qstart[i], df$qend[i], df$ref_start[i], df$ref_end[i],
+                        df$union_bp[i])),
+      sprintf("%.3f", df$identity[i]), "\\n")
+# Three + blocks with 10 kb gaps, then a reference jump of 5 Mb.
+plus <- rbind(blk("r1", "c1", 0, 100e3, 0, 100e3, id = 0.9),
+              blk("r1", "c1", 110e3, 200e3, 110e3, 200e3, id = 1.0),
+              blk("r1", "c1", 210e3, 300e3, 205e3, 300e3, id = 0.9),
+              blk("r1", "c1", 310e3, 400e3, 5.3e6, 5.4e6))
+show(merge_collinear_blocks(plus, 50e3))
+cat("--\\n")
+# - strand: reference descends along the query.
+minus <- rbind(blk("r1", "c2", 0, 100e3, 900e3, 1e6, "-"),
+               blk("r1", "c2", 120e3, 200e3, 780e3, 880e3, "-"))
+show(merge_collinear_blocks(minus, 50e3))
+cat("--\\n")
+# A 60 kb block of r2 between two r1 blocks ends the r1 run; a 5 kb one does
+# not when min_break_bp is 50 kb.
+ins <- rbind(blk("r1", "c3", 0, 100e3, 0, 100e3),
+             blk("r2", "c3", 101e3, 161e3, 0, 60e3),
+             blk("r1", "c3", 162e3, 200e3, 120e3, 158e3))
+show(merge_collinear_blocks(ins, 100e3, 50e3))
+cat("--\\n")
+small <- rbind(blk("r1", "c4", 0, 100e3, 0, 100e3),
+               blk("r2", "c4", 101e3, 106e3, 0, 5e3),
+               blk("r1", "c4", 107e3, 200e3, 107e3, 200e3))
+show(merge_collinear_blocks(small, 100e3, 50e3))
+cat("--\\n")
+# A strand change and a new contig start new runs.
+strands <- rbind(blk("r1", "c5", 0, 100e3, 0, 100e3),
+                 blk("r1", "c5", 110e3, 200e3, 110e3, 200e3, "-"),
+                 blk("r1", "c6", 0, 100e3, 200e3, 300e3))
+show(merge_collinear_blocks(strands, 50e3))
+cat("--\\n")
+# A duplicated stretch inside a run stays apart and the run goes on.
+nested <- rbind(blk("r1", "c7", 0, 200e3, 0, 200e3),
+                blk("r1", "c7", 20e3, 60e3, 5e6, 5.04e6),
+                blk("r1", "c7", 210e3, 300e3, 210e3, 300e3))
+show(merge_collinear_blocks(nested, 50e3))
+cat("--\\n")
+# A block starting inside the run but running past its end opens a new run,
+# which the next block joins.
+past <- rbind(blk("r1", "c8", 0, 1e6, 0, 1e6),
+              blk("r1", "c8", 500e3, 1.5e6, 500e3, 1.5e6),
+              blk("r1", "c8", 1.51e6, 2e6, 1.51e6, 2e6))
+show(merge_collinear_blocks(past, 100e3))
+cat("--\\n")
+# A short hit elsewhere on the same reference (a repeat copy) between two
+# blocks of a run does not cut it.
+copy <- rbind(blk("r1", "c9", 0, 100e3, 0, 100e3),
+              blk("r1", "c9", 105e3, 110e3, 5e6, 5.005e6),
+              blk("r1", "c9", 115e3, 200e3, 115e3, 200e3))
+show(merge_collinear_blocks(copy, 50e3))
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    groups = [[line.split() for line in g.strip().splitlines()]
+              for g in proc.stdout.split("--")]
+    plus, minus, ins, small, strands, nested, past, copy = groups
+    assert plus == [["r1", "c1", "+", "0", "300000", "0", "300000", "280000", "0.932"],
+                    ["r1", "c1", "+", "310000", "400000", "5300000", "5400000", "90000",
+                     "0.900"]]
+    assert minus == [["r1", "c2", "-", "0", "200000", "780000", "1000000", "180000", "0.900"]]
+    assert [row[0] for row in ins] == ["r1", "r2", "r1"]
+    assert [row[0] for row in small] == ["r1", "r2"]
+    assert small[0][3:5] == ["0", "200000"]
+    assert [(row[1], row[2]) for row in strands] == [("c5", "+"), ("c5", "-"), ("c6", "+")]
+    assert [row[0] for row in nested] == ["r1", "r1"]
+    assert nested[0][3:5] == ["0", "300000"]
+    assert [row[3:5] for row in past] == [["0", "1000000"], ["500000", "2000000"]]
+    assert [row[3:7] for row in copy] == [["0", "200000", "0", "200000"],
+                                          ["105000", "110000", "5000000", "5005000"]]
+
+
+def test_comparison_ribbons_use_block_extent_in_protein_mode():
+    """Both ribbon_runs() calls of the comparison report pass aligned = FALSE
+    when params$synteny_mode is "protein" (union_bp is coding-exon bp there),
+    the value --synteny-mode gives it."""
+    text = (REPORTS_DIR / "comparison_report.tmpl.Rmd").read_text()
+    assert re.search(r'^\s+synteny_mode: "__SYNTENY_MODE__"$', text, re.M)
+    assert 'ribbon_aligned <- params$synteny_mode != "protein"' in text
+    calls = re.findall(r"ribbon_runs,[^)]*\)", text)
+    assert len(calls) == 2
+    assert all("aligned = ribbon_aligned" in c for c in calls)
+    cli = (REPORTS_DIR.parents[1] / "cli.py").read_text()
+    assert re.search(r'"--synteny-mode",\s*choices=\["protein", "nucleotide"\]', cli)
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_ribbon_runs_keep_dense_runs_of_short_blocks():
+    """Ribbons are drawn for merged runs with at least min_bp aligned at a
+    density of at least min_density: a collinear run of 30 kb blocks is kept,
+    a lone 30 kb block and short hits scattered over 1 Mb (a repeat array)
+    are not, and each run counts its blocks.  In protein mode the blocks'
+    query extents take the place of aligned bp."""
+    script = f"""
+suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
+blk <- function(ref, qs, qe, rs, re)
+  data.frame(ref_id = ref, contig = "c1", qstart = qs, qend = qe,
+             ref_start = rs, ref_end = re, strand = "+", union_bp = qe - qs,
+             identity = 0.9, qspan_bp = qe - qs)
+q <- c(0, 40e3, 80e3)
+dense <- blk("r1", q, q + 30e3, q, q + 30e3)
+lone <- blk("r2", 2e6, 2.03e6, 0, 30e3)
+q <- seq(3e6, 4e6, by = 100e3)
+sparse <- blk("r3", q, q + 5e3, q, q + 5e3)
+r <- ribbon_runs(rbind(dense, lone, sparse), max_gap_bp = 200e3, min_bp = 50e3)
+cat(r$ref_id, "\\n"); cat(sprintf("%.0f", c(r$qstart, r$qend, r$union_bp)), "\\n")
+cat(r$n_blocks, "\\n")
+# Protein mode: union_bp is exon bp (a tenth of each block here) and is not
+# read; block extents keep the run of 30 kb blocks and a 60 kb chain, not
+# the scattered hits, the lone block or six 30 kb chains stacked on one
+# 40 kb stretch (covered once: 40 kb).
+big <- blk("r4", 5e6, 5.06e6, 0, 60e3)
+q <- 6e6 + c(0, 2e3, 4e3, 6e3, 8e3, 10e3)
+stack <- blk("r5", q, q + 30e3, (0:5) * 35e3, (0:5) * 35e3 + 30e3)
+pm <- rbind(dense, lone, sparse, big, stack)
+pm$union_bp <- pm$union_bp / 10
+r <- ribbon_runs(pm, max_gap_bp = 200e3, min_bp = 50e3, aligned = FALSE)
+cat(r$ref_id, "\\n"); cat(sprintf("%.0f", c(r$union_bp, r$block_bp)), "\\n")
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    lines = [line.split() for line in proc.stdout.splitlines()]
+    assert lines[0] == ["r1"]
+    assert lines[1] == ["0", "110000", "90000"]
+    assert lines[2] == ["3"]
+    assert lines[3] == ["r1", "r4"]  # not r5: 40 kb covered, not 180 kb
+    assert lines[4] == ["9000", "6000", "90000", "60000"]
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_top_range_maps_through_merged_blocks():
+    """A piece boundary inside a merged run lands on the top where its block
+    puts it: here the bottom carries a 400 kb insertion between two blocks,
+    so the linear ratio over the whole run would put the start of the
+    second block 167 kb off."""
+    script = f"""
+suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
+blk <- function(qs, qe, rs, re, strand)
+  data.frame(ref_id = "r1", contig = "c1", qstart = qs, qend = qe,
+             ref_start = rs, ref_end = re, strand = strand, union_bp = qe - qs,
+             identity = 0.9, qspan_bp = qe - qs)
+p <- merge_collinear_blocks(rbind(blk(0, 1e6, 0, 1e6, "+"),
+                                  blk(1.4e6, 2.4e6, 1e6, 2e6, "+")), 500e3)
+f <- (1.4e6 - 0) / 2.4e6
+cat(sprintf("%.0f", top_range(f, 1, 0, 2e6, 0, 2.4e6, "+",
+                              p$q_anchors[[1]], p$r_anchors[[1]])), "\\n")
+cat(sprintf("%.0f", top_range(f, 1, 0, 2e6, 0, 2.4e6, "+")), "\\n")
+m <- merge_collinear_blocks(rbind(blk(0, 1e6, 1e6, 2e6, "-"),
+                                  blk(1.4e6, 2.4e6, 0, 1e6, "-")), 500e3)
+cat(sprintf("%.0f", top_range(f, 1, 0, 2e6, 0, 2.4e6, "-",
+                              m$q_anchors[[1]], m$r_anchors[[1]])), "\\n")
+cat(is.null(p$q_anchors[[1]]), "\\n")
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    lines = [line.split() for line in proc.stdout.splitlines()]
+    assert lines[0] == ["1000000", "2000000"]
+    assert lines[1] == ["1166667", "2000000"]
+    assert lines[2] == ["0", "1000000"]
+    assert lines[3] == ["FALSE"]
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_origin_segments_follow_query_order():
+    """Reference-origin segments follow the query: hits of another chromosome
+    at both ends of a stretch do not make one segment over all of it, the
+    segments cover the stretch without overlapping, and a stretch mostly
+    inside a longer one of another chromosome gives way to it."""
+    script = f"""
+suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
+s <- origin_segments(qs = c(0, 100, 400, 900), qe = c(100, 400, 900, 1000),
+                     cid = c("chr6", "chr3", "chr3", "chr6"), 0, 1000)
+cat(s$cid, "\\n"); cat(s$qstart, "\\n"); cat(s$qend, "\\n")
+s <- origin_segments(qs = c(10, 300, 250), qe = c(200, 500, 280),
+                     cid = c("chr3", "chr8", "chr3"), 0, 600)
+cat(s$cid, "\\n"); cat(s$qstart, "\\n"); cat(s$qend, "\\n")
+# A shorter stretch of another chromosome, mostly inside a longer one, gives
+# way to it even when it starts first.
+s <- origin_segments(qs = c(0, 10), qe = c(300, 1000), cid = c("chr6", "chr3"), 0, 1000)
+cat(s$cid, "\\n"); cat(s$qstart, "\\n"); cat(s$qend, "\\n")
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    lines = [line.split() for line in proc.stdout.splitlines()]
+    assert lines[0] == ["chr6", "chr3", "chr6"]
+    assert lines[1] == ["0", "100", "900"]
+    assert lines[2] == ["100", "900", "1000"]
+    assert lines[3] == ["chr3", "chr8"]
+    assert lines[4] == ["0", "300"]
+    assert lines[5] == ["300", "600"]
+    assert lines[6] == ["chr3"]
+    assert lines[7] == ["0"]
+    assert lines[8] == ["1000"]
+
+
+def test_comparison_sorts_by_ref_coverage_identity():
+    """The identity sort reads comparison_summary.tsv's ref_coverage_identity
+    (the same key as cli.py), falling back to mean_identity, instead of
+    recomputing a chrom_assigned-only identity from the contig summaries."""
+    text = (REPORTS_DIR / "comparison_report.tmpl.Rmd").read_text()
+    start = text.index('if (params$assembly_sort_order == "identity"')
+    block = text[start:text.index("asm_names <- c(intersect(", start)]
+    assert "coalesce(as.numeric(ref_coverage_identity)" in block
+    assert "as.numeric(mean_identity)" in block
+    assert "all_summary_df" not in block

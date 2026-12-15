@@ -79,3 +79,15 @@ def test_is_own_assembly_copy_thresholds():
     # Missing evidence
     assert not copy(None, 0.9995, 0.5, 0.5)
     assert not copy(1.0, None, 0.5, 0.5)
+
+
+def test_is_own_assembly_copy_host_depth():
+    copy = is_own_assembly_copy
+    # The matched chromosome contig holds two collapsed copies (~2x): copies
+    # the assembler did assemble apart are both at ~1x, half its depth.
+    assert copy(1.0, 0.95, 1.0, 1.0, host_depth_ratio=2.0)
+    assert not copy(1.0, 0.95, 1.0, 1.0)
+    # A full-depth homeologous region of that contig is kept
+    assert not copy(1.0, 0.95, 1.0, 2.0, host_depth_ratio=2.0)
+    # A host below single-copy depth does not tighten the limit
+    assert copy(1.0, 0.95, 0.75, 0.75, host_depth_ratio=0.5)

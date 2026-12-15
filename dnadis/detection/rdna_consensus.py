@@ -53,9 +53,13 @@ MIN_REPEAT_PERIOD = 5000
 MAX_REPEAT_PERIOD = 25000
 DEFAULT_PERIOD_BOUNDS: Tuple[int, int] = (MIN_REPEAT_PERIOD, MAX_REPEAT_PERIOD)
 
-# Bump when region extraction or period detection changes, so cached
-# intermediates in an existing work directory are rebuilt.
-_CACHE_VERSION = 4
+# Bump when region extraction, period detection or copy clustering changes,
+# so cached intermediates in an existing work directory are rebuilt.  (The
+# seed hits are part of the cache key already.)
+_CACHE_VERSION = 5
+
+# Most rDNA copies passed to cd-hit-est/MAFFT (an even sample beyond this)
+MAX_CLUSTER_COPIES = 300
 
 
 def _reset_stale_work_dir(
@@ -500,6 +504,17 @@ def cluster_and_select_exemplar(
     if len(all_seqs) == 1:
         name = next(iter(all_seqs))
         return all_seqs[name], "single_copy", 1
+
+    # A fully assembled NOR has hundreds to thousands of units; cluster and
+    # align an even sample along the arrays so MAFFT's input stays bounded.
+    if len(all_seqs) > MAX_CLUSTER_COPIES:
+        names = list(all_seqs)
+        step = len(names) / MAX_CLUSTER_COPIES
+        kept = [names[int(i * step)] for i in range(MAX_CLUSTER_COPIES)]
+        logger.info(f"Clustering {len(kept)} of {len(names)} rDNA copies (evenly spaced)")
+        all_seqs = {n: all_seqs[n] for n in kept}
+        copies_fasta = work_dir / "rdna_copies.sample.fa"
+        write_fasta(all_seqs, copies_fasta)
 
     # Try cd-hit-est
     cdhit_prefix = work_dir / "rdna_cdhit"
@@ -1482,6 +1497,70 @@ def rdna_span_coverage(
     return coverage
 
 
+# A contig whose rDNA spans cover more than this keeps its whole-contig GC:
+# what is left is too little (or only flank) to say anything about the contig.
+MAX_GC_MASKED_FRAC = 0.5
+
+
+def rdna_gc_mask_spans(
+    rdna_hit_intervals: Dict[str, List[Tuple[int, int]]],
+    contigs: Set[str],
+    query_lengths: Dict[str, int],
+    max_gap: int = MAX_REPEAT_PERIOD,
+    max_masked_frac: float = MAX_GC_MASKED_FRAC,
+) -> Dict[str, List[Tuple[int, int]]]:
+    """rDNA spans to leave out of each contig's GC (0-based, half-open).
+
+    Every span of seed BLAST hits joined across hit-free stretches of up to
+    ``max_gap`` bp (one repeat unit), with no flank and no minimum size.
+    Contigs not in ``contigs``, without hits, or with more than
+    ``max_masked_frac`` of their length in spans are left out.
+
+    Args:
+        rdna_hit_intervals: Per-contig rDNA BLAST hit intervals (1-based,
+            inclusive, as returned by detect_rdna_contigs())
+        contigs: Contigs to consider
+        query_lengths: Contig lengths
+        max_gap: Largest hit-free stretch bridged within a span (bp)
+        max_masked_frac: Largest fraction of a contig that may be masked
+    """
+    out: Dict[str, List[Tuple[int, int]]] = {}
+    for contig, ivs in rdna_hit_intervals.items():
+        clen = query_lengths.get(contig, 0)
+        if contig not in contigs or not ivs or clen <= 0:
+            continue
+        spans = [(s - 1, e) for s, e in rdna_span_segments(ivs, max_gap)]
+        if sum(e - s for s, e in spans) > max_masked_frac * clen:
+            continue
+        out[contig] = spans
+    return out
+
+
+def gc_excluding_rdna_arrays(
+    query_fasta: Path,
+    mask_spans: Dict[str, List[Tuple[int, int]]],
+) -> Dict[str, float]:
+    """GC content of each contig in ``mask_spans`` outside its rDNA spans.
+
+    A 45S array is GC-rich (about 0.55 in plants against 0.40-0.45 for the
+    nuclear genome), so a multi-megabase NOR array shifts a chromosome's GC
+    by several reference standard deviations without saying anything about
+    whether the chromosome is assigned correctly.
+
+    Args:
+        query_fasta: Query assembly FASTA
+        mask_spans: Contig -> spans to leave out, from rdna_gc_mask_spans()
+
+    Returns:
+        Dict of contig -> GC content outside its spans
+    """
+    from dnadis.utils.sequence_utils import calculate_gc_content_excluding
+
+    if not mask_spans:
+        return {}
+    return calculate_gc_content_excluding(query_fasta, mask_spans)
+
+
 def identify_rdna_contigs_from_loci(
     loci: List[RdnaLocus],
     query_lengths: Dict[str, int],
@@ -1614,7 +1693,8 @@ def build_rdna_consensus(
         return None, [], []
 
     logger.info(f"Consensus: {len(consensus_seq)} bp, method={method}, "
-                f"{n_copies} copies extracted, {n_clustered} in cluster")
+                f"{n_copies} copies extracted, {n_clustered} of "
+                f"{min(n_copies, MAX_CLUSTER_COPIES)} clustered in the largest cluster")
 
     # Step 3: Sub-feature annotation using Infernal/Rfam
     logger.step("rDNA consensus: Step 3 - Annotate sub-features")

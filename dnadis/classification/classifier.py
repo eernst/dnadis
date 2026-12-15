@@ -11,6 +11,8 @@ Contains functions for:
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import statistics
 
@@ -30,9 +32,9 @@ from dnadis.models import (
     RdnaHit,
     TelomereResult,
 )
-from dnadis.utils.io_utils import merge_intervals, open_maybe_gzip
+from dnadis.utils.io_utils import file_exists_and_valid, merge_intervals, open_maybe_gzip
 from dnadis.utils.reference_utils import normalize_ref_id, split_chrom_subgenome
-from dnadis.utils.sequence_utils import read_fasta_sequences, write_fasta
+from dnadis.utils.sequence_utils import write_filtered_fasta
 
 logger = get_logger("classifier")
 
@@ -197,6 +199,29 @@ def compute_mean_gene_proportion(
 # ----------------------------
 # Reference-based debris classification
 # ----------------------------
+# minimap2 settings of the reference homology alignment (in its reuse record)
+_REFERENCE_HOMOLOGY_PRESET = "asm20"
+_REFERENCE_HOMOLOGY_EXTRA_ARGS = ["-c"]  # CIGAR for identity
+
+
+def _reference_homology_record(
+    query_fasta: Path, ref_fasta: Path, contigs: Set[str],
+) -> str:
+    """What the reference homology alignment was made from: query and
+    reference files, the contig set and the minimap2 settings."""
+    record = {
+        "preset": _REFERENCE_HOMOLOGY_PRESET,
+        "extra_args": _REFERENCE_HOMOLOGY_EXTRA_ARGS,
+    }
+    for key, path in (("query", query_fasta), ("reference", ref_fasta)):
+        st = Path(path).stat()
+        record[key] = str(Path(path).resolve())
+        record[f"{key}_size"] = st.st_size
+        record[f"{key}_mtime_ns"] = st.st_mtime_ns
+    record["contigs_sha256"] = hashlib.sha256("\n".join(sorted(contigs)).encode()).hexdigest()
+    return json.dumps(record, sort_keys=True) + "\n"
+
+
 def classify_debris_and_unclassified(
     remaining_contigs: Set[str],
     query_fasta: Path,
@@ -265,68 +290,76 @@ def classify_debris_and_unclassified(
     contig_identity: Dict[str, float] = {}
 
     if contigs_needing_alignment:
-        # Write subset of contigs to align
+        # The alignment is reused only while its record matches the query and
+        # reference files and the contig set; the record survives `dnadis
+        # cleanup`, which removes the subset FASTA.
         subset_fasta = work_dir / "debris_candidates.fa"
-        query_seqs = read_fasta_sequences(query_fasta)
-        subset_seqs = {k: v for k, v in query_seqs.items() if k in contigs_needing_alignment}
-        if subset_seqs:
-            write_fasta(subset_seqs, subset_fasta)
+        paf_out = work_dir / "debris_vs_ref.paf"
+        record_path = paf_out.with_name(paf_out.name + ".inputs")
+        record = _reference_homology_record(query_fasta, ref_fasta, contigs_needing_alignment)
+        current = (
+            file_exists_and_valid(paf_out)
+            and record_path.exists()
+            and record_path.read_text() == record
+        )
+        if not current:
+            paf_out.unlink(missing_ok=True)
+            record_path.unlink(missing_ok=True)
+            write_filtered_fasta(query_fasta, subset_fasta, contigs_needing_alignment)
+        ok = current
+        if not current and file_exists_and_valid(subset_fasta) and get_minimap2_exe():
+            ok = run_minimap2(
+                ref=ref_fasta,
+                qry=subset_fasta,
+                paf_out=paf_out,
+                threads=threads,
+                preset=_REFERENCE_HOMOLOGY_PRESET,
+                extra_args=_REFERENCE_HOMOLOGY_EXTRA_ARGS,
+            )
+            if ok:
+                record_path.write_text(record)
+        # Parse PAF to get coverage and identity
+        if ok and paf_out.exists():
+            query_intervals: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
+            query_matches: Dict[str, int] = defaultdict(int)
+            query_alnlen: Dict[str, int] = defaultdict(int)
 
-            # Align against reference using minimap2/mm2plus if available
-            if get_minimap2_exe() and subset_fasta.exists():
-                paf_out = work_dir / "debris_vs_ref.paf"
+            with paf_out.open("r") as fh:
+                for line in fh:
+                    fields = line.rstrip("\n").split("\t")
+                    if len(fields) < 12:
+                        continue
+                    qname = fields[0]
+                    try:
+                        qs = int(fields[2])
+                        qe = int(fields[3])
+                        matches = int(fields[9])
+                        aln_len = int(fields[10])
+                    except ValueError:
+                        continue
+                    if qs > qe:
+                        qs, qe = qe, qs
+                    query_intervals[qname].append((qs, qe))
+                    query_matches[qname] += matches
+                    query_alnlen[qname] += aln_len
 
-                run_minimap2(
-                    ref=ref_fasta,
-                    qry=subset_fasta,
-                    paf_out=paf_out,
-                    threads=threads,
-                    preset="asm20",
-                    extra_args=["-c"],  # output CIGAR for identity calculation
-                )
+            for qname, intervals in query_intervals.items():
+                _, total_bp = merge_intervals(intervals)
+                qlen = query_lengths.get(qname, 0)
+                coverage = (total_bp / qlen) if qlen > 0 else 0.0
+                identity = (query_matches[qname] / query_alnlen[qname]) if query_alnlen[qname] > 0 else 0.0
 
-                # Parse PAF to get coverage and identity
-                if paf_out.exists():
-                    query_intervals: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
-                    query_matches: Dict[str, int] = defaultdict(int)
-                    query_alnlen: Dict[str, int] = defaultdict(int)
+                contig_coverage[qname] = coverage
+                contig_identity[qname] = identity
 
-                    with paf_out.open("r") as fh:
-                        for line in fh:
-                            fields = line.rstrip("\n").split("\t")
-                            if len(fields) < 12:
-                                continue
-                            qname = fields[0]
-                            try:
-                                qs = int(fields[2])
-                                qe = int(fields[3])
-                                matches = int(fields[9])
-                                aln_len = int(fields[10])
-                            except ValueError:
-                                continue
-                            if qs > qe:
-                                qs, qe = qe, qs
-                            query_intervals[qname].append((qs, qe))
-                            query_matches[qname] += matches
-                            query_alnlen[qname] += aln_len
-
-                    for qname, intervals in query_intervals.items():
-                        _, total_bp = merge_intervals(intervals)
-                        qlen = query_lengths.get(qname, 0)
-                        coverage = (total_bp / qlen) if qlen > 0 else 0.0
-                        identity = (query_matches[qname] / query_alnlen[qname]) if query_alnlen[qname] > 0 else 0.0
-
-                        contig_coverage[qname] = coverage
-                        contig_identity[qname] = identity
-
-                        if coverage >= min_coverage:
-                            debris_contigs.add(qname)
-                            debris_hits[qname] = DebrisHit(
-                                coverage=coverage,
-                                identity=identity,
-                                protein_hits=0,
-                                source="reference",
-                            )
+                if coverage >= min_coverage:
+                    debris_contigs.add(qname)
+                    debris_hits[qname] = DebrisHit(
+                        coverage=coverage,
+                        identity=identity,
+                        protein_hits=0,
+                        source="reference",
+                    )
 
     # Add contigs with protein hits to debris
     for contig, protein_hits in contigs_with_protein_hits.items():
@@ -1633,6 +1666,15 @@ def fragment_debris_min_identity_for(
     return float(value)
 
 
+def gc_deviation(gc: Optional[float], mean: Optional[float],
+                 std: Optional[float]) -> Optional[float]:
+    """|gc - mean| in units of ``std``; None when an input is missing or
+    ``std`` is below 0.001 (a meaningless baseline)."""
+    if gc is None or mean is None or std is None or std < 0.001:
+        return None
+    return abs(gc - mean) / std
+
+
 def classify_all_contigs(
     query_fasta: Path,
     query_lengths: Dict[str, int],
@@ -1651,6 +1693,7 @@ def classify_all_contigs(
     ref_norm_to_orig: Optional[Dict[str, str]] = None,
     organelle_partial: Optional[Dict[str, List[str]]] = None,
     query_gc: Optional[Dict[str, float]] = None,
+    query_gc_ex_rdna: Optional[Dict[str, float]] = None,
     ref_gc_mean: Optional[float] = None,
     ref_gc_std: Optional[float] = None,
     asm_gc_mean: Optional[float] = None,
@@ -1684,7 +1727,7 @@ def classify_all_contigs(
     - chrom_unassigned: Chromosome-length contigs without synteny
     - organelle_complete: Complete organelle genomes (chrC, chrM)
     - organelle_partial: Contigs that together cover an organelle genome
-    - organelle_debris: Other organelle sequences
+    - organelle_fragment: Other organelle sequences
     - rDNA: Ribosomal DNA repeat units
     - cobiont: Sequences from co-occurring organisms (symbionts, commensals, etc.)
     - circular_element: Circular non-organelle/non-cobiont contigs (eccDNA
@@ -1707,8 +1750,10 @@ def classify_all_contigs(
 
     Common to both modes:
     - GC deviation baselines:
-      - chrom_assigned: compared to reference nuclear GC
+      - chrom_assigned, chrom_fragment: compared to reference nuclear GC
       - other categories: compared to assembly chromosome GC
+      - both leave the contig's rDNA array spans out (query_gc_ex_rdna),
+        except for rDNA contigs, which keep whole-contig GC
     - Coverage: Alignment coverage fraction (0.0-1.0)
     - Identity: Alignment identity (0.0-1.0)
 
@@ -1730,6 +1775,11 @@ def classify_all_contigs(
         other_debris: Set of other debris contigs (from ref/protein alignment)
         add_subgenome_suffix: Optional subgenome suffix to add
         query_gc: Dict of contig name -> GC content (0.0-1.0)
+        query_gc_ex_rdna: Dict of contig name -> GC content outside its rDNA
+            array spans (gc_excluding_rdna_arrays()).  Where present it
+            replaces query_gc in both GC deviations (reference and assembly
+            baselines), so a large, GC-rich NOR array does not count against
+            a chromosome.  query_gc is still what gc_content reports.
         ref_gc_mean: Mean GC content of reference nuclear chromosomes
         ref_gc_std: Standard deviation of reference GC content
         asm_gc_mean: Mean GC content of assembly chromosome contigs
@@ -1754,29 +1804,22 @@ def classify_all_contigs(
     # rearrangement detection in protein mode
     ref_gene_density = compute_reference_gene_density(qr_cluster_metrics, best_ref)
 
-    # Helper to compute GC deviation vs REFERENCE (for chrom_assigned validation)
-    def _gc_deviation_vs_ref(contig: str) -> Optional[float]:
-        if query_gc is None or ref_gc_mean is None or ref_gc_std is None:
+    # GC used for deviations: outside the contig's rDNA arrays where
+    # query_gc_ex_rdna has it (gc_excluding_rdna_arrays()), else whole contig.
+    def _gc_for_deviation(contig: str) -> Optional[float]:
+        if query_gc is None:
             return None
-        gc = query_gc.get(contig)
-        if gc is None:
-            return None
-        if ref_gc_std == 0 or ref_gc_std < 0.001:
-            return None  # Cannot compute meaningful deviation with zero/near-zero std
-        return abs(gc - ref_gc_mean) / ref_gc_std
+        return (query_gc_ex_rdna or {}).get(contig, query_gc.get(contig))
 
-    # Helper to compute GC deviation vs ASSEMBLY chromosomes (for non-chrom classifications)
-    # This is more appropriate for divergent genomes where the assembly may have
-    # different GC than the reference
+    # Deviation vs REFERENCE (for chrom_assigned/chrom_fragment validation)
+    def _gc_deviation_vs_ref(contig: str) -> Optional[float]:
+        return gc_deviation(_gc_for_deviation(contig), ref_gc_mean, ref_gc_std)
+
+    # Deviation vs ASSEMBLY chromosomes (for non-chrom classifications).
+    # This is more appropriate for divergent genomes where the assembly may
+    # have different GC than the reference
     def _gc_deviation_vs_asm(contig: str) -> Optional[float]:
-        if query_gc is None or asm_gc_mean is None or asm_gc_std is None:
-            return None
-        gc = query_gc.get(contig)
-        if gc is None:
-            return None
-        if asm_gc_std == 0 or asm_gc_std < 0.001:
-            return None  # Cannot compute meaningful deviation with zero/near-zero std
-        return abs(gc - asm_gc_mean) / asm_gc_std
+        return gc_deviation(_gc_for_deviation(contig), asm_gc_mean, asm_gc_std)
 
     # Helper to get contig GC content
     def _get_gc(contig: str) -> Optional[float]:
@@ -2009,14 +2052,16 @@ def classify_all_contigs(
         if contig not in classified_contigs:
             hit = organelle_hits.get(contig) if organelle_hits else None
             confidence = "low" if hit and hit.coverage < 0.60 else "medium"
-            classifications.append(_organelle_clf(contig, "organelle_debris", "", confidence))
+            classifications.append(_organelle_clf(contig, "organelle_fragment", "", confidence))
             classified_contigs.add(contig)
 
     # 3. rDNA contigs
     # rDNA: Confidence based on coverage and identity
     for contig in rdna_contigs:
         if contig not in classified_contigs:
-            gc_dev = _gc_deviation_vs_asm(contig)  # Use assembly chromosome GC baseline
+            # Assembly chromosome GC baseline, with whole-contig GC: leaving
+            # the arrays out of an rDNA contig would leave only its flank.
+            gc_dev = gc_deviation(_get_gc(contig), asm_gc_mean, asm_gc_std)
             hit = rdna_hits.get(contig) if rdna_hits else None
             # High confidence if coverage >= 80% and identity >= 95%
             # Medium confidence if coverage >= 50% (our threshold)
@@ -2127,7 +2172,7 @@ def classify_all_contigs(
     # (chrom_debris); otherwise it is unique chromosomal sequence too short to
     # be called a full chromosome (chrom_fragment).  Containment uses the
     # reference as a shared coordinate system, avoiding an all-vs-all query
-    # alignment.  Runs after organelle/rDNA/cobiont/phase-5 debris (which take
+    # alignment.  Runs after organelle/rDNA/cobiont/phase-6 debris (which take
     # precedence) and before the generic debris/unclassified fallbacks.
     ref_footprints = _build_ref_footprints(ev.macro_block_rows)
 
@@ -2408,7 +2453,7 @@ def apply_organelle_swaps(
     ``detection.organelle.repick_by_read_depth()``.
 
     The new contig becomes ``organelle_complete`` named after the organelle;
-    the old one becomes ``organelle_debris`` with no name.  Call
+    the old one becomes ``organelle_fragment`` with no name.  Call
     ``assign_contig_names(overwrite=True)`` afterwards.
     """
     by_name = {c.original_name: c for c in classifications}
@@ -2423,7 +2468,7 @@ def apply_organelle_swaps(
                 setattr(clf, k, v)
         clf = by_name.get(old) if old is not None else None
         if clf is not None:
-            clf.classification = "organelle_debris"
+            clf.classification = "organelle_fragment"
             clf.new_name = ""
             clf.classification_confidence = "medium"
             for k, v in organelle_fields(organelle_hits.get(old), clf.classification,
@@ -2444,6 +2489,7 @@ def assign_contig_names(
     ``overwrite=True`` every name is regenerated except the fixed
     organelle names (chrC/chrM, chrM_1...); use this after a contig has been
     moved out of a chromosome class, so it loses its chromosome-style name.
+    ``redundancy_target`` (a contig's new name) follows the renaming.
     """
     name_mapping = generate_contig_names(
         classifications,
@@ -2451,8 +2497,14 @@ def assign_contig_names(
         add_subgenome_suffix,
         ref_norm_to_orig=ref_norm_to_orig,
     )
+    input_name = {c.new_name: c.original_name for c in classifications if c.new_name}
     for clf in classifications:
         if overwrite and clf.classification not in ("organelle_complete", "organelle_partial"):
             clf.new_name = ""
         if not clf.new_name:
             clf.new_name = name_mapping.get(clf.original_name, clf.original_name)
+    current = {c.original_name: c.new_name for c in classifications}
+    for clf in classifications:
+        if clf.redundancy_target:
+            target = input_name.get(clf.redundancy_target, clf.redundancy_target)
+            clf.redundancy_target = current.get(target, clf.redundancy_target)

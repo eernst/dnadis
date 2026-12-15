@@ -14,6 +14,7 @@ params:
   gaps_bed: "__GAPS__"
   compleasm_chrs_summary: "__COMPLEASM_CHRS__"
   compleasm_non_chrs_summary: "__COMPLEASM_NONCHRS__"
+  reference_compleasm_tsv: "__REF_COMPLEASM__"
   rearrangements_tsv: "__REARRANGEMENTS__"
   assembly_name: "__ASMNAME__"
   reference_name: "__REFNAME__"
@@ -26,7 +27,7 @@ params:
   # Version of the TSV columns and values this template reads.  Bump it when
   # the template starts to need columns or values that older dnadis runs did
   # not write; refresh_reports.py then refuses to re-render older outputs.
-  output_schema: 5
+  output_schema: 8
 output:
   html_document:
     self_contained: __SELF_CONTAINED__
@@ -124,7 +125,10 @@ rearr_df <- if (has_rearrangements) {
 } else NULL
 has_rearrangements <- !is.null(rearr_df)
 
-has_depth <- "depth_mean" %in% names(summary_df) && !all(is.na(summary_df$depth_mean))
+# The depth plots read depth_median; tables and tooltips also show depth_mean.
+# Both columns are always written (empty without reads).
+require_columns(summary_df, c("depth_mean", "depth_median"), "contig_summary.tsv")
+has_depth <- !all(is.na(summary_df$depth_median))
 # Amplification view: available when relative depth (depth_ratio) was computed.
 if ("depth_ratio" %in% names(summary_df)) {
   summary_df$depth_ratio <- suppressWarnings(as.numeric(summary_df$depth_ratio))
@@ -244,6 +248,8 @@ parse_compleasm <- function(path) {
 }
 compleasm_chrs <- parse_compleasm(params$compleasm_chrs_summary)
 compleasm_non <- parse_compleasm(params$compleasm_non_chrs_summary)
+# Reference baseline: the same lineage on the reference's nuclear chromosomes
+compleasm_ref <- read_reference_compleasm(params$reference_compleasm_tsv)
 has_compleasm <- !is.null(compleasm_chrs) || !is.null(compleasm_non)
 ```
 
@@ -269,10 +275,6 @@ total_contigs <- sum(clf_agg$n_contigs)
 # Classification summary bar (migrated from classification_summary_bar.tmpl.R)
 # Waterfall: top bar = full assembly, bottom bar = zoomed non-chromosome
 # ---------------------------------------------------------------------------
-bar_label_font_pt <- 8
-cb_label_font_pt  <- 6.5
-cb_annot_font_pt  <- 7
-
 cb_agg <- summary_df %>%
   mutate(classification = factor(classification, levels = classification_levels),
          length_mb = length / 1e6) %>%
@@ -356,17 +358,6 @@ if (nrow(cb_other) > 0) {
   cb_bar2 <- tibble(); cb_other_pct <- 0; cb_connectors <- tibble()
 }
 
-# Shared ggrepel params for bottom bar labels
-cb_repel <- list(
-  size = cb_label_font_pt / .pt, family = base_family, lineheight = 0.95,
-  direction = "x", nudge_y = -0.5, segment.color = "grey70", segment.size = 0.25,
-  segment.curvature = -1e-20, segment.shape = 1, segment.ncp = 1,
-  segment.angle = 90, segment.inflect = TRUE, min.segment.length = 0,
-  box.padding = 0.25, point.padding = 0.75, point.size = 2,
-  force = 1.5, force_pull = 0, max.overlaps = Inf,
-  ylim = c(-Inf, bar2_ymin - 0.02), seed = 42
-)
-
 # Subtitle-to-bar ribbon
 cb_y_min <- -0.35; cb_y_max <- 1.10
 rib_n <- 20; rib_t <- seq(0, 1, length.out = rib_n)
@@ -376,56 +367,73 @@ rib_right <- (50 + 2) + rib_s * (100 - (50 + 2))
 rib_y     <- (cb_y_max - 0.01) + rib_t * (bar1_ymax - (cb_y_max - 0.01))
 cb_ribbon <- data.frame(x = c(rib_left, rev(rib_right)), y = c(rib_y, rev(rib_y)))
 
-# Build the plot (interactive version -- works for both PDF and girafe)
-p_classbar <- ggplot() +
-  geom_polygon(data = cb_ribbon, aes(x = x, y = y), fill = "grey95", color = NA) +
-  { if (nrow(cb_bar2) > 0)
-      geom_polygon(data = cb_connectors,
-                   aes(x = x, y = y, fill = classification, group = classification),
-                   alpha = 0.25, color = NA) } +
-  ggiraph::geom_rect_interactive(
-    data = cb_bar1,
-    aes(xmin = xmin, xmax = xmax, ymin = bar1_ymin, ymax = bar1_ymax,
-        fill = classification, tooltip = tooltip),
-    color = "white", linewidth = 0.3
-  ) +
-  { if (nrow(cb_chr_label) > 0)
-      geom_text(data = cb_chr_label,
-                aes(x = x_center, y = (bar1_ymin + bar1_ymax) / 2, label = label_text),
-                size = bar_label_font_pt / .pt, family = base_family,
-                lineheight = 0.95, color = "white") } +
-  { if (nrow(cb_bar2) > 0)
-      annotate("text", x = 0, y = bar2_ymax + 0.08,
-               label = paste0("Remaining ", sprintf("%.1f%%", cb_other_pct), " of assembly:"),
-               size = cb_annot_font_pt / .pt, family = base_family, fontface = "italic",
-               color = "grey30", hjust = 0) } +
-  { if (nrow(cb_bar2) > 0)
-      ggiraph::geom_rect_interactive(
-        data = cb_bar2,
-        aes(xmin = xmin2, xmax = xmax2, ymin = bar2_ymin, ymax = bar2_ymax,
-            fill = classification, tooltip = tooltip),
-        color = NA) } +
-  { if (nrow(cb_bar2) > 0)
-      do.call(ggrepel::geom_text_repel, c(
-        list(data = cb_bar2,
-             mapping = aes(x = x_center2, y = bar2_ymin, label = label_text)),
-        cb_repel)) } +
-  scale_fill_manual(values = classification_colors, labels = clf_labels_short, drop = FALSE) +
-  scale_x_continuous(expand = c(0.01, 0.01), limits = c(0, 100)) +
-  scale_y_continuous(limits = c(cb_y_min, cb_y_max), expand = c(0, 0)) +
-  coord_cartesian(clip = "off") +
-  theme_void(base_family = base_family) +
-  theme(plot.title = element_text(hjust = 0.5, size = 11, face = "bold"),
-        plot.subtitle = element_text(hjust = 0.5, size = 9, color = "grey20"),
-        legend.position = "none",
-        plot.margin = margin(t = 10, r = 15, b = 15, l = 15)) +
-  labs(title = "Contig classification", subtitle = cb_subtitle)
+# Build the plot (interactive version -- works for both PDF and girafe), with
+# bottom-bar labels of label_pt points.
+classbar_plot <- function(label_pt) {
+  # Shared ggrepel params for bottom bar labels
+  cb_repel <- list(
+    size = label_pt / .pt, family = base_family, lineheight = 0.95,
+    direction = "x", nudge_y = -0.5, segment.color = "grey70", segment.size = 0.25,
+    segment.curvature = -1e-20, segment.shape = 1, segment.ncp = 1,
+    segment.angle = 90, segment.inflect = TRUE, min.segment.length = 0,
+    box.padding = 0.25, point.padding = 0.75, point.size = 2,
+    force = 1.5, force_pull = 0, max.overlaps = Inf,
+    ylim = c(-Inf, bar2_ymin - 0.02), seed = 42
+  )
+  ggplot() +
+    geom_polygon(data = cb_ribbon, aes(x = x, y = y), fill = "grey95", color = NA) +
+    { if (nrow(cb_bar2) > 0)
+        geom_polygon(data = cb_connectors,
+                     aes(x = x, y = y, fill = classification, group = classification),
+                     alpha = 0.25, color = NA) } +
+    ggiraph::geom_rect_interactive(
+      data = cb_bar1,
+      aes(xmin = xmin, xmax = xmax, ymin = bar1_ymin, ymax = bar1_ymax,
+          fill = classification, tooltip = tooltip),
+      color = "white", linewidth = 0.3
+    ) +
+    { if (nrow(cb_chr_label) > 0)
+        geom_text(data = cb_chr_label,
+                  aes(x = x_center, y = (bar1_ymin + bar1_ymax) / 2, label = label_text),
+                  size = base_font_pt / .pt, family = base_family,
+                  lineheight = 0.95, color = "white") } +
+    { if (nrow(cb_bar2) > 0)
+        annotate("text", x = 0, y = bar2_ymax + 0.08,
+                 label = paste0("Remaining ", sprintf("%.1f%%", cb_other_pct), " of assembly:"),
+                 size = base_font_pt / .pt, family = base_family, fontface = "italic",
+                 color = "grey30", hjust = 0) } +
+    { if (nrow(cb_bar2) > 0)
+        ggiraph::geom_rect_interactive(
+          data = cb_bar2,
+          aes(xmin = xmin2, xmax = xmax2, ymin = bar2_ymin, ymax = bar2_ymax,
+              fill = classification, tooltip = tooltip),
+          color = NA) } +
+    { if (nrow(cb_bar2) > 0)
+        do.call(ggrepel::geom_text_repel, c(
+          list(data = cb_bar2,
+               mapping = aes(x = x_center2, y = bar2_ymin, label = label_text)),
+          cb_repel)) } +
+    scale_fill_manual(values = classification_colors, labels = clf_labels_short, drop = FALSE) +
+    scale_x_continuous(expand = c(0.01, 0.01), limits = c(0, 100)) +
+    scale_y_continuous(limits = c(cb_y_min, cb_y_max), expand = c(0, 0)) +
+    coord_cartesian(clip = "off") +
+    theme_void(base_family = base_family) +
+    theme(plot.title = element_text(hjust = 0.5, size = base_font_pt * 1.2, face = "bold"),
+          plot.subtitle = element_text(hjust = 0.5, size = base_font_pt, color = "grey20"),
+          legend.position = "none",
+          plot.margin = margin(t = 10, r = 15, b = 15, l = 15)) +
+    labs(title = "Contig classification", subtitle = cb_subtitle)
+}
 
-save_pdf(pdf_classbar, p_classbar, width = 7.2, height = 3.0)
+p_classbar <- classbar_plot(base_font_pt)
+# Bottom-bar labels in the 7.2-in PDF are scaled with its width, so they are
+# laid out as in the HTML plot; at full size they overlap there.
+save_pdf(pdf_classbar, classbar_plot(base_font_pt * 7.2 / html_plot_width_in),
+         width = 7.2, height = 3.0)
 ```
 
 ```{r classbar_widget}
-girafe_styled(p_classbar, width_svg = 10, height_svg = 4.2)
+girafe_styled(p_classbar, height_svg = 4.2)
 ```
 
 ```{r classification_table}
@@ -577,6 +585,7 @@ cat('<div class="note-box">No contigs were assigned to reference chromosomes, so
 ```{r contiguity_summary, eval=has_contiguity, results='asis'}
 n_with_frag <- sum(ct$n_frag > 0, na.rm = TRUE)
 n_multi_copy <- sum(ct$n_copies > 1, na.rm = TRUE)
+n_chr_collapsed <- sum(ct$n_collapsed > 0, na.rm = TRUE)
 cat(sprintf(
   paste0('<p class="section-intro">Across <b>%d</b> reference chromosomes: ',
          '<b>%d</b> T2T &middot; %s<b>%d</b> single-contig &middot; <b>%d</b> split &middot; ',
@@ -585,14 +594,18 @@ cat(sprintf(
          'and a chromosome is <b>split</b> when any copy is in two or more pieces. ',
          '<b>%d</b> chromosome(s) are assembled in more than one copy (&times;N). ',
          '<b>%d</b> chromosome(s) carry additional fragment contigs (+Nf). ',
-         'Chromosome fragment sequence: <b>%.1f Mb</b> (%.1f%% of chromosomal bp).</p>'),
+         'Chromosome fragment sequence: <b>%.1f Mb</b> (%.1f%% of chromosomal bp).%s</p>'),
   n_ref_total,
   state_counts[["T2T"]],
   if (state_counts[["gapped"]] > 0)
     sprintf('<b>%d</b> T2T with scaffold gaps &middot; ', state_counts[["gapped"]]) else "",
   state_counts[["single"]], state_counts[["split"]],
   state_counts[["fragments_only"]], state_counts[["absent"]],
-  n_multi_copy, n_with_frag, frag_bp_mb, frag_pct))
+  n_multi_copy, n_with_frag, frag_bp_mb, frag_pct,
+  if (n_chr_collapsed > 0)
+    sprintf(paste0(' <b>%d</b> chromosome(s) have a collapsed copy (+Nc): at least half of the copy ',
+                   'is at 1.5&times; single-copy read depth or more, which means two or more copies assembled as one ',
+                   '(or amplified sequence).'), n_chr_collapsed) else ""))
 ```
 
 ```{r contiguity_scatter, eval=has_contiguity, fig.width=10, fig.height=5.5}
@@ -606,6 +619,7 @@ sc_tt <- sc %>% mutate(tooltip = paste0(
   "\nUnion coverage: ", sprintf("%.1f%%", coverage * 100),
   "\nContigs: ", n_contigs, "  (", n_anchor, " assigned / ", n_frag, " fragment)",
   ifelse(n_copies > 1, paste0("\nCopies: ", n_copies), ""),
+  ifelse(n_collapsed > 0, paste0("\nCollapsed copies: ", n_collapsed), ""),
   ifelse(both_telo, "\nBoth telomeres", "")))
 
 sg_pal <- if (has_subgenomes) col_dark else c("G" = oi[5], "NA" = oi[5])
@@ -626,6 +640,7 @@ p_ct_scatter <- ggplot(sc_tt, aes(x = coverage * 100, y = n_contigs)) +
                      labels = function(x) paste0(x, "%")) +
   scale_y_continuous(limits = c(0.5, max(2, y_top) + 0.5)) +
   theme_classic(base_family = base_family, base_size = base_font_pt) +
+  report_text_theme +
   axis_theme +
   theme(panel.grid.major = element_line(color = "grey92", linewidth = 0.3),
         legend.position = "right") +
@@ -635,7 +650,7 @@ p_ct_scatter <- ggplot(sc_tt, aes(x = coverage * 100, y = n_contigs)) +
     x = "Union coverage of reference chromosome", y = "Query contigs (fewer = more contiguous)")
 
 save_pdf(pdf_contiguity, p_ct_scatter, width = 7.2, height = 4.6)
-girafe_styled(p_ct_scatter, width_svg = 10, height_svg = 5.5)
+girafe_styled(p_ct_scatter, height_svg = 5.5)
 ```
 
 ```{r contiguity_statebar, eval=has_contiguity, fig.width=10, fig.height=7}
@@ -649,7 +664,8 @@ bar_df <- ct %>%
            n_contigs == 0 ~ "",
            TRUE ~ paste0(n_anchor,
                          ifelse(n_copies > 1, paste0(" (\u00d7", n_copies, ")"), ""),
-                         ifelse(n_frag > 0, paste0(" +", n_frag, "f"), ""))))
+                         ifelse(n_frag > 0, paste0(" +", n_frag, "f"), ""),
+                         ifelse(n_collapsed > 0, paste0(" +", n_collapsed, "c"), ""))))
 
 facet_var <- if (has_subgenomes) "subgenome_lab" else NULL
 
@@ -659,21 +675,23 @@ p_ct_bar <- ggplot(bar_df, aes(y = chrom_y)) +
   # the data unless the layer asks for one, leaving a label without a swatch.
   geom_col(aes(x = covered_mb, fill = state), width = 0.72, show.legend = TRUE) +
   geom_text(aes(x = ref_mb, label = lab), hjust = -0.25,
-            size = (base_font_pt - 2) / .pt, color = "grey30") +
+            size = base_font_pt / .pt, color = "grey30") +
   scale_fill_manual(values = chrom_state_colors, labels = chrom_state_labels,
                     drop = FALSE, name = "State") +
-  scale_x_continuous(expand = expansion(mult = c(0, 0.12))) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.2))) +
   { if (!is.null(facet_var)) facet_wrap(vars(.data[[facet_var]]), scales = "free_y", nrow = 1) } +
   theme_classic(base_family = base_family, base_size = base_font_pt) +
+  report_text_theme +
   axis_theme +
-  theme(axis.text.y = element_text(size = base_font_pt - 2),
+  theme(axis.text.y = element_text(size = base_font_pt),
         panel.grid.major.x = element_line(color = "grey92", linewidth = 0.3),
         legend.position = "bottom") +
   labs(title = paste0("Per-chromosome assembly state (", params$plot_suffix, ")"),
-       subtitle = "Bar = reference length; fill = union coverage; number = assigned contigs (\u00d7N = copies, +Nf = fragment contigs)",
+       subtitle = paste0("Bar = reference length; fill = union coverage; number = assigned contigs ",
+                         "(\u00d7N = copies, +Nf = fragment contigs, +Nc = collapsed copies)"),
        x = "Length (Mb)", y = NULL)
 
-girafe_styled(p_ct_bar, width_svg = 10, height_svg = 7)
+girafe_styled(p_ct_bar, height_svg = 7)
 ```
 
 ```{r contiguity_table, eval=has_contiguity}
@@ -686,6 +704,7 @@ tbl_df <- ct %>%
     `Assigned` = n_anchor,
     `Fragment` = n_frag,
     Copies = n_copies,
+    Collapsed = n_collapsed,
     Coverage = coverage,
     Telomeres = ifelse(both_telo, "both", ""),
     Gaps = n_gaps,
@@ -706,12 +725,16 @@ tbl_df %>%
     locations = cells_body(columns = State),
     fn = function(x) chrom_state_labels[x]
   ) %>%
-  cols_align(align = "right", columns = c(`Ref (Mb)`, Contigs, Assigned, Fragment, Copies, Coverage, Gaps)) %>%
+  cols_align(align = "right", columns = c(`Ref (Mb)`, Contigs, Assigned, Fragment, Copies,
+                                          Collapsed, Coverage, Gaps)) %>%
   { if (any(tbl_df$Gaps > 0)) . else cols_hide(., Gaps) } %>%
+  { if (any(tbl_df$Collapsed > 0)) . else cols_hide(., Collapsed) } %>%
   tab_spanner(label = "Query contigs", columns = c(Contigs, Assigned, Fragment))
 ```
 
 `r if (has_compleasm) "## BUSCO Completeness" else ""`
+
+`r if (has_compleasm) paste0('<p class="section-intro"><b>Chromosome-length</b>: ', if (is.finite(chr_like_minlen)) paste0('contigs at least ', fmt_length(chr_like_minlen), ' long') else 'contigs of chromosome length', ' (<code>&#45;&#45;chr-like-minlen</code>), with or without a reference assignment (<code>chrom_assigned</code>, <code>chrom_unassigned</code>). <b>Other</b>: every other contig, including chromosome fragments, copies, unplaced contigs and organelles. BUSCOs found in both count in each set.</p>') else ""`
 
 ```{r compleasm_table_overview, eval=has_compleasm, results='asis'}
 busco_colors <- c(
@@ -725,7 +748,7 @@ busco_colors <- c(
 rows <- list()
 if (!is.null(compleasm_chrs)) {
   rows[[length(rows) + 1]] <- tibble(
-    Dataset = "Chromosomes",
+    Dataset = "Chromosome-length",
     S = compleasm_chrs$`Single-copy`, D = compleasm_chrs$Duplicated,
     Frag = compleasm_chrs$Fragmented, Inter = compleasm_chrs$Interspersed,
     M = compleasm_chrs$Missing,
@@ -734,11 +757,20 @@ if (!is.null(compleasm_chrs)) {
 }
 if (!is.null(compleasm_non)) {
   rows[[length(rows) + 1]] <- tibble(
-    Dataset = "Non-chromosomes",
+    Dataset = "Other",
     S = compleasm_non$`Single-copy`, D = compleasm_non$Duplicated,
     Frag = compleasm_non$Fragmented, Inter = compleasm_non$Interspersed,
     M = compleasm_non$Missing,
     N = compleasm_non$n_total
+  )
+}
+if (!is.null(compleasm_ref) && !is.na(compleasm_ref$chrs_S)) {
+  rows[[length(rows) + 1]] <- tibble(
+    Dataset = sprintf("Reference chromosomes (%s)", compleasm_ref$reference),
+    S = compleasm_ref$chrs_S, D = compleasm_ref$chrs_D,
+    Frag = compleasm_ref$chrs_F, Inter = compleasm_ref$chrs_I,
+    M = compleasm_ref$chrs_M,
+    N = compleasm_ref$chrs_N
   )
 }
 busco_df <- bind_rows(rows)
@@ -782,6 +814,10 @@ busco_df %>%
   ) %>%
   cols_width(bar ~ px(240)) %>%
   cols_align(align = "center", columns = c(S, D, Frag, Inter, M, N)) %>%
+  tab_style(
+    style = cell_text(style = "italic"),
+    locations = cells_body(rows = startsWith(Dataset, "Reference "))
+  ) %>%
   tab_header(
     title = md("**BUSCO Completeness**"),
     subtitle = md(sprintf("Lineage: **%s** | %d total BUSCOs",
@@ -1224,7 +1260,7 @@ p_comp <- ggplot() +
         color = "red", linewidth = 0.2),
       ggiraph::geom_text_interactive(data = bracket_labels,
         aes(x = x, y = y, label = label, tooltip = tooltip, data_id = scaffold),
-        color = "red", size = (base_font_pt + 2) / .pt * 0.5, family = base_family, hjust = 1)
+        color = "red", size = base_font_pt / .pt, family = base_family, hjust = 1)
     ) } +
   # Rearrangement labels
   { if (nrow(rearr_labels) > 0)
@@ -1232,7 +1268,7 @@ p_comp <- ggplot() +
         ggrepel::geom_text_repel(
           data = rearr_labels %>% filter(label_color == col),
           aes(x = label_x, y = y_plot, label = rearr_label),
-          color = col, size = (base_font_pt + 2) / .pt * 0.5, family = base_family,
+          color = col, size = base_font_pt / .pt, family = base_family,
           direction = "x", xlim = c(rearr_label_xmin, NA),
           box.padding = 0.3, point.padding = 0.5,
           segment.color = col, segment.size = 0.2,
@@ -1246,6 +1282,7 @@ p_comp <- ggplot() +
                      labels = str_replace(as.character(y_tbl$chrom_id), "^[Cc]hr", ""),
                      expand = expansion(mult = c(0.01, 0.01))) +
   theme_classic(base_family = base_family, base_size = base_font_pt) +
+  report_text_theme +
   axis_theme +
   theme(axis.ticks = element_blank(),
         plot.title = element_text(hjust = 0.5, size = base_font_pt, family = base_family),
@@ -1320,6 +1357,7 @@ if (has_subgenomes) {
     scale_color_manual(values = col_dark, drop = FALSE) +
     coord_fixed(ratio = 1, xlim = radar_xlim, ylim = radar_ylim, clip = "off") +
     theme_classic(base_family = base_family, base_size = base_font_pt) +
+    report_text_theme +
     theme(axis.title.x = element_text(hjust = 0.5, size = base_font_pt, family = base_family,
                                        margin = margin(t = -2)),
           axis.title.y = element_blank(), axis.text = element_blank(),
@@ -1360,6 +1398,7 @@ if (has_subgenomes) {
     scale_color_manual(values = col_dark, drop = FALSE) +
     scale_y_continuous(limits = c(id_lo, 1), breaks = id_breaks) +
     theme_classic(base_family = base_family, base_size = base_font_pt) +
+    report_text_theme +
     axis_theme + theme(axis.ticks = element_blank(), panel.grid = element_blank(),
                        plot.margin = margin(5.5, 5.5, 5.5, 5.5)) +
     labs(x = "Assigned subgenome", y = "Alignment identity")
@@ -1372,6 +1411,7 @@ if (has_subgenomes) {
     stat_summary(fun = median, geom = "point", shape = 95, size = 7, color = "grey15", show.legend = FALSE) +
     scale_y_continuous(limits = c(id_lo, 1), breaks = id_breaks) +
     theme_classic(base_family = base_family, base_size = base_font_pt) +
+    report_text_theme +
     axis_theme + theme(axis.ticks = element_blank(), panel.grid = element_blank(),
                        plot.margin = margin(5.5, 5.5, 5.5, 5.5)) +
     labs(x = NULL, y = "Alignment identity")
@@ -1400,7 +1440,7 @@ save_pdf(pdf_chrom_overview, full_plot_chrom, width = 7.2, height = fig_height_i
 
 ```{r chrom_overview_widget, eval=has_chrom_assigned && has_segments}
 g_chrom <- ggiraph::girafe(ggobj = full_plot_chrom,
-                           width_svg = 7.2,
+                           width_svg = html_plot_width_in,
                            height_svg = fig_height_in)
 ggiraph::girafe_options(g_chrom,
   ggiraph::opts_sizing(rescale = TRUE, width = 1),
@@ -1703,7 +1743,7 @@ cat('\n</div>\n')
 # 5. Read Depth Analysis {.tabset}
 
 ```{r depth_placeholder, eval=!has_depth, results='asis'}
-cat('<div class="note-box">Read depth data is not available. Provide sequencing reads with <code>--reads</code> to enable depth analysis.</div>')
+cat('<div class="note-box">Read depth data is not available. Provide sequencing reads with <code>&#45;&#45;reads</code> to enable depth analysis.</div>')
 ```
 
 ```{r depth_build, include=FALSE, eval=has_depth}
@@ -1713,38 +1753,45 @@ cat('<div class="note-box">Read depth data is not available. Provide sequencing 
 
 # Extended classification colors for depth (includes chrC/chrM splits)
 depth_classification_order <- c(
-  "chrom_assigned", "chrom_fragment", "chrom_debris", "chrom_unassigned",
-  "chrC", "chrC_debris", "chrM", "chrM_debris",
-  "organelle_complete", "organelle_partial", "organelle_debris",
-  "rDNA", "cobiont", "circular_element", "debris", "unclassified"
+  "chrom_assigned", "chrom_fragment", "haplotypic_duplication", "false_duplication",
+  "extra_copy", "redundant", "chrom_unassigned",
+  "chrC", "chrC_fragment", "chrM", "chrM_fragment",
+  "organelle_complete", "organelle_partial", "organelle_fragment",
+  "rDNA", "cobiont", "circular_element", "unplaced"
 )
 depth_classification_colors <- c(
   "chrom_assigned"     = oi[5],
   "chrom_fragment"     = lighten(oi[5], amount = 0.25),
-  "chrom_debris"       = lighten(oi[5], amount = 0.5),
+  "haplotypic_duplication" = classification_colors[["haplotypic_duplication"]],
+  "false_duplication"  = classification_colors[["false_duplication"]],
+  "extra_copy"         = classification_colors[["extra_copy"]],
+  "redundant"          = classification_colors[["redundant"]],
   "chrom_unassigned"   = oi[2],
   "chrC"               = oi[3],
-  "chrC_debris"        = lighten(oi[3], amount = 0.5),
+  "chrC_fragment"      = lighten(oi[3], amount = 0.5),
   "chrM"               = oi[6],
-  "chrM_debris"        = lighten(oi[6], amount = 0.5),
+  "chrM_fragment"      = lighten(oi[6], amount = 0.5),
   "organelle_complete" = oi[3],
   "organelle_partial"  = lighten(oi[3], amount = 0.4),
-  "organelle_debris"   = oi[4],
+  "organelle_fragment" = oi[4],
   "rDNA"               = oi[1],
   "cobiont"        = oi[7],
   "circular_element"   = "#8856a7",
-  "debris"             = oi[9],
-  "unclassified"       = oi[8]
+  "unplaced"           = oi[8]
 )
 
+# Plots use each contig's median window depth: a mean is pulled up by collapsed
+# repeats (an rDNA array, a plastid insertion that takes every plastome read
+# when the assembly has no plastome contig) and so favors assemblies that
+# leave those sequences out.
 df_depth <- summary_df %>%
-  filter(!is.na(depth_mean)) %>%
+  filter(!is.na(depth_median)) %>%
   mutate(
     display_class = case_when(
       contig == "chrC" ~ "chrC",
       contig == "chrM" ~ "chrM",
-      classification == "organelle_debris" & assigned_ref_id == "chrC" ~ "chrC_debris",
-      classification == "organelle_debris" & assigned_ref_id == "chrM" ~ "chrM_debris",
+      classification == "organelle_fragment" & assigned_ref_id == "chrC" ~ "chrC_fragment",
+      classification == "organelle_fragment" & assigned_ref_id == "chrM" ~ "chrM_fragment",
       TRUE ~ classification
     ),
     display_class = factor(display_class, levels = rev(depth_classification_order)),
@@ -1758,14 +1805,14 @@ df_depth_tt <- df_depth %>%
   mutate(tooltip = paste0(
     "Contig: ", contig, "\nClassification: ", display_class,
     "\nLength: ", sprintf("%.2f", length_mb), " Mbp",
-    "\nMean depth: ", sprintf("%.1f", depth_mean), "x",
     "\nMedian depth: ", sprintf("%.1f", depth_median), "x",
+    "\nMean depth: ", sprintf("%.1f", depth_mean), "x",
     if ("depth_ratio" %in% names(.)) paste0("\nRelative depth: ",
        ifelse(is.na(depth_ratio), "NA", sprintf("%.2fx", depth_ratio))) else "",
     "\nBreadth 1x: ", sprintf("%.1f%%", depth_breadth_1x * 100),
     "\nBreadth 10x: ", sprintf("%.1f%%", depth_breadth_10x * 100)))
 
-p_class_depth <- ggplot(df_depth_tt, aes(x = depth_mean, y = display_class, fill = display_class)) +
+p_class_depth <- ggplot(df_depth_tt, aes(x = depth_median, y = display_class, fill = display_class)) +
   geom_violin(alpha = 0.5, scale = "width", width = 0.7) +
   geom_boxplot(alpha = 0.7, outlier.shape = NA, width = 0.3) +
   ggiraph::geom_point_interactive(
@@ -1775,12 +1822,13 @@ p_class_depth <- ggplot(df_depth_tt, aes(x = depth_mean, y = display_class, fill
   scale_color_manual(values = depth_classification_colors, drop = FALSE) +
   scale_y_discrete(labels = function(x) str_replace_all(x, "_", " ")) +
   theme_classic(base_family = base_family, base_size = base_font_pt) +
+  report_text_theme +
   axis_theme +
   theme(plot.title = element_text(hjust = 0.5, size = base_font_pt, family = base_family),
-        axis.text.y = element_text(size = base_font_pt - 1),
+        axis.text.y = element_text(size = base_font_pt),
         panel.grid.major.x = element_line(color = "grey90", linewidth = 0.3)) +
   labs(title = paste0("Read depth by classification (", params$plot_suffix, ")"),
-       x = "Mean read depth", y = NULL)
+       x = "Median read depth", y = NULL)
 
 # Chromosome depth bars
 df_chrom_depth <- df_depth %>%
@@ -1804,9 +1852,10 @@ if (nrow(df_chrom_depth) > 0) {
       coalesce(if (has_subgenomes) lone_sg_group(assigned_ref_id) else NA_character_, "NA")),
       tooltip = paste0("Contig: ", contig, "\nChromosome: ", chrom_label,
         "\nLength: ", sprintf("%.2f", length_mb), " Mbp",
+        "\nMedian depth: ", sprintf("%.1f", depth_median), "x",
         "\nMean depth: ", sprintf("%.1f", depth_mean), "x"))
 
-  p_chrom_depth <- ggplot(df_chrom_depth, aes(x = depth_mean, y = plot_order)) +
+  p_chrom_depth <- ggplot(df_chrom_depth, aes(x = depth_median, y = plot_order)) +
     ggiraph::geom_col_interactive(
       aes(fill = fill_category, tooltip = tooltip),
       width = 0.8, alpha = 0.85, orientation = "y") +
@@ -1816,12 +1865,13 @@ if (nrow(df_chrom_depth) > 0) {
                     labels = str_replace(chrom_breaks$chrom_label, "^chr", ""),
                     expand = expansion(mult = c(0.01, 0.01))) +
     theme_classic(base_family = base_family, base_size = base_font_pt) +
+    report_text_theme +
     axis_theme +
     theme(plot.title = element_text(hjust = 0.5, size = base_font_pt, family = base_family),
-          axis.text.y = element_text(size = base_font_pt - 1),
+          axis.text.y = element_text(size = base_font_pt),
           panel.grid.major.x = element_line(color = "grey90", linewidth = 0.3),
           legend.position = "top") +
-    labs(title = "Chromosome contig depth", x = "Mean depth", y = "Chromosome")
+    labs(title = "Chromosome contig depth", x = "Median depth", y = "Chromosome")
   p_chrom_depth <- apply_legend_theme(p_chrom_depth, text_pt = 6, key_pt = 6, tight = TRUE) +
     theme(legend.margin = margin(1, 1, 1, 1))
 } else {
@@ -1845,9 +1895,10 @@ p_breadth <- ggplot(df_breadth, aes(x = breadth, y = display_class, fill = metri
   scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2), labels = scales::percent) +
   scale_y_discrete(labels = function(x) str_replace_all(x, "_", " ")) +
   theme_classic(base_family = base_family, base_size = base_font_pt) +
+  report_text_theme +
   axis_theme +
   theme(plot.title = element_text(hjust = 0.5, size = base_font_pt, family = base_family),
-        axis.text.y = element_text(size = base_font_pt - 1),
+        axis.text.y = element_text(size = base_font_pt),
         panel.grid.major.x = element_line(color = "grey90", linewidth = 0.3),
         legend.position = "top") +
   labs(title = "Coverage breadth by classification", x = "Fraction of bases covered", y = NULL)
@@ -1860,7 +1911,7 @@ save_pdf(pdf_depth, full_plot_depth, width = 7.2, height = 5)
 ```
 
 ```{r depth_widget, eval=has_depth}
-girafe_styled(full_plot_depth, width_svg = 10, height_svg = 6.9)
+girafe_styled(full_plot_depth, height_svg = 6.9)
 ```
 
 ```{r depth_tab_heading, eval=has_depth, results='asis'}
@@ -1868,14 +1919,15 @@ cat('\n## Depth Summary by Category\n')
 ```
 
 ```{r depth_table, eval=has_depth}
+# Ordered by, and CV from, contig median depths, as in the plots above.
 depth_by_cat <- summary_df %>%
-  filter(!is.na(depth_mean)) %>%
+  filter(!is.na(depth_median)) %>%
   group_by(classification) %>%
   summarise(
     n = n(), mean_depth = mean(depth_mean, na.rm = TRUE),
     median_depth = median(depth_median, na.rm = TRUE),
-    depth_cv = if (mean(depth_mean, na.rm = TRUE) > 0)
-                 sd(depth_mean, na.rm = TRUE) / mean(depth_mean, na.rm = TRUE)
+    depth_cv = if (mean(depth_median, na.rm = TRUE) > 0)
+                 sd(depth_median, na.rm = TRUE) / mean(depth_median, na.rm = TRUE)
                else NA_real_,
     breadth_1x = if ("depth_breadth_1x" %in% names(.)) mean(depth_breadth_1x, na.rm = TRUE) * 100 else NA_real_,
     breadth_10x = if ("depth_breadth_10x" %in% names(.)) mean(depth_breadth_10x, na.rm = TRUE) * 100 else NA_real_,
@@ -1888,7 +1940,7 @@ depth_by_cat <- summary_df %>%
              ';border-radius:2px;margin-right:4px;"></span>')
     }, classification),
     label = paste0(color_swatch, classification_labels[classification])
-  ) %>% arrange(desc(mean_depth))
+  ) %>% arrange(desc(median_depth))
 
 sel <- c("label", "n", "mean_depth", "median_depth", "depth_cv")
 labels <- list(label = "Category", n = "Contigs", mean_depth = "Mean Depth",
@@ -1909,18 +1961,29 @@ depth_by_cat %>% select(all_of(sel)) %>% gt() %>% cols_label(.list = labels) %>%
 
 ```{r amplification_heading, eval=has_amp, results='asis'}
 cat('\n## Copy number / amplification\n')
-cat('<p class="section-intro"><b>Relative depth</b> is each contig\'s median read depth over the chromosomal baseline (median depth of chromosome-scale assigned chromosomes). ~1&times; is single-copy; values well above 1&times; indicate extra physical copies not represented in the assembly &mdash; amplification. This is the signal that separates an <b>amplified circular element</b> (an active eccDNA candidate) from an inert single-copy circle, and it flags collapsed tandem duplications. Contigs at &ge;1.5&times;, plus every circular element, are shown below.</p>')
+cat('<p class="section-intro"><b>Relative depth</b> is each contig\'s median read depth over single-copy depth (the lowest group of chromosome-scale assigned chromosome depths, so chromosomes assembled once set it even where other copies collapsed). ~1&times; is single-copy; values well above 1&times; indicate extra physical copies not represented in the assembly: amplification, or copies assembled as one. This is the signal that separates an <b>amplified circular element</b> (an active eccDNA candidate) from an inert single-copy circle, and it flags collapsed tandem duplications and collapsed chromosome copies (near 2&times;). Contigs at &ge;1.5&times; and circular elements are shown below (the 30 highest of each).</p>')
 ```
 
 ```{r amplification_plot, eval=has_amp, fig.width=10, fig.height=5}
 amp_df <- summary_df %>%
   filter(!is.na(depth_ratio)) %>%
-  mutate(is_circ = ("classification" %in% names(.) & classification == "circular_element") |
-                   ("is_circular" %in% names(.) & is_circular == "yes")) %>%
+  # is_circular is blank (NA) where circularity is unknown
+  mutate(is_circ = coalesce(("classification" %in% names(.) & classification == "circular_element") |
+                            ("is_circular" %in% names(.) & is_circular == "yes"), FALSE)) %>%
   filter(depth_ratio >= 1.5 | is_circ) %>%
   mutate(length_mb = as.numeric(length) / 1e6) %>%
-  arrange(desc(depth_ratio)) %>%
-  slice_head(n = 30)
+  arrange(desc(depth_ratio))
+# The 30 highest circular elements and the 30 highest other contigs, kept
+# apart: collapsed chromosome contigs (~2x) would otherwise push single-copy
+# circles out.
+amp_n_circ <- sum(amp_df$is_circ)
+amp_n_other <- sum(!amp_df$is_circ)
+amp_df <- bind_rows(amp_df %>% filter(is_circ) %>% slice_head(n = 30),
+                    amp_df %>% filter(!is_circ) %>% slice_head(n = 30)) %>%
+  arrange(desc(depth_ratio))
+amp_omitted <- c(
+  if (amp_n_circ > 30) sprintf("%d of %d circular elements", 30, amp_n_circ),
+  if (amp_n_other > 30) sprintf("%d of %d other contigs", 30, amp_n_other))
 
 if (nrow(amp_df) == 0) {
   cat('<div class="note-box">No contigs are amplified (all near 1&times;) and no circular elements were detected.</div>')
@@ -1950,22 +2013,25 @@ if (nrow(amp_df) == 0) {
     scale_size_area(max_size = 6, name = "Length (Mb)") +
     scale_x_continuous(expand = expansion(mult = c(0, 0.08))) +
     theme_classic(base_family = base_family, base_size = base_font_pt) +
+    report_text_theme +
     axis_theme +
-    theme(axis.text.y = element_text(size = base_font_pt - 2),
+    theme(axis.text.y = element_text(size = base_font_pt),
           panel.grid.major.x = element_line(color = "grey92", linewidth = 0.3),
           legend.position = "right") +
     labs(title = paste0("Contig relative depth (copy-number signal, ", params$plot_suffix, ")"),
-         subtitle = "Dashed line = single-copy (1x); shaded band = amplified (>=2x)",
-         x = "Relative depth (x chromosomal baseline)", y = NULL)
+         subtitle = paste0("Dashed line = single-copy (1x); shaded band = amplified (>=2x)",
+                           if (length(amp_omitted))
+                             paste0("; highest shown: ", paste(amp_omitted, collapse = ", ")) else ""),
+         x = "Relative depth (x single-copy depth)", y = NULL)
   save_pdf(paste0(params$out_prefix, ".amplification.pdf"), p_amp,
            width = 7.2, height = max(2.2, nrow(amp_df) * 0.22 + 1.2))
-  girafe_styled(p_amp, width_svg = 10, height_svg = max(2.6, nrow(amp_df) * 0.3 + 1.4))
+  girafe_styled(p_amp, height_svg = max(2.6, nrow(amp_df) * 0.3 + 1.4))
 }
 ```
 
 ```{r organelle_rdna_data}
 org_df <- summary_df %>%
-  filter(classification %in% c("organelle_complete", "organelle_partial", "organelle_debris"))
+  filter(classification %in% c("organelle_complete", "organelle_partial", "organelle_fragment"))
 rdna_df <- summary_df %>% filter(classification == "rDNA")
 has_organelles <- nrow(org_df) > 0
 has_rdna <- nrow(rdna_df) > 0
@@ -2148,7 +2214,7 @@ org_show <- org_df %>%
 
 org_complete <- org_show %>% filter(classification == "organelle_complete")
 org_partial  <- org_show %>% filter(classification == "organelle_partial") %>% arrange(type, contig)
-org_debris   <- org_show %>% filter(classification == "organelle_debris")
+org_debris   <- org_show %>% filter(classification == "organelle_fragment")
 if (has_depth) {
   org_debris <- org_debris %>% arrange(desc(depth_val))
 }
@@ -2220,8 +2286,8 @@ gt_tbl <- debris_summary %>%
   gt_plt_dist(length_dist, type = "boxplot", line_color = "steelblue",
               fill_color = "lightsteelblue") %>%
   cols_move(columns = length_text, after = length_dist) %>%
-  tab_header(title = md("**Organelle Debris**"),
-             subtitle = md(paste0(nrow(org_debris), " debris contigs summarized by type"))) %>%
+  tab_header(title = md("**Organelle Fragments**"),
+             subtitle = md(paste0(nrow(org_debris), " fragment contigs summarized by type"))) %>%
   gt_theme()
 
 if (has_depth) {
@@ -2376,39 +2442,48 @@ if (nrow(ct_df) > 0) {
 ```
 
 ```{r no_cobiont_placeholder, eval=!has_cobionts, results='asis'}
-cat('<div class="note-box">No cobiont sequences were detected. If cobiont screening was not performed, provide a Centrifuger index with <code>--centrifuger-idx</code>.</div>')
+cat('<div class="note-box">No cobiont sequences were detected. If cobiont screening was not performed, provide a Centrifuger index with <code>&#45;&#45;centrifuger-idx</code>.</div>')
 ```
 
-# 9. Unclassified & Debris
+# 9. Copies & Unplaced Contigs
 
-```{r debris_table}
-debris_df <- summary_df %>%
-  filter(classification %in% c("unclassified", "debris", "chrom_debris",
-                                "chrom_unassigned")) %>%
+```{r copies_table}
+require_columns(summary_df, c("insdc_role", "redundancy_target", "redundancy_identity",
+                              "depth_ratio", "target_depth_ratio", "copy_verdict"),
+                "copies table")
+copy_classes <- c("haplotypic_duplication", "false_duplication", "extra_copy",
+                  "redundant", "chrom_unassigned", "unplaced")
+copies_df <- summary_df %>%
+  filter(classification %in% copy_classes) %>%
   mutate(
     length_mb = length / 1e6,
-    best_ref = if ("assigned_ref_id" %in% names(.)) assigned_ref_id else NA_character_,
-    aligned_bp = if ("best_ref_union_bp" %in% names(.)) best_ref_union_bp else NA_integer_,
-    reason = case_when(
-      classification == "chrom_unassigned" ~ "Below synteny gates",
-      classification == "chrom_debris" ~ "Duplicate of assembled chromosome",
-      TRUE ~ classification
-    )
-  ) %>% arrange(desc(length_mb))
+    class_label = unname(classification_labels[classification]),
+    identity = suppressWarnings(as.numeric(redundancy_identity)),
+    contig_depth = suppressWarnings(as.numeric(depth_ratio)),
+    region_depth = suppressWarnings(as.numeric(target_depth_ratio)),
+    copy_of = ifelse(is.na(redundancy_target) | redundancy_target == "", NA_character_,
+                     paste0(redundancy_target, ":", redundancy_region))
+  ) %>%
+  arrange(factor(classification, levels = copy_classes), desc(length_mb))
 
-if (nrow(debris_df) > 0) {
-  debris_df %>% head(50) %>%
-    select(contig, original_name, length_mb, classification, best_ref, aligned_bp, reason) %>%
+if (nrow(copies_df) > 0) {
+  copies_df %>% head(50) %>%
+    select(contig, length_mb, class_label, insdc_role, copy_of, identity,
+           contig_depth, region_depth, copy_verdict) %>%
     gt() %>%
-    cols_label(contig = "Contig", original_name = "Original Name", length_mb = "Length (Mb)", classification = "Category",
-               best_ref = "Best Ref Hit", aligned_bp = "Aligned Bp", reason = "Reason") %>%
-    fmt_number(columns = length_mb, decimals = 2) %>%
-    fmt_number(columns = any_of("aligned_bp"), decimals = 0) %>%
+    cols_label(contig = "Contig", length_mb = "Length (Mb)", class_label = "Class",
+               insdc_role = "INSDC role", copy_of = "Copy of", identity = "Identity",
+               contig_depth = "Depth", region_depth = "Region depth",
+               copy_verdict = "Reads at differences") %>%
+    fmt_number(columns = length_mb, decimals = 3) %>%
+    fmt_number(columns = identity, decimals = 4) %>%
+    fmt_number(columns = c(contig_depth, region_depth), decimals = 2) %>%
     sub_missing(missing_text = "\u2014") %>%
-    tab_header(title = md("**Unclassified & Debris**"),
-               subtitle = md(paste0("Showing up to 50 of ", nrow(debris_df), " contigs"))) %>%
+    tab_header(title = md("**Copies & Unplaced Contigs**"),
+               subtitle = md(paste0("Showing up to 50 of ", nrow(copies_df),
+                                    " contigs; depths relative to single-copy depth"))) %>%
     gt_theme()
 } else {
-  htmltools::HTML('<div class="note-box">No unclassified or debris contigs.</div>')
+  htmltools::HTML('<div class="note-box">No copies or unplaced contigs.</div>')
 }
 ```

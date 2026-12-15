@@ -347,7 +347,97 @@ class TestBuildAssemblyResult:
             synteny_mode="protein",
         )
         assert r.weighted_identity is None
+        assert r.ref_coverage_identity is None
         assert r.mean_identity == pytest.approx(0.99)
+
+    def test_ref_coverage_identity_counts_missing_chromosomes(self, tmp_path):
+        """An assembly with one well-aligned chromosome-length contig must rank
+        below one that covers every chromosome, although its weighted_identity
+        (which sees only its own chrom_assigned contigs) is higher."""
+        refs = {f"chr{i}": 100_000_000 for i in range(1, 5)}
+        sparse = _make_assembly_result(
+            name="sparse", tmp_path=tmp_path, ref_lengths_norm=refs,
+            classifications=[_make_classification(
+                "ctg1", "chrom_assigned", 100_000_000, "chr1",
+                ref_coverage=0.9, seq_identity=0.99)])
+        full = _make_assembly_result(
+            name="full", tmp_path=tmp_path, ref_lengths_norm=refs,
+            classifications=[_make_classification(
+                f"ctg{i}", "chrom_assigned", 100_000_000, f"chr{i}",
+                ref_coverage=0.6, seq_identity=0.98) for i in range(1, 5)])
+        # 0.9 * 0.99 * 100 Mb / 400 Mb; chr2-chr4 count 0
+        assert sparse.ref_coverage_identity == pytest.approx(0.22275)
+        assert full.ref_coverage_identity == pytest.approx(0.588)
+        assert full.ref_coverage_identity > sparse.ref_coverage_identity
+        assert sparse.weighted_identity > full.weighted_identity
+
+    def test_ref_coverage_identity_takes_best_copy(self, tmp_path):
+        """Copies of a chromosome overlap on the reference, so a second copy
+        adds nothing; pieces of one copy tile it and add up (capped at 1).
+        Organelles are not chromosomes."""
+        def asm(name, specs):
+            clfs = []
+            for i, (copy, cov, ident) in enumerate(specs):
+                c = _make_classification(f"{name}{i}", "chrom_assigned",
+                                         50_000_000, "chr1",
+                                         ref_coverage=cov, seq_identity=ident)
+                c.ref_copy = copy
+                clfs.append(c)
+            return _make_assembly_result(
+                name=name, tmp_path=tmp_path, classifications=clfs,
+                ref_lengths_norm={"chr1": 100_000_000, "chrC": 150_000})
+
+        single = asm("single", [(1, 0.55, 0.99)])
+        dup = asm("dup", [(1, 0.55, 0.99), (2, 0.55, 0.99)])
+        assert dup.ref_coverage_identity == pytest.approx(0.5445)
+        assert dup.ref_coverage_identity == pytest.approx(single.ref_coverage_identity)
+        # better copy wins: 0.8 x 0.97 over 0.55 x 0.99
+        assert asm("two", [(1, 0.55, 0.99), (2, 0.8, 0.97)]
+                   ).ref_coverage_identity == pytest.approx(0.776)
+        # pieces of one copy: min(1, 0.6 + 0.5) x (0.6*0.99 + 0.5*0.97) / 1.1
+        assert asm("pieces", [(1, 0.6, 0.99), (1, 0.5, 0.97)]
+                   ).ref_coverage_identity == pytest.approx(1.079 / 1.1)
+
+    def test_ref_coverage_identity_skips_absent_sex_chromosome(self, tmp_path):
+        """A sex chromosome the assembly has no contig on leaves the
+        denominator (an assembly of the other sex cannot hold it); a missing
+        autosome still counts 0."""
+        refs = {"chr1": 100_000_000, "chr2": 100_000_000,
+                "chrX": 100_000_000, "chrY": 50_000_000}
+        r = _make_assembly_result(
+            tmp_path=tmp_path, ref_lengths_norm=refs,
+            classifications=[
+                _make_classification("a", "chrom_assigned", 100_000_000, "chr1",
+                                     ref_coverage=0.9, seq_identity=0.99),
+                _make_classification("x", "chrom_assigned", 100_000_000, "chrX",
+                                     ref_coverage=0.9, seq_identity=0.99),
+            ])
+        # chr1 + chrX scored, chr2 counts 0, chrY left out: 2 x 0.891 / 3
+        assert r.ref_coverage_identity == pytest.approx(0.594)
+
+    def test_ref_coverage_identity_counts_sex_chromosomes_when_none_held(self, tmp_path):
+        """Without any sex chromosome the exception does not apply: a missing
+        chrX counts 0, so an assembly lacking it cannot outrank one with a
+        partial chrX."""
+        refs = {"chr1": 100_000_000, "chrX": 100_000_000, "chrY": 50_000_000}
+        no_x = _make_assembly_result(
+            name="no_x", tmp_path=tmp_path, ref_lengths_norm=refs,
+            classifications=[_make_classification(
+                "a", "chrom_assigned", 100_000_000, "chr1",
+                ref_coverage=0.9, seq_identity=1.0)])
+        part_x = _make_assembly_result(
+            name="part_x", tmp_path=tmp_path, ref_lengths_norm=refs,
+            classifications=[
+                _make_classification("a", "chrom_assigned", 100_000_000, "chr1",
+                                     ref_coverage=0.9, seq_identity=1.0),
+                _make_classification("x", "chrom_assigned", 100_000_000, "chrX",
+                                     ref_coverage=0.5, seq_identity=1.0),
+            ])
+        # no_x: 0.9 x 100 / 250 (chrX and chrY count 0)
+        assert no_x.ref_coverage_identity == pytest.approx(0.36)
+        # part_x: (0.9 + 0.5) x 100 / 200 (chrY left out)
+        assert part_x.ref_coverage_identity == pytest.approx(0.7)
+        assert part_x.ref_coverage_identity > no_x.ref_coverage_identity
 
     def test_no_chrom_assigned(self, tmp_path):
         """Assembly with no chrom_assigned contigs."""
@@ -502,6 +592,7 @@ class TestWriteComparisonSummaryTsv:
         assert header[0] == "assembly"
         assert "n50" in header
         assert "mean_identity" in header
+        assert "ref_coverage_identity" in header
         assert len(lines) == 2  # header + 1 data row
 
     def test_multiple_assemblies(self, tmp_path):
@@ -570,6 +661,26 @@ class TestWriteChromosomeCompletenessTsv:
         assert len(chr2_rows) == 1
         assert chr2_rows[0]["n_contigs"] == "0"
         assert chr2_rows[0]["is_chromosome_scale"] == "no"
+
+    def test_n_collapsed_empty_when_not_assessed(self, tmp_path):
+        """n_collapsed is empty without window depths (collapsed_bp None),
+        as n_chr_collapsed is, and a count once assessed."""
+        ref_lengths = {"chr1": 30_000_000, "chr2": 25_000_000}
+
+        def rows(collapsed):
+            c = _make_classification("ctg1", "chrom_assigned", 30_000_000, "chr1")
+            c.collapsed_bp = collapsed
+            r = _make_assembly_result("asm1", [c], ref_lengths_norm=ref_lengths,
+                                      tmp_path=tmp_path)
+            out = tmp_path / "completeness.tsv"
+            write_chromosome_completeness_tsv(out, [r], ref_lengths)
+            lines = out.read_text().splitlines()  # strip() would drop an empty last field
+            header = lines[0].split("\t")
+            return {d["ref_id"]: d["n_collapsed"]
+                    for d in (dict(zip(header, l.split("\t"))) for l in lines[1:])}
+
+        assert rows(None) == {"chr1": "", "chr2": ""}
+        assert rows(20_000_000) == {"chr1": "1", "chr2": "0"}
 
     def test_split_and_multi_copy_states(self, tmp_path):
         """Tiling anchors make a split chromosome; overlapping ones add copies."""
@@ -841,7 +952,7 @@ def test_contig_summary_writes_organelle_layout(tmp_path):
 
 
 def test_cut_concatemer_bp_accounting(tmp_path):
-    """A cut unit counts as organelle_complete bp, the rest of its concatemer as debris."""
+    """A cut unit counts as organelle_complete bp, the rest of its concatemer as organelle fragment."""
     c = _make_classification("cat", "organelle_complete", 1_000_000)
     c.assigned_ref_id = "chrC"
     c.organelle_unit = (100, 140_100, False)
@@ -855,7 +966,7 @@ def test_cut_concatemer_bp_accounting(tmp_path):
         evidence_tsv=base / "ev.tsv", macro_blocks_tsv=base / "mb.tsv",
     )
     assert r.classification_bp["organelle_complete"] == 140_000
-    assert r.classification_bp["debris"] == 860_000
+    assert r.classification_bp["organelle_fragment"] == 860_000
 
 
 def test_contig_summary_writes_telomere_status_columns_last(tmp_path):
@@ -875,3 +986,176 @@ def test_contig_summary_writes_telomere_status_columns_last(tmp_path):
     assert header[-2:] == ["telomere_5p_status", "telomere_3p_status"]
     assert row[-2:] == ["present", "wrong_strand"]
     assert len(row) == len(header)
+
+
+# ---------------------------------------------------------------------------
+# Collapsed copies (collapsed_bp from read depth)
+# ---------------------------------------------------------------------------
+class TestCollapsedCopies:
+    def _clfs(self):
+        # chr1: one copy collapsed over 80% of its length; chr2: two copies,
+        # the second in two pieces of which only one is collapsed (40% of it).
+        a = _anchor("a", 1, True, True)
+        a.contig_len, a.collapsed_bp = 1_000_000, 800_000
+        b1 = _make_classification("b1", assigned_ref_id="chr2")
+        b1.ref_copy, b1.collapsed_bp = 1, 10_000
+        b2 = _make_classification("b2", assigned_ref_id="chr2")
+        b2.ref_copy, b2.collapsed_bp = 2, 800_000
+        b3 = _make_classification("b3", assigned_ref_id="chr2")
+        b3.ref_copy, b3.collapsed_bp = 2, 0
+        b3.contig_len = 1_000_000
+        frag = _make_classification("f", "chrom_fragment", 100_000)
+        frag.collapsed_bp = 50_000
+        return [a, b1, b2, b3, frag]
+
+    def test_n_collapsed_copies(self):
+        from dnadis.analysis.copy_number import n_collapsed_copies as _n_collapsed_copies
+
+        a, b1, b2, b3, _ = self._clfs()
+        assert _n_collapsed_copies([a]) == 1
+        assert _n_collapsed_copies([b1, b2, b3]) == 0
+        b3.collapsed_bp = 300_000  # 1.1 of 2 Mb
+        assert _n_collapsed_copies([b1, b2, b3]) == 1
+        b1.collapsed_bp = b2.collapsed_bp = b3.collapsed_bp = None  # no read depth
+        assert _n_collapsed_copies([b1, b2, b3]) == 0
+
+    def test_result_and_tsvs(self, tmp_path):
+        clfs = self._clfs()
+        r = _make_assembly_result(
+            classifications=clfs, tmp_path=tmp_path,
+            ref_lengths_norm={"chr1": 1_000_000, "chr2": 1_000_000})
+        assert r.collapsed_bp == 800_000 + 10_000 + 800_000 + 50_000
+        assert r.chrom_ref_coverage["chr1"].n_collapsed == 1
+        assert r.chrom_ref_coverage["chr2"].n_collapsed == 0
+        r.single_copy_depth = 21.5
+
+        out = tmp_path / "comparison_summary.tsv"
+        write_comparison_summary_tsv(out, [r])
+        header, row = (line.split("\t") for line in out.read_text().splitlines())
+        got = dict(zip(header, row))
+        assert got["n_chr_collapsed"] == "1"
+        assert got["single_copy_depth"] == "21.50"
+        assert got["collapsed_bp"] == str(r.collapsed_bp)
+
+        out = tmp_path / "chromosome_completeness.tsv"
+        write_chromosome_completeness_tsv(
+            out, [r], {"chr1": 1_000_000, "chr2": 1_000_000, "chr3": 1_000_000})
+        lines = [line.split("\t") for line in out.read_text().splitlines()]
+        col = lines[0].index("n_collapsed")
+        assert {row[0]: row[col] for row in lines[1:]} == {"chr1": "1", "chr2": "0", "chr3": "0"}
+
+    def test_no_read_depth_leaves_columns_empty(self, tmp_path):
+        r = _make_assembly_result(tmp_path=tmp_path)
+        assert r.collapsed_bp is None and r.single_copy_depth is None
+        out = tmp_path / "comparison_summary.tsv"
+        write_comparison_summary_tsv(out, [r])
+        header, row = (line.split("\t") for line in out.read_text().splitlines())
+        got = dict(zip(header, row))
+        assert got["collapsed_bp"] == "" and got["single_copy_depth"] == ""
+        assert got["n_chr_collapsed"] == ""
+
+
+# ---------------------------------------------------------------------------
+# Chromosome window-depth histogram (comparison report, Read Depth)
+# ---------------------------------------------------------------------------
+
+def _depth_result(tmp_path, name, windows, classes):
+    """Minimal stand-in for AssemblyResult: classifications plus a mosdepth
+    regions.bed.gz written from (contig, start, end, depth) windows."""
+    import gzip
+    from types import SimpleNamespace
+    bed = tmp_path / f"{name}.regions.bed.gz"
+    with gzip.open(bed, "wt") as fh:
+        for contig, start, end, depth in windows:
+            fh.write(f"{contig}\t{start}\t{end}\t{depth}\n")
+    clfs = [SimpleNamespace(original_name=c, classification=k) for c, k in classes.items()]
+    return SimpleNamespace(assembly_name=name, classifications=clfs, depth_regions_bed=bed)
+
+
+def _read_hist(path):
+    import csv
+    return list(csv.DictReader(path.open(), delimiter="\t"))
+
+
+def test_depth_hist_bins_chromosome_windows_by_bp(tmp_path):
+    from dnadis.output.comparison import write_chromosome_depth_hist_tsv
+    # chr1: 8 windows at 30x, one short end window at 10.3x, one collapsed
+    # window at 5000x; the plastome contig and debris are left out.
+    windows = [("chr1", i * 1000, (i + 1) * 1000, 30.0) for i in range(8)]
+    windows += [("chr1", 8000, 8100, 10.3), ("chr1", 8100, 9100, 5000.0),
+                ("ptg_chrC", 0, 1000, 9000.0), ("debris", 0, 1000, 1.0)]
+    r = _depth_result(tmp_path, "asm", windows,
+                      {"chr1": "chrom_assigned", "ptg_chrC": "organelle_complete",
+                       "debris": "chrom_debris"})
+    out = tmp_path / "hist.tsv"
+    assert write_chromosome_depth_hist_tsv(out, [r])
+    rows = _read_hist(out)
+    # width 1 (3 x 30 = 90 bins fit under the cap): bins centered on 0..90, + overflow
+    assert len(rows) == 92
+    assert {float(x["median_depth"]) for x in rows} == {30.0}
+    assert sum(int(x["bp"]) for x in rows) == 9100           # chr1 only
+    assert float(rows[0]["depth_lo"]) == 0.0
+    assert (float(rows[30]["depth_lo"]), float(rows[30]["depth_hi"])) == (29.5, 30.5)
+    assert int(rows[30]["bp"]) == 8000
+    assert int(rows[10]["bp"]) == 100                        # weighted by bp
+    over = rows[-1]
+    assert over["depth_hi"] == "Inf" and float(over["depth_lo"]) == 90.5
+    assert int(over["bp"]) == 1000                           # the 5000x window
+
+
+def test_depth_hist_widens_bins_at_high_depth(tmp_path):
+    from dnadis.output.comparison import DEPTH_HIST_MAX_BINS, write_chromosome_depth_hist_tsv
+    r = _depth_result(tmp_path, "asm", [("chr1", 0, 1000, 250.0)], {"chr1": "chrom_assigned"})
+    out = tmp_path / "hist.tsv"
+    assert write_chromosome_depth_hist_tsv(out, [r])
+    rows = _read_hist(out)
+    widths = {float(x["depth_hi"]) - float(x["depth_lo"]) for x in rows[1:-1]}
+    assert widths == {3.0}                                   # 750 / 300 -> 3
+    assert len(rows) - 1 <= DEPTH_HIST_MAX_BINS + 1
+
+
+def test_depth_hist_skips_assemblies_without_depth(tmp_path):
+    from types import SimpleNamespace
+    from dnadis.output.comparison import write_chromosome_depth_hist_tsv
+    no_reads = SimpleNamespace(assembly_name="noreads", depth_regions_bed=None,
+                               classifications=[SimpleNamespace(original_name="chr1",
+                                                                classification="chrom_assigned")])
+    out = tmp_path / "hist.tsv"
+    assert not write_chromosome_depth_hist_tsv(out, [no_reads])
+    assert not out.exists()
+    with_reads = _depth_result(tmp_path, "asm", [("chr1", 0, 1000, 20.0)],
+                               {"chr1": "chrom_assigned"})
+    assert write_chromosome_depth_hist_tsv(out, [no_reads, with_reads])
+    assert {x["assembly"] for x in _read_hist(out)} == {"asm"}
+
+
+def test_weighted_median_uses_window_lengths():
+    from dnadis.output.comparison import _weighted_median
+    assert _weighted_median({10.0: 100, 36.0: 1000}) == 36.0
+    assert _weighted_median({5.0: 3, 1.0: 1, 9.0: 1}) == 5.0
+    assert _weighted_median({}) == 0.0
+
+
+def test_depth_hist_records_window_size(tmp_path):
+    from dnadis.output.comparison import write_chromosome_depth_hist_tsv
+    windows = [("chr1", i * 500, (i + 1) * 500, 20.0) for i in range(5)] + [("chr1", 2500, 2600, 20.0)]
+    r = _depth_result(tmp_path, "asm", windows, {"chr1": "chrom_assigned"})
+    out = tmp_path / "hist.tsv"
+    assert write_chromosome_depth_hist_tsv(out, [r])
+    assert {x["window_bp"] for x in _read_hist(out)} == {"500"}   # the short end window aside
+
+
+def test_depth_hist_removes_stale_file_and_warns(tmp_path, caplog):
+    import logging
+    from types import SimpleNamespace
+    from dnadis.output.comparison import write_chromosome_depth_hist_tsv
+    out = tmp_path / "hist.tsv"
+    out.write_text("left by an earlier run\n")
+    no_chroms = _depth_result(tmp_path, "nochr", [("ctg1", 0, 1000, 20.0)], {"ctg1": "chrom_debris"})
+    zero = _depth_result(tmp_path, "zero", [("chr1", 0, 1000, 0.0)], {"chr1": "chrom_assigned"})
+    no_reads = SimpleNamespace(assembly_name="noreads", depth_regions_bed=None, classifications=[])
+    with caplog.at_level(logging.WARNING):
+        assert not write_chromosome_depth_hist_tsv(out, [no_chroms, zero, no_reads])
+    assert not out.exists()
+    text = caplog.text
+    assert "nochr" in text and "zero" in text and "noreads" not in text

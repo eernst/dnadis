@@ -100,6 +100,40 @@ def test_no_fusion_calls_runs_nothing(tmp_path, monkeypatch):
     assert fc.run_fusion_misjoin_check({}, {"a": path}, tmp_path / "w") == {}
 
 
+def test_same_run_groups_from_run_paths(tmp_path, monkeypatch):
+    """A broken FASTA's path has no hifiasm suffix: the run comes from run_paths."""
+    path = tmp_path / "r.tsv"
+    write_rearrangements_tsv(path, [_fusion("ptgX")])
+    seen = {}
+
+    def fake(inputs, *a, **k):
+        seen["derived"] = inputs.derived
+        return {}
+
+    monkeypatch.setattr(idf, "identify", fake)
+    outs = {n: sis.AssemblyOutputs(n, tmp_path / n) for n in ("h1", "h2")}
+    fastas = {"h1": tmp_path / "res/h1/h1.broken.fasta.gz", "h2": tmp_path / "in/x.hap2.fa"}
+    fc.run_fusion_misjoin_check(outs, {"h1": path}, tmp_path / "w", fastas=fastas)
+    assert seen["derived"] == {}
+    fc.run_fusion_misjoin_check(outs, {"h1": path}, tmp_path / "w", fastas=fastas,
+                                run_paths={"h1": tmp_path / "in/x.hap1.fa"})
+    assert seen["derived"] == {"h1": {"h2"}, "h2": {"h1"}}
+    fc.run_fusion_misjoin_check(outs, {"h1": path}, tmp_path / "w", fastas=fastas,
+                                run_paths={"h1": tmp_path / "in/x.hap1.fa"},
+                                same_run_sisters=True, derived_pairs=[("h1", "h3")])
+    assert seen["derived"] == {"h1": {"h3"}, "h3": {"h1"}}
+    seen.clear()
+
+    def fake_sisters(inputs, *a, **k):
+        seen["sisters"] = set(inputs.sisters)
+        return {}
+
+    monkeypatch.setattr(idf, "identify", fake_sisters)
+    fc.run_fusion_misjoin_check(outs, {"h1": path}, tmp_path / "w", fastas=fastas,
+                                exclude_sisters=["h2"])
+    assert seen["sisters"] == {"h1"}
+
+
 @pytest.mark.skipif(shutil.which("minimap2") is None, reason="minimap2 not installed")
 def test_fusion_check_end_to_end(tmp_path):
     rng = random.Random(7)
@@ -186,6 +220,17 @@ def test_cli_pass_uses_aligned_bams_and_current_depth_alignments(tmp_path, monke
     args.keep_depth_bam = False
     cli._run_fusion_misjoin_check(args, results, assemblies, tmp_path, None, None)
     assert seen["bams"] == {"a": tmp_path / "aligned.bam"}
+
+    # A per-haplotype alignment of this run comes first, also over aligned
+    # reads; one on disk without this run's depth step is not used.
+    for n in ("a", "b", "d"):
+        hap = tmp_path / n / f"{n}_classification" / "read_depth" / rdepth.HAPLOTYPE_BAM
+        hap.touch()
+        Path(str(hap) + ".bai").touch()
+    args.keep_depth_bam = True
+    cli._run_fusion_misjoin_check(args, results, assemblies, tmp_path, None, None)
+    hap_bam = lambda n: depth_bam(n).with_name(rdepth.HAPLOTYPE_BAM)  # noqa: E731
+    assert seen["bams"] == {"a": hap_bam("a"), "b": hap_bam("b"), "c": depth_bam("c")}
 
 
 def test_two_break_fields_are_semicolon_lists():
