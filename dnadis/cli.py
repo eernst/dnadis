@@ -712,6 +712,19 @@ _ORGANELLE_GRAPH_PRESETS = {"lrhq": "lr:hq", "r9": "map-ont", "sr": "sr"}
 _ORGANELLE_GRAPH_SR_MIN_ALN = 100
 
 
+def _master_circle_reads(reads, skip_depth: bool, alignment: Optional[Path]):
+    """The read alignment for the chrM master circle and whether a
+    read-supported circle is expected: (bam, reads_expected).
+
+    With --skip-depth this run made no alignment, so only aligned --reads
+    given as input count (an aligned_reads.sorted.bam an earlier run left
+    may not match the assembly), and none is expected."""
+    depth_ran = bool(reads) and not skip_depth
+    if depth_ran or (alignment is not None and alignment == reads):
+        return alignment, depth_ran
+    return None, depth_ran
+
+
 def _organelle_graph_spec(cluster_config):
     from dnadis.utils.resource_estimation import estimate_organelle_graph_resources
     return estimate_organelle_graph_resources(cluster_config)
@@ -1872,16 +1885,11 @@ def _run_assembly_phases(
     # chrM master circle: built from every chrM contig, with the reads on
     # them while the depth alignment still exists
     if getattr(args, "chrM_master_circle", "off") == "auto" and ref_ctx.chrM_ref:
-        # With --skip-depth this run made no alignment: only aligned --reads
-        # given as input count (an aligned_reads.sorted.bam left by an
-        # earlier run may not match), and no read-supported circle is expected
-        depth_ran = bool(reads) and not args.skip_depth
-        circle_bam = alignment if depth_ran or (alignment is not None and alignment == reads) \
-            else None
+        circle_bam, reads_expected = _master_circle_reads(reads, args.skip_depth, alignment)
         _attach_master_circle(
             args, organelle_calls, classifications, qry, ref_ctx, work_dir, outprefix,
             circular_contigs if circular_known else set(),
-            circle_bam, depth_ran, executor,
+            circle_bam, reads_expected, executor,
             _organelle_graph_spec(cluster_config) if use_cluster else None,
         )
         # a partial set may now be a complete chrM (build_assembly_result())
