@@ -568,14 +568,14 @@ The assembly report adds a "Reference chromosomes" row to its BUSCO Completeness
 | `kind` | string | `join`: two components side by side in a scaffold; `gap_fill`: a join of a fragment placed into an input gap of an anchor contig, to a gap flank or to another fragment |
 | `left`, `right` | string | The two facing stretches: `contig:L` or `contig:R` (the outer 1 Mb, or half a shorter contig, at its 5' or 3' end on the input strand), or a gap flank `anchor:<start>-<end>` (1-based range of the anchor beside the gap: up to 1 Mb, stopping at the next gap) |
 | `verdict` | string | `accept`, `veto`, `reference` (Hi-C neither confirms nor refutes the join) or `uninformative` |
-| `reason` | string | `veto`: `hic_other_partner` or `curator_break`; `uninformative`: `short_end` (a contig shorter than 200 kb, or a gap flank shorter than 100 kb), `no_coverage`, `no_background` (fewer than four ends of contigs of at least 1 Mb) or `no_hic` (an assembly AGP without Hi-C) |
+| `reason` | string | `veto`: `hic_other_partner` or `curator_break`; `reference`: `hic_orientation` when a rival is the far end of the other component of the join and scores above it (Hi-C favors the other orientation of that component), empty otherwise; `uninformative`: `short_end` (a contig shorter than 200 kb, or a gap flank shorter than 100 kb), `no_coverage`, `no_background` (fewer than four ends of contigs of at least 1 Mb) or `no_hic` (an assembly AGP without Hi-C) |
 | `pairs` | int | Unique Hi-C pairs (both mates at MAPQ ≥ `--misjoin-hic-min-mapq`) between the two stretches, on 100 kb bins |
 | `oe` | float | Observed / expected pairs, expected = coverage(left) × coverage(right) × all trans pairs × 2 / total coverage², so that unlinked stretches score about 1 |
 | `percentile` | float | Percentile of `oe` among all pairs of ends of different contigs of at least 1 Mb |
 | `left_rival`, `right_rival` | string | Best partner of each stretch among those ends on other contigs (the other stretch of the join left out), with at least 10 pairs: `contig:L|R:pairs:oe` |
 | `action` | string | `joined`, `left_out:<contig>` (a `join` vetoed) or `not_placed:<fragment>` (a `gap_fill` vetoed) |
 
-A join is accepted at percentile ≥ 99 when its `oe` is at least half of both rivals' (the gap's AGP evidence becomes `align_genus;proximity_ligation`), and vetoed when not accepted and a rival at percentile ≥ 95 has at least 3× its `oe`.
+A join is accepted at percentile ≥ 99 when its `oe` is at least half of both rivals' and neither rival is the far end of the other component scoring above it (the gap's AGP evidence becomes `align_genus;proximity_ligation`), and vetoed when not accepted and a rival at percentile ≥ 95 has at least 3× its `oe`.
 
 ## gaps.bed
 

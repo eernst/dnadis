@@ -1666,13 +1666,10 @@ def _log_hic_excluded(scaffold_name: str, gh) -> None:
 
 
 def _log_orientation(scaffold_name: str, gh) -> None:
-    from dnadis.hic.joins import rival_on
+    from dnadis.hic.joins import orientation_rival
 
     for js in gh.orientation_conflicts():
-        lseq, rseq = js.left.rsplit(":", 1)[0], js.right.rsplit(":", 1)[0]
-        far = (js.left_rival if js.left_rival and rival_on(js.left_rival, rseq)
-               else js.right_rival)
-        near = rseq if far is js.left_rival else lseq
+        far, near = orientation_rival(js)
         logger.warning(
             f"{scaffold_name}: join {js.left} - {js.right} (obs/exp {js.oe:.2f}) left on the "
             f"reference: Hi-C links an end more strongly to the far end of {near} "

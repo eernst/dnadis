@@ -210,6 +210,17 @@ def rival_on(r: Rival, seq: str) -> bool:
     return r.label.rsplit(":", 1)[0] == seq
 
 
+def orientation_rival(js: JoinScore) -> Tuple[Optional[Rival], str]:
+    """The rival behind a ``hic_orientation`` join (an end of the other
+    component scoring above the join) and that component, which Hi-C would
+    orient otherwise; (None, "") when there is none."""
+    lseq, rseq = js.left.rsplit(":", 1)[0], js.right.rsplit(":", 1)[0]
+    for r, other in ((js.left_rival, rseq), (js.right_rival, lseq)):
+        if r is not None and js.oe is not None and rival_on(r, other) and r.oe > js.oe:
+            return r, other
+    return None, ""
+
+
 def fmt(v: Optional[float], digits: int = 2) -> str:
     return "" if v is None else f"{v:.{digits}f}"
 

@@ -128,6 +128,13 @@ def test_neighbor_reversed_not_accepted(asm):
     gh = sh.group("chrA")
     assert gh.evidence(("AX", "-"), ("AM", "-")) == sj.EVIDENCE_REFERENCE
     assert [j.reason for j in gh.orientation_conflicts()] == ["hic_orientation"]
+    assert hj.orientation_rival(js) == (js.left_rival, "AM")
+    # a rival on the neighbor that does not beat the join is not the reason
+    weak = hj.JoinScore("s26:L", "s14:L", hj.REFERENCE, 129, 199.0, 99.9,
+                        left_rival=hj.Rival("s14:R", 48, 11.6, 90.0),
+                        right_rival=hj.Rival("s26:R", 201, 276.9, 100.0),
+                        reason="hic_orientation")
+    assert hj.orientation_rival(weak) == (weak.right_rival, "s26")
 
 
 def test_unlinked_ends_reference_only(asm):

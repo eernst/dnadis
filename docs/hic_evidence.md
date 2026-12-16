@@ -231,8 +231,11 @@ inexact at bin edges.
 * **Which component a veto leaves out.** When one end is pulled to a rival on another component
   of the same layout, the component it was joined to stands between the two and is left out;
   otherwise the shorter. The guard then reruns the out-of-order and telomere checks on the layout
-  without it. Hi-C never reverses a component, so a component whose end prefers the far end of its
-  neighbor is left out rather than reoriented.
+  without it. Hi-C never reverses a component.
+* **Orientation.** A join where a stretch's rival is the far end of the other component of the
+  join, scoring above the join, is `reference` with reason `hic_orientation`: never accepted (no
+  `proximity_ligation` on an orientation Hi-C does not back) and never vetoed for this; the log
+  names the component that may be reversed.
 * **Locked gaps.** Since input sequences are the scaffolder's units, input adjacencies are never
   reordered anyway; the lock applies to gap filling. A gap is locked when it overlaps a curator
   join, or when the crossing count supports the join at the smallest window (100 kb: nothing large
@@ -292,12 +295,12 @@ and every gap fill, is in `scaffold_joins.tsv`:
 
 | Set | Joins scored | Accept | Reference | Veto |
 |---|---|---|---|---|
-| A2h1 | 7 joins + 3 gap-fill joins | 4 + 2 | 1 | 2 + 1 |
+| A2h1 | 7 joins + 3 gap-fill joins | 3 + 2 | 2 (1 `hic_orientation`) | 2 + 1 |
 | A2h2 | 6 joins | 3 | 3 | 0 |
 | P2 | 1 join + 2 gap-fill joins | 0 + 2 | 1 | 0 |
 
-* **Expected joins accepted.** A2h1 chr11 s26–s14 (obs/exp 199, 99.9th percentile), chr6
-  s22L–s11R (20.1) and chr12 s44–s8; A2h2 chr13 s14L–s24R and chr2 s3R–s26R (250–263), the R ends
+* **Expected joins accepted.** A2h1 chr6 s22L–s11R (20.1) and chr12 s44–s8 (chr11 s26–s14,
+  obs/exp 199 at the 99.9th percentile, is linked but not accepted: see Orientation below); A2h2 chr13 s14L–s24R and chr2 s3R–s26R (250–263), the R ends
   the coverage-normalized end table pointed to. Gap fills into A2h1 scaffold_13 and P2 scaffold_15
   are accepted on both sides (obs/exp 112–375).
 * **A2h1 chr5 vetoed as expected.** RagTag laid out s31 (a 636 kb fragment), s21 and s16 against
@@ -308,12 +311,18 @@ and every gap fill, is in `scaffold_joins.tsv`:
 * **Weak joins stay on the reference.** A2h1 chr20 (27th percentile), P2 chr20P s22L–s19R (85.7th),
   A2h2 chr6 (78.6th) and A2h2 chr5 s19–s25–s23 (98.5–98.6th, just under the accept threshold;
   neither end has a rival 3× stronger) keep `align_genus`.
-* **Orientation.** In A2h1 chr11, s14:L prefers s26:R (277) over the s26:L RagTag faces it with
-  (199). s26 is 2.1 Mb, so both of its 1 Mb ends lie near s14; the join is accepted (within 2×),
-  and the 1.4× preference for reversing s26 is reported but not acted on.
-* **Index reuse.** The run rebuilt the three indexes (3–4 min each) instead of reusing the
+* **Orientation.** In A2h1 chr11, s14:L prefers s26:R (277) over the s26:L that RagTag puts
+  beside it (199). The first run accepted the join (within 2×) and labeled it
+  `proximity_ligation`. A profile of s14's first 500 kb against s26's 100 kb bins shows no
+  gradient: the highest obs/exp is at s26's L tip (694, 10 pairs), the 277 comes from a bump at
+  1.4–1.6 Mb (43 pairs), and counts are 2–25 pairs per bin. Hi-C links s26 to s14 but does not
+  settle its orientation. The `hic_orientation` rule was added for this case: the join now stays
+  on the reference (`align_genus`) with a warning. It is the only accepted join of the three sets
+  the rule changes.
+* **Index reuse.** The first run rebuilt the three indexes (3–4 min each) instead of reusing the
   assessment's, because the scaffold run listed the sequences in FASTA order and the assessment in
   contig_summary order, and the cache key includes the order. `assessed_order()` now takes the
-  assessment's order when the sequences are the same; the three cache keys then match.
+  assessment's order when the sequences are the same; the rerun reused all three (5.5 min in all,
+  against 16).
 * **Not exercised on real data:** curator edits (no baseline AGP here) and a broken assembly's
   composed index; both are covered by unit tests.
