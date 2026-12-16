@@ -157,3 +157,10 @@ def test_misjoin_columns_cover_values():
     w = he.HicParams().windows
     assert set(mh.misjoin_values(jc, 0, w)) == set(mh.misjoin_columns(w))
     assert set(mh.misjoin_columns(w)) <= set(idf.COLUMNS)
+
+
+def test_repeated_name_for_a_hic_input_is_refused():
+    from dnadis.misjoin import cli as mc
+    assert mc._name_path_pairs(["X=a.bam", "X=a.bam"], "hic") == {"X": mc.Path("a.bam")}
+    with pytest.raises(SystemExit, match="X twice"):
+        mc._name_path_pairs(["X=a.bam", "X=b.bam"], "hic")

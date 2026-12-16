@@ -45,6 +45,7 @@ proposed joins with.
 from __future__ import annotations
 
 import math
+import threading
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -143,6 +144,17 @@ class HicEvidence:
         self._marg: Dict[Tuple[str, str], np.ndarray] = {}
         self._coarse = None
         self._trans_marg = None
+        # dnadis scaffold scores chromosome groups in threads
+        self._lock = threading.Lock()
+
+    def __getstate__(self):
+        d = dict(self.__dict__)
+        d.pop("_lock", None)
+        return d
+
+    def __setstate__(self, d):
+        self.__dict__.update(d)
+        self._lock = threading.Lock()
 
     # ----------------------------------------------------------- fine bins
     def prefix(self, seq: str, cls: str) -> np.ndarray:
@@ -269,21 +281,22 @@ class HicEvidence:
         bx = np.array([int(round(pt.pos / self.b))])
         we.n = int(self.crossing(pt.seq, bx, k)[0])
         we.n_low = int(self.crossing(pt.seq, bx, k, "low")[0])
-        key = (pt.seq, k)
-        if key not in cache:
-            cache[key] = self._controls(pt.seq, k, exclude)
-        cn, ca, cf = cache[key]
-        if len(cn) < self.p.min_controls:
-            key = (None, k)
+        def controls(seq):
+            key = (seq, k)
             if key not in cache:
-                cache[key] = self._controls(None, k, exclude)
+                cache[key] = self._controls(seq, k, exclude)
             cn, ca, cf = cache[key]
+            # controls as well anchored as a tested point must be: those in
+            # sequence placed at low MAPQ would read as missing contacts
+            ctrl_f = float(np.median(cf)) if len(cf) else 0.0
+            ok = cf >= self.p.anchor_min_ratio * ctrl_f
+            return cn[ok], ca[ok], ctrl_f
+
+        cn, ca, ctrl_f = controls(pt.seq)
+        if len(cn) < self.p.min_controls:
+            # too few on the point's own sequence once filtered: pool them
+            cn, ca, ctrl_f = controls(None)
             we.flags.append("hic_genome_controls")
-        # controls as well anchored as a tested point must be: those in
-        # sequence placed at low MAPQ would read as missing contacts
-        ctrl_f = float(np.median(cf)) if len(cf) else 0.0
-        ok = cf >= self.p.anchor_min_ratio * ctrl_f
-        cn, ca = cn[ok], ca[ok]
         we.n_controls = int(len(cn))
         if len(cn) < self.p.min_controls:
             we.flags.append("hic_few_controls")
@@ -324,24 +337,29 @@ class HicEvidence:
         """Symmetric sparse coarse matrix (CSR) of unique pairs, and the
         per-bin expected-contact factor: coverage x sqrt(2 x trans pairs) /
         coverage total, so that expected(a, b) = factor(a) x factor(b)."""
-        if self._coarse is None:
-            from scipy import sparse
-
-            g = self.idx.n_coarse
-            k, c = self.idx.coarse_keys["unique"], self.idx.coarse_counts["unique"]
-            i, j = k // g, k % g
-            off = i != j
-            rows = np.concatenate([i, j[off]])
-            cols = np.concatenate([j, i[off]])
-            vals = np.concatenate([c, c[off]]).astype(np.float64)
-            m = sparse.csr_matrix((vals, (rows, cols)), shape=(g, g))
-            seq_of = np.repeat(np.arange(len(self.idx.names)), np.diff(self.idx.coarse_offsets))
-            cov = np.asarray(m.sum(axis=1)).ravel()
-            trans2 = float(vals[seq_of[rows] != seq_of[cols]].sum())     # both orders
-            total = float(cov.sum())
-            factor = cov * (math.sqrt(trans2) / total) if total > 0 else cov * 0
-            self._coarse, self._trans_marg, self._seq_of = m, factor, seq_of
+        with self._lock:
+            if self._coarse is None:
+                self._build_coarse()
         return self._coarse, self._trans_marg
+
+    def _build_coarse(self) -> None:
+        from scipy import sparse
+
+        g = self.idx.n_coarse
+        k, c = self.idx.coarse_keys["unique"], self.idx.coarse_counts["unique"]
+        i, j = k // g, k % g
+        off = i != j
+        rows = np.concatenate([i, j[off]])
+        cols = np.concatenate([j, i[off]])
+        vals = np.concatenate([c, c[off]]).astype(np.float64)
+        m = sparse.csr_matrix((vals, (rows, cols)), shape=(g, g))
+        seq_of = np.repeat(np.arange(len(self.idx.names)), np.diff(self.idx.coarse_offsets))
+        cov = np.asarray(m.sum(axis=1)).ravel()
+        trans2 = float(vals[seq_of[rows] != seq_of[cols]].sum())     # both orders
+        total = float(cov.sum())
+        factor = cov * (math.sqrt(trans2) / total) if total > 0 else cov * 0
+        self._trans_marg, self._seq_of = factor, seq_of
+        self._coarse = m          # last: the others are set once it is
 
     def _coarse_range(self, seq: str, start: int, end: int) -> Tuple[int, int]:
         i = self.idx.seq_index(seq)

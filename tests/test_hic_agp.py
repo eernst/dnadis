@@ -109,6 +109,33 @@ def test_lift_identity():
     assert obj.tolist() == [1, 0] and opos.tolist() == [5, 7]
 
 
+def test_resolve_object_named_like_its_component(tmp_path, yahs):
+    # pretext-to-asm keeps the YaHS name of a scaffold the curator left alone
+    cur = ag.read_agp(write_agp(tmp_path / "cur.agp", [
+        ("chr1", 1, 2500, "W", "scaffold_1", 1, 2500, "+"),
+        ("scaffold_2", 1, 300, "W", "scaffold_2", 1, 300, "-"),
+    ]))
+    r = ag.resolve(cur, [yahs])
+    assert r["scaffold_2"] == [ag.Seg(0, 300, "c4", 0, 300, "-")]
+    assert [p.comp for p in r["chr1"] if isinstance(p, ag.Seg)] == ["c1", "c2", "c3"]
+
+
+def test_resolve_still_refuses_a_real_cycle(tmp_path):
+    a = ag.read_agp(write_agp(tmp_path / "a.agp", [("x", 1, 10, "W", "y", 1, 10, "+")]))
+    b = ag.read_agp(write_agp(tmp_path / "b.agp", [("y", 1, 10, "W", "x", 1, 10, "+"),
+                                                    ("x", 1, 10, "W", "y", 1, 10, "+")]))
+    with pytest.raises(ValueError, match="cycle"):
+        ag.resolve(a, [b])
+
+
+def test_lift_identity_skips_references_of_another_length():
+    # a same-named reference longer than its object would spill into the next
+    lift = ag.Lift({"a": 150, "b": 50}, ["a", "b"], lengths={"a": 100, "b": 50})
+    o, p = lift.lift(np.array([0, 1]), np.array([120, 10]))
+    assert o.tolist() == [-1, 1] and p.tolist() == [-1, 10]
+    assert lift.covered == ["b"]
+
+
 def test_lift_beyond_reference_length(yahs):
     with pytest.raises(ValueError, match="beyond its length"):
         ag.Lift({"c1": 900, "c2": 500, "c3": 800, "c4": 300}, ["scaffold_1"],

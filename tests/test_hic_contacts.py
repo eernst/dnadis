@@ -165,6 +165,53 @@ def test_join_verdicts(assembly):
     assert end.right_partner.startswith("S2:L:")
 
 
+def test_pooled_controls_when_filtering_leaves_too_few(assembly):
+    # the point's own sequence has enough controls before the anchoring
+    # filter but too few after it: the pooled controls are tried, not
+    # hic_few_controls
+    _, _, idx, _ = assembly
+    ev = he.HicEvidence(idx, he.HicParams(min_expected=5))
+    real = ev._controls
+
+    def controls(seq, k, exclude):
+        cn, ca, cf = real(seq, k, exclude)
+        if seq is not None:
+            # 14 controls (enough), half of them poorly anchored: 7 left
+            cn, ca = cn[:14], ca[:14]
+            cf = np.array([100.0] * 7 + [1.0] * 7)
+        return cn, ca, cf
+
+    ev._controls = controls
+    e = ev.evaluate([he.Point("S1", 3_000_150, 1_500_000, 1_500_000)],
+                    {"S1": [(3_000_100, 3_000_200)]})[0]
+    w = e.window(100_000)
+    assert "hic_genome_controls" in w.flags and "hic_few_controls" not in w.flags
+    assert w.n_controls >= ev.p.min_controls
+
+
+def test_coarse_is_safe_across_threads(assembly):
+    import pickle
+    import threading
+    _, _, idx, _ = assembly
+    ev = he.HicEvidence(idx)
+    start = threading.Barrier(8)
+    got = []
+
+    def run():
+        start.wait()
+        got.append(ev.coarse())
+
+    ts = [threading.Thread(target=run) for _ in range(8)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert len(got) == 8 and all(m is not None and tm is not None for m, tm in got)
+    assert all(m is got[0][0] for m, _ in got)
+    back = pickle.loads(pickle.dumps(ev))
+    assert back.coarse()[1] is not None
+
+
 def test_window_clipped_to_room(assembly):
     _, _, idx, _ = assembly
     ev = he.HicEvidence(idx)

@@ -193,35 +193,53 @@ def resolve(agp: Agp, lower: Sequence[Agp] = (),
             stop: Optional[Set[str]] = None) -> Dict[str, List[Part]]:
     """Every object of *agp* as leaf segments and gaps: a component that is an
     object of an AGP in *lower* (and not in *stop*) is replaced by that
-    object's parts over the component range, recursively."""
-    stop = stop or set()
-    table: Dict[str, List[Part]] = {}
-    for a in lower:
-        for obj, parts in a.objects.items():
-            if obj in table and table[obj] != parts:
-                logger.warning(f"Object {obj} is in two AGPs with different parts; the first "
-                               f"is used")
-                continue
-            table.setdefault(obj, parts)
-    memo: Dict[str, List[Part]] = {}
+    object's parts over the component range, recursively.
 
-    def expand(parts: Sequence[Part], seen: Tuple[str, ...]) -> List[Part]:
+    An object may share its name with a component of its own: pretext-to-asm
+    keeps the YaHS name for a scaffold the curator left alone, so a curated
+    object ``scaffold_7`` has component ``scaffold_7``, the YaHS object.  So
+    objects are told apart by their AGP (*agp* is level 0, ``lower[i]`` level
+    i + 1), and a component is taken from the first AGP below its own that
+    has it, else from any AGP not already on the path; only a name that
+    returns to an object already being expanded is a cycle."""
+    stop = stop or set()
+    table: Dict[str, List[Tuple[int, List[Part]]]] = {}
+    for level, a in enumerate(lower, 1):
+        for obj, parts in a.objects.items():
+            table.setdefault(obj, []).append((level, parts))
+    memo: Dict[Tuple[int, str], List[Part]] = {}
+
+    def pick(comp: str, level: int, seen: Tuple[Tuple[int, str], ...]):
+        cands = table[comp]
+        for lv, parts in cands:
+            if lv > level:
+                return lv, parts
+        for lv, parts in cands:
+            if (lv, comp) not in seen:
+                return lv, parts
+        raise ValueError(f"AGP objects form a cycle through {comp}")
+
+    def expand(parts: Sequence[Part], level: int,
+               seen: Tuple[Tuple[int, str], ...]) -> List[Part]:
         out: List[Part] = []
         for p in parts:
             if isinstance(p, Gap) or p.comp not in table or p.comp in stop:
                 out.append(p)
                 continue
-            if p.comp in seen:
+            lv, sub_parts = pick(p.comp, level, seen)
+            key = (lv, p.comp)
+            if key in seen:
                 raise ValueError(f"AGP objects form a cycle through {p.comp}")
-            if p.comp not in memo:
-                memo[p.comp] = expand(table[p.comp], seen + (p.comp,))
-            sub = _clip(memo[p.comp], p.cstart, p.cend)
+            if key not in memo:
+                memo[key] = expand(sub_parts, lv, seen + (key,))
+            sub = _clip(memo[key], p.cstart, p.cend)
             if p.strand == "-":
                 sub = _flip(sub, p.cend - p.cstart)
             out.extend(_shift(sub, p.start))
         return out
 
-    return {obj: merge_contiguous(expand(parts, (obj,))) for obj, parts in agp.objects.items()}
+    return {obj: merge_contiguous(expand(parts, 0, ((0, obj),)))
+            for obj, parts in agp.objects.items()}
 
 
 def leaves(resolved: Dict[str, List[Part]]) -> Set[str]:
@@ -238,11 +256,14 @@ class Lift:
     *refs*: leaf name -> length (the BAM's references, in its order);
     *objects*: object names (the input FASTA's sequences); *resolved*: the
     objects as parts (``resolve()`` with ``stop`` = the refs), or None when
-    the refs are the objects themselves.
+    the refs are the objects themselves.  In that case *lengths* (object ->
+    length) keeps a reference whose length differs from its object's out:
+    its positions would run past the object's end.
     """
 
     def __init__(self, refs: Dict[str, int], objects: Sequence[str],
-                 resolved: Optional[Dict[str, List[Part]]] = None):
+                 resolved: Optional[Dict[str, List[Part]]] = None,
+                 lengths: Optional[Dict[str, int]] = None):
         import numpy as np
 
         self.objects = list(objects)
@@ -255,7 +276,7 @@ class Lift:
         rows = []      # key start, key end, object index, object start, strand
         if resolved is None:
             for r, i in ref_idx.items():
-                if r in obj_idx:
+                if r in obj_idx and (lengths is None or lengths.get(r) == refs[r]):
                     rows.append((offsets[i], offsets[i + 1], obj_idx[r], 0, 1))
         else:
             for obj, parts in resolved.items():

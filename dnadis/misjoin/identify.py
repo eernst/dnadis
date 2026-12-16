@@ -849,11 +849,39 @@ def borrow_partner_reads(
 _READ_CONFIRMED = ("reads_split", "reads_one_edge")
 
 
+def _needs_power(jc: JunctionCall, hic_on: bool) -> bool:
+    """Read power is measured at a sisters' ``break`` that reads did not
+    confirm, and, with Hi-C, at a ``misjoin`` held for ``review`` that a
+    Hi-C contradiction would break (``hic.HIC_LIFTS``), so that the
+    low-MAPQ hold applies to it too.  Not at a scaffold gap: reads do not
+    cross N."""
+    if "scaffold_gap" in jc.flags or any(f in jc.flags for f in _READ_CONFIRMED):
+        return False
+    if jc.action == "break":
+        return True
+    return (hic_on and jc.action == "review" and jc.call in ("misjoin", "repeat_misjoin")
+            and any(f in jc.flags for f in mh.HIC_LIFTS))
+
+
+def mark_low_mapq_span(jc: JunctionCall, p: IdentifyParams) -> None:
+    """Flag ``reads_span_low_mapq`` when ``low_mapq_hold`` or more reads at
+    MAPQ >= 1 cross every break (*jc.power*).  Set before ``apply_hic()``,
+    which then does not lift the call to ``break``, and taken by
+    ``apply_read_power()``, which sends a ``break`` to ``review``, Hi-C
+    contradiction or not."""
+    powers = jc.power
+    if (powers and len(powers) == len(jc.breaks) and all(w is not None for w in powers)
+            and all(w.crossing_low >= p.low_mapq_hold for w in powers)
+            and "reads_span_low_mapq" not in jc.flags):
+        jc.flags.append("reads_span_low_mapq")
+
+
 def apply_read_power(jc: JunctionCall, read_evidence: bool, p: IdentifyParams) -> None:
     """Final confidence of a ``break`` that reads did not decide.
 
     A break confirmed by split reads (``reads_split``, ``reads_one_edge``)
-    keeps its confidence, and so does one that Hi-C contradicts.  A break at
+    keeps its confidence, and so does one that Hi-C contradicts, unless
+    reads at low MAPQ span it (``reads_span_low_mapq``, below).  A break at
     a scaffold gap on sisters alone (only with ``break_scaffold_gaps``) is
     not tested by reads, so it is ``medium`` at most, its ``scaffold_gap``
     flag saying why.  Every other break rests on
@@ -880,7 +908,15 @@ def apply_read_power(jc: JunctionCall, read_evidence: bool, p: IdentifyParams) -
     * ``reads_inconclusive``: otherwise (a few reads cross, or their absence
       is not unlikely enough).
     """
-    if jc.action != "break" or any(f in jc.flags for f in _READ_CONFIRMED + (mh.HIC_CONFIRMED,)):
+    if jc.action != "break" or any(f in jc.flags for f in _READ_CONFIRMED):
+        return
+    mark_low_mapq_span(jc, p)
+    if "reads_span_low_mapq" in jc.flags:
+        # the joined sequence is in the reads, placed at low MAPQ: held even
+        # when Hi-C contradicts the join (Hi-C at low MAPQ is just as blind)
+        jc.action, jc.confidence = "review", "low"
+        return
+    if mh.HIC_CONFIRMED in jc.flags:
         return
     cap = {"high": "medium"}
     if "scaffold_gap" in jc.flags:
@@ -894,10 +930,6 @@ def apply_read_power(jc: JunctionCall, read_evidence: bool, p: IdentifyParams) -
     if not powers or len(powers) != len(jc.breaks) or any(w is None for w in powers):
         jc.confidence = cap.get(jc.confidence, jc.confidence)
         jc.flags.append("reads_uninformative")
-        return
-    if all(w.crossing_low >= p.low_mapq_hold for w in powers):
-        jc.action, jc.confidence = "review", "low"
-        jc.flags.append("reads_span_low_mapq")
         return
     if any(w.expected < p.min_expected_reads or len(w.controls) < p.power_min_windows
            or not w.anchors_unique(p.anchor_min_ratio) for w in powers):
@@ -1760,13 +1792,15 @@ def identify(
                         bam, jc, repeats.get((name, jc.junction.junction_id), []),
                         any_mapq, name, tiled) or [],
                     read_params, params.repeat_min_copies)
+            hic_on = name in hic and hic[name].evidence is not None
             for jc in calls:
-                if (jc.action == "break" and "scaffold_gap" not in jc.flags
-                        and not any(f in jc.flags for f in _READ_CONFIRMED)):
+                if _needs_power(jc, hic_on):
                     jc.power = break_power(
                         bam, jc, seqs.get((name, jc.junction.contig)),
                         gaps[name].get(jc.junction.contig, []),
                         _other_intervals(jc, calls), params, name)
+            for jc in calls:
+                mark_low_mapq_span(jc, params)
             _warn_low_mapq(name, calls, haplotypes=_haplotypes_in_one_alignment(bam))
             bam.close()
         ah = hic.get(name)

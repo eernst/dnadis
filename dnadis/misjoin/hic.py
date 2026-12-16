@@ -94,7 +94,13 @@ def make_lift(refs: Dict[str, int], lengths: Dict[str, int], inp: HicInputs,
     if inp.hic_agp is None:
         same = [r for r in refs if r in lengths and refs[r] == lengths[r]]
         if same and len(same) >= 0.5 * len(lengths):
-            return ag.Lift(refs, objects), []
+            same_set = set(same)
+            left = [o for o in objects if o not in same_set]
+            if left:
+                logger.warning(f"{len(left)} input sequences are not references of the Hi-C "
+                               f"BAM with the same length ({', '.join(left[:3])}); they get no "
+                               f"Hi-C contacts")
+            return ag.Lift(refs, objects, lengths=lengths), []
     tops = [k for k in ("hic_agp", "agp") if k in agps]
     if not tops:
         raise ValueError("the Hi-C BAM's references are not the input sequences; give "
@@ -172,7 +178,7 @@ def prepare(name: str, directory: Path, inp: HicInputs, s: HicSettings,
 HIC_CONFIRMED = "hic_contradicts"
 # precautions that sisters cannot settle and an independent contradiction
 # from Hi-C can: a private duplication or SV, a repeat-dense side, a nested run
-_HIC_LIFTS = ("copy_unconfirmed", "sparse_sides", "piled_side", "nested_runs")
+HIC_LIFTS = ("copy_unconfirmed", "sparse_sides", "piled_side", "nested_runs")
 _READS_JOINED = ("reads_span", "reads_mixed", "reads_span_low_mapq", "reads_from_partner")
 
 
@@ -224,7 +230,7 @@ def apply_hic(jc, keep_scaffold_gaps: bool = False) -> None:
             jc.confidence = "high"
         elif jc.action == "review" and not reads_joined and (
                 (at_gap and not keep_scaffold_gaps)
-                or (not at_gap and any(f in jc.flags for f in _HIC_LIFTS))):
+                or (not at_gap and any(f in jc.flags for f in HIC_LIFTS))):
             jc.action, jc.confidence = "break", "high"
         elif jc.action == "keep":
             jc.action, jc.confidence = "review", "low"

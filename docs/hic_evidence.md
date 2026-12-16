@@ -158,8 +158,8 @@ the junction's verdict at all its breaks):
 
 | Sisters / current call | Hi-C | Result |
 |---|---|---|
-| contradict (`break`) | contradicts | `break`; confidence `high`, flag `hic_contradicts`. This lifts the `medium` cap at scaffold gaps (with `--break-scaffold-gaps`) and the no-read cap. `apply_read_power()` treats it as confirmed. |
-| contradict, held for `review` (`misjoin`/`repeat_misjoin` at a scaffold gap, or with `copy_unconfirmed`, `sparse_sides`, `piled_side`, `nested_runs`) | contradicts | `break`, `high`, unless reads show the joined sequence; at a scaffold gap not with `--keep-scaffold-gaps` |
+| contradict (`break`) | contradicts | `break`; confidence `high`, flag `hic_contradicts`. This lifts the `medium` cap at scaffold gaps (with `--break-scaffold-gaps`) and the no-read cap. `apply_read_power()` treats it as confirmed, except that `reads_span_low_mapq` (reads at MAPQ ≥ 1 cross it) still sends it to `review`. |
+| contradict, held for `review` (`misjoin`/`repeat_misjoin` at a scaffold gap, or with `copy_unconfirmed`, `sparse_sides`, `piled_side`, `nested_runs`) | contradicts | `break`, `high`, unless reads show the joined sequence (at any MAPQ ≥ 1: read power is measured there before the Hi-C rules); at a scaffold gap not with `--keep-scaffold-gaps` |
 | contradict (`break`) | supports | `review` (`low`), flag `hic_supports`: a lineage structural variant. `keep` when reads also span it. Never `break`, even with a read split. |
 | any | uninformative / none | unchanged (flag `hic_uninformative` when Hi-C was given) |
 | `sister_supported` (`keep`) | contradicts | `review`, flag `hic_contradicts` (two lines of evidence disagree) |

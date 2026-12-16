@@ -19,6 +19,10 @@ def _name_path_pairs(values: Optional[List[str]], what: str) -> Dict[str, Path]:
         if "=" not in v:
             raise SystemExit(f"--{what} expects NAME=PATH, got {v!r}")
         name, path = v.split("=", 1)
+        if name in out and out[name] != Path(path):
+            # one BAM or AGP per assembly: merge Hi-C BAMs before the run
+            raise SystemExit(f"--{what} gives {name} twice ({out[name]}, {path}); give one "
+                             f"file per assembly")
         out[name] = Path(path)
     return out
 
