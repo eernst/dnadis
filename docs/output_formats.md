@@ -123,7 +123,7 @@ These columns provide the underlying evidence used to determine classification c
 | Column | Type | Description |
 |--------|------|-------------|
 | `gc_content` | float | GC content of contig (0.0-1.0) |
-| `gc_deviation` | float | How many standard deviations the contig GC differs from baseline (reference GC for `chrom_assigned` and `chrom_fragment`, assembly chromosome GC for others, including chromosome fragments rerouted to `rDNA`). For a contig with a reference assignment or of chromosome length it is computed with the contig's rDNA array spans left out (see [Classification Confidence](#classification-confidence)), so it can differ from what `gc_content` (whole contig) gives; `rDNA` contigs use whole-contig GC |
+| `gc_deviation` | float | How many standard deviations the contig GC differs from baseline (reference GC for `chrom_assigned` and `chrom_fragment`, assembly chromosome GC for others, including chromosome fragments rerouted to `rDNA`). For a contig with a reference assignment or of chromosome length it is computed with the contig's rDNA and satellite array spans left out (see [Classification Confidence](#classification-confidence)), so it can differ from what `gc_content` (whole contig) gives; `rDNA` contigs use whole-contig GC |
 | `synteny_score` | float | Synteny evidence strength (0.0-1.0); based on gene proportion |
 | `collinearity_score` | float | Fraction of aligned bp that maintains reference coordinate order (0.0-1.0). High values (>0.9) indicate well-ordered synteny; low values (<0.5) suggest rearrangements, chimeras, or misassembly. Only populated for `chrom_assigned` contigs with ≥2 chains. |
 | `cobiont_score` | float | Cobiont evidence strength (0.0-1.0); normalized centrifuger score |
@@ -254,9 +254,10 @@ The `classification_confidence` column indicates how certain the classification 
 
 - **Gene proportion**: Fraction of reference chromosome genes aligned to the query contig
 - **GC deviation**: How many standard deviations (σ) the contig's GC content differs from a GC baseline:
-  - For `chrom_assigned` and `chrom_fragment`: compared to reference nuclear genome GC
+  - For `chrom_assigned` and `chrom_fragment`: compared to reference nuclear genome GC (satellite arrays left out of each reference chromosome, as below)
   - For all other categories: compared to assembly chromosome GC (more appropriate for divergent genomes), the mean and σ of the chromosome-length assigned contigs
   - 45S rDNA arrays are left out of the contig's GC, and of the chromosome GC the assembly baseline is built from, for contigs with a reference assignment and all chromosome-length contigs. A NOR array is GC-rich (about 0.55 in plants) and can be megabases long, so it can move an otherwise normal chromosome several reference σ from the mean, while saying nothing about whether the chromosome is assigned correctly. What is left out is every span of rDNA seed BLAST hits joined across hit-free stretches of up to one repeat unit (the maximum of the unit range, 25 kb for plants), with no flank and no minimum size; the consensus step (phase 14) extracts its regions the same way but adds 2 kb flanks and skips contigs with under 5 kb of hits. A contig more than half covered by such spans keeps its whole-contig GC, since what remains is too little to judge it by.
+  - Satellite arrays (tandem repeats: maize knobs of 180 bp knob180 units, centromeric arrays) are left out the same way, on the query contigs and on the reference chromosomes the reference baseline is built from (`--no-gc-satellite-mask` keeps them). A knob is AT-rich and can be tens of megabases; in L53 maize, 61 Mb of arrays on chr8 (most of it an expanded chr8L knob) put chr8 2.3σ from the reference mean, 0.6σ without them. Arrays are found from the sequence alone (`detection/satellites.py`): in 10 kb windows, a tandem array repeats its 15-mers once per unit, so fewer than half are distinct, while genes and dispersed transposons (LTR pairs included) rarely repeat one within a window; such windows are joined into spans. Units up to ~3 kb are found; rDNA units (~10 kb) are not, and are left out as above. The spans are cached in `<asm>.satellites.bed` and `reference/reference.ref_satellites.bed` (each with a `.json` record). Together with rDNA spans, the half-covered rule above applies to the union. `gc_content` stays whole-contig.
 - **Collinearity**: Fraction of aligned bp in reference order (`collinearity_score`), with the number of chains kept
 - **Coverage**: Fraction of contig covered by alignments (0.0-1.0)
 - **Identity**: Alignment identity (0.0-1.0)
@@ -283,7 +284,7 @@ The `classification_confidence` column indicates how certain the classification 
 **`chrom_assigned` confidence** is set in three steps, each applied to the result of the one before:
 
 1. Synteny. Protein mode: `high` with gene proportion ≥20%, `medium` at 10-20%, `low` below 10%. Nucleotide mode: `high` with reference coverage ≥30%, `medium` at 10-30%, `low` below 10% or when the best chain's identity is below 0.80.
-2. GC deviation from the reference (rDNA arrays left out, see above). Over 3σ sets `low`; over 2σ lowers `high` to `medium`.
+2. GC deviation from the reference (rDNA and satellite arrays left out, see above). Over 3σ sets `low`; over 2σ lowers `high` to `medium`.
 3. Collinearity, when at least 3 chains are kept. A score ≥0.9 with ≥5 chains raises `medium` to `high`; a score <0.3 with ≥10 chains sets `low`; otherwise a score <0.5 with ≥5 chains lowers the level by one.
 
 Step 3 can undo a GC demotion to `medium` (2-3σ) but not to `low` (>3σ), so a well-ordered chromosome 2-3σ from the reference GC is still `high`.

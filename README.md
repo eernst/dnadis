@@ -342,6 +342,7 @@ Read type to mapper settings:
 |----------|-------------|
 | `--skip-organelles` | Skip organelle detection |
 | `--skip-rdna` | Skip rDNA detection |
+| `--gc-satellite-mask` / `--no-gc-satellite-mask` | Leave satellite arrays (maize knobs, centromeric arrays; tandem repeats found from 15-mer repetition in 10 kb windows) out of the GC behind `gc_deviation` and the GC baselines, on the query and the reference; `gc_content` stays whole-contig (on by default) |
 | `--skip-cobionts` | Skip cobiont detection |
 
 ### BUSCO completeness options
@@ -397,7 +398,7 @@ Scaffolding is a command of its own. `dnadis scaffold RESULTS` reads the run rec
 **Work carried over from the assessment.** Before the run, `dnadis scaffold` places the assessment's work in `RESULTS/scaffold/`, where each step's cache then decides by its own key whether the file still serves. Only files the scaffold folder lacks are placed, and files the assessment has rewritten since (newer in the assessment); the scaffold run's own files from an earlier run otherwise stay.
 
 - The `reference/` folder is copied.
-- For an assembly scaffolded from its input FASTA, the work folder `<name>_classification/` (except `scaffolding/`) and the caches `<name>.gc_content.tsv`, `<name>.gc_content.metadata.json`, `<name>.all_vs_ref.paf.gz` (with its `.args`) and `<name>.miniprot.paf.gz` are copied, and the read alignments (BAMs and their indexes) are hard-linked rather than copied. dnadis only ever replaces a BAM or its index, never rewrites one in place, so the link cannot change the assessment's copy.
+- For an assembly scaffolded from its input FASTA, the work folder `<name>_classification/` (except `scaffolding/`) and the caches `<name>.gc_content.tsv`, `<name>.gc_content.metadata.json`, `<name>.all_vs_ref.paf.gz` (with its `.args`), `<name>.miniprot.paf.gz` and `<name>.satellites.bed` (with its `.json`) are copied, and the read alignments (BAMs and their indexes) are hard-linked rather than copied. dnadis only ever replaces a BAM or its index, never rewrites one in place, so the link cannot change the assessment's copy.
 - For an assembly scaffolded from a broken FASTA, the kept depth alignment, and the per-haplotype alignment when its record matches, are lifted through the break AGP. An alignment inside one piece is renamed and shifted; one that crosses a cut, or lies in the N sequence trimmed from a piece end at a scaffold gap, is dropped, so depth dips by about one read length at each cut; `SA` tag entries are lifted or dropped the same way. The lifted alignment is `read_depth/aligned_reads.sorted.bam` with alignment records for the broken FASTA, and `read_depth/lifted_from.json` records the source alignment, the AGP and the broken FASTA, so a rerun reuses a matching lift. Only a break AGP can be lifted: each sequence is one `+` range of an input contig, as `misjoin break` writes it, the ranges lie within the aligned contigs, and the sequences and lengths are those of the broken FASTA. With another AGP, no `--agp` for a `--fasta` FASTA, or no kept alignment (`--no-keep-depth-bam`, or `cleanup` without `--keep-bams`), the reads are aligned again. Everything else for a broken assembly depends on contig names and boundaries and is recomputed; read alignment takes hours, the rest minutes.
 
 **Hi-C and curator evidence.** When the assessment was given Hi-C (`--hic`) or an assembly AGP (`--assembly-agp`, with `--assembly-agp-baseline`; see [Finding and breaking misjoins](#finding-and-breaking-misjoins)) for an assembly, `dnadis scaffold` scores every join it proposes with them, unless `--no-hic`. The contact index is the assessment's (`misjoin_work/hic/`) for an assembly scaffolded from its input FASTA; for a broken one it is built again with the break AGP composed after the lift to the input, in `<name>_classification/scaffolding/hic/` (one more pass over the BAM, a SLURM job with `--cluster`). Either is loaded only when a join or gap fill is to be scored. Without `--hic-agp`, a BAM reference is taken as the input contig of its name only at the same length.
@@ -572,6 +573,7 @@ The output is `<assembly>.misjoins.tsv` in each assembly's folder (columns in `d
 | `*.cobionts.tsv` | Detailed cobiont summary with taxonomic lineage (if cobionts detected) |
 | `*.rdna_annotations.tsv` | rRNA sub-feature annotations in TSV format (produced by default; skip with `--skip-rdna-consensus`) |
 | `*.rdna_arrays.tsv` | rDNA array locations per contig (produced when arrays are detected; skip with `--skip-rdna-consensus`) |
+| `*.satellites.bed` | Satellite arrays left out of the GC behind `gc_deviation`, on contigs with a reference assignment or of chromosome length; 0-based half-open, with a `.json` cache record (not written with `--no-gc-satellite-mask`) |
 
 ### GFF3 outputs
 

@@ -268,7 +268,8 @@ def seed_from_assess(results_dir: Path, scaffold_dir: Path, inputs: List[Scaffol
             n = _copy_missing(src / work, dst / work,
                               skip=lambda p: "scaffolding" in p.relative_to(src / work).parts)
             for suffix in ("gc_content.tsv", "gc_content.metadata.json", "all_vs_ref.paf.gz",
-                           "all_vs_ref.paf.gz.args", "miniprot.paf.gz"):
+                           "all_vs_ref.paf.gz.args", "miniprot.paf.gz", "satellites.bed",
+                           "satellites.bed.json"):
                 n += _copy_missing(src / f"{si.name}.{suffix}", dst / f"{si.name}.{suffix}")
             if n:
                 logger.info(f"{si.name}: {n} files of the assessment's work placed in {dst}")
