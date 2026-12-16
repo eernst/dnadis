@@ -7,7 +7,8 @@ Status: phases 1–2 implemented (`dnadis/hic/`, `dnadis/misjoin/hic.py`); phase
 
 Hybrid and triploid assemblies are scaffolded per subgenome set with YaHS and curated in
 PretextView. Their Hi-C is weak: a poor library, and pairs at MAPQ 0 wherever homeologous or
-haplotype copies are near-identical (A2 vs A2' at 98.6%). YaHS leaves chromosomes in pieces and
+haplotype copies are near-identical (98.6% between the two haplotypes of one subgenome in a test
+assembly). YaHS leaves chromosomes in pieces and
 makes some joins that no Hi-C supports. dnadis already calls misjoins from sister assemblies and
 long reads, and scaffolds by the reference. This adds Hi-C as a third, independent line of
 evidence, read from standard files only: a pre-aligned Hi-C BAM and AGP files. There is no sidecar
@@ -89,7 +90,7 @@ of the results folder, or `--work-dir`), plus a `.json` record with the BAM path
 the SHA-1 of every AGP used in the lift, the input sequences and lengths, `--hic-min-mapq`, the bin
 sizes and `HIC_INDEX_VERSION`. A matching record is reused; anything else rebuilds it. `cleanup`
 does not remove it (it removes only listed globs). Under `--cluster` the build is one job, submitted
-only when the cache is stale. Measured: 3–4 min and 1.5 GB for the La9669 BAMs (7.5–10 GB, 39–55 M
+only when the cache is stale. Measured: 3–4 min and 1.5 GB for 7.5–10 GB BAMs (39–55 M
 pairs), at about 0.2 M pairs/s with pysam.
 
 ## Phase 2: misjoin evidence
@@ -104,8 +105,8 @@ pairs), at about 0.2 M pairs/s with pysam.
 **Windows.** For W in (100 kb, 1 Mb): the crossing count `n` is the number of unique cis pairs with
 one mate on each side of x and the two at most h apart, with h = min(W, distance from x to the
 nearest other tested point or sequence end). A junction's window is also clipped to its two side
-runs, since the window must test this join and not a neighboring one. kss015 chr20 j2 shows why:
-it bounds a 70 kb insert, its 100 kb ratio is 0.006 and its unclipped 1 Mb ratio 0.85. `n_low`
+runs, since the window must test this join and not a neighboring one. A junction bounding a 70 kb
+insert of another chromosome shows why: its 100 kb ratio is 0.006 and its unclipped 1 Mb ratio 0.85. `n_low`
 counts low-class pairs the same way.
 
 **Expected.** Control points every `--hic-control-step` (20 kb) on the same sequence, at least h
@@ -119,14 +120,14 @@ f = min(h, 100 kb) (crossing pairs come mostly from near the point), is compared
 near-flank marginal at the controls. A flank below `--hic-anchor-min-ratio` (0.5) of it cannot test
 the join: flag `hic_low_mapq` when its all-class marginal is not low (pairs there but not placed
 uniquely), else `hic_low_coverage`. Controls are held to the same standard: those whose flanks fall
-below the threshold are dropped before the median and 5th percentile are taken. In the La9669 A2
-sets, where A2 and A2' are 98.6% identical and most pairs place at MAPQ < 10, unfiltered controls
+below the threshold are dropped before the median and 5th percentile are taken. In the scaffold
+sets of two haplotypes 98.6% identical, where most pairs place at MAPQ < 10, unfiltered controls
 had a 5th percentile of 1–5 pairs at 100 kb, which left almost every join without power.
 
 **Low-MAPQ crossing.** A window that would contradict, but whose crossing pairs at any MAPQ reach
 `--hic-support-ratio` × the controls' any-MAPQ median, is flagged `hic_low_mapq` and left
-uninformative: the join may be present, with its pairs placed on the other copy. (A2h2 scaffold_2
-at 5.87 Mb: 0 unique crossing pairs at 1 Mb against a median of 241, but 1,261 at low MAPQ.)
+uninformative: the join may be present, with its pairs placed on the other copy. (A join in one
+such set: 0 unique crossing pairs at 1 Mb against a median of 241, but 1,261 at low MAPQ.)
 
 **Verdict per window**, with power when `ctrl_p05 ≥ --hic-min-expected` (20 pairs), the controls
 suffice and both flanks are informative:
@@ -142,15 +143,15 @@ are calibrated on the validation sets before they are fixed; the defaults above 
 values.
 
 **Trans partners.** For each flank, the coarse bins within h, the strongest partner *end*: an end
-is the outer min(1 Mb, half the length) of another input sequence of at least 1 Mb (in kss015 a 616 kb repeat-rich contig, with little unique coverage, was every flank's partner otherwise), or of the same sequence when
+is the outer min(1 Mb, half the length) of another input sequence of at least 1 Mb (in one test assembly a 616 kb repeat-rich contig, with little unique coverage, was every flank's partner otherwise), or of the same sequence when
 farther than 1 Mb along it. The score is observed / expected. Expected is the product of the two
 ranges' factors, where a coarse bin's factor is its unique coverage × sqrt(2 × all unique trans
 pairs) / total unique coverage. Coverage, not the trans marginal, is the base: with trans marginals,
 the true partner end, which takes most of a flank's trans pairs, looked as expected as any other.
 The normalization keeps the largest chromosome from being every flank's partner, as raw counts make
-it in kss015. It also fixes end orientation where coverage is uneven: A2h2 scaffold_24's L end
-has 294 pairs with scaffold_14:L against 128 for its R end, but per unit coverage the contacts rise
-steadily toward the R end (0.013 → 0.09–0.19 per covered pair), and the table ranks s14L–s24R
+it in one test assembly. It also fixes end orientation where coverage is uneven: one scaffold's L end
+has 294 pairs with its partner's end against 128 for its R end, but per unit coverage the contacts
+rise steadily toward the R end (0.013 → 0.09–0.19 per covered pair), and the table ranks the R end
 first.
 
 **Rules** (`apply_hic()`, after reads and partner reads, before `apply_read_power()`; `Hi-C` means
@@ -190,8 +191,8 @@ it they are reviewed. Hi-C still never breaks a join by itself.
   joins; joins that are not junctions are reported, never broken (no sister test there).
 * `<name>/<name>.hic_ends.tsv`: for every pair of sequence ends (sequences ≥ `--hic-min-end-seq`,
   1 Mb), the unique contacts, obs/exp, the percentile of obs/exp among all end pairs of the
-  assembly, and whether each end is the other's best partner. This is the end-link table of
-  `end_links.py`, normalized, and the scoring primitive phase 3 uses.
+  assembly, and whether each end is the other's best partner. This is a coverage-normalized
+  end-link table, and the scoring primitive phase 3 uses.
 
 ## Phase 3: scaffold (second round)
 
@@ -254,19 +255,23 @@ inexact at bin edges.
   join and fill is a row of `<name>.scaffold_joins.tsv`; `scaffold_exclusion` gains
   `hic_other_partner`, `curator_break`, `hic_gap_supported` and `curator_join_gap`.
 
-## Validation (SLURM `-p cpuq --qos=cpu_snice`, scratch in `$TMPDIR`, nothing written into asm-workflow results)
+## Validation (SLURM, scratch in `$TMPDIR`)
 
-* **La9669** `04-yahs.{A2h1,P2}` scaffolds with `03-hic/<set>/*.hic.qsorted.bam` and
-  `*_scaffolds_final.agp`, against the lineage synthetic reference.
-  * `hic_ends.tsv` should show chr5 (three pieces), chr6 (two) and P2 chr20 end pairs as
-    uninformative or unsupported.
-  * A2h1 scaffold_14 + scaffold_26 (chr11) should be strongly supported (raw 707 vs end-pair
-    median 45), with A2h2 s14+s24 and s3+s26 as a cross-check.
-  * Signal ratio between the A2 and P2 sets should be about 7×.
-* **kss015** chr20: j2 contradicts at both clipped windows; j1 is reported.
-* **La2018** h2tg000007l (A1 chr21 / A2 chr3 chimera at ~640 kb in a shared repeat array), once
-  the rerun's 04-yahs outputs (after 2026-12-15) exist: contradicts at the junction, or
-  uninformative if the array swallows the windows.
+Three test assemblies:
+
+* **Test assembly 1**, a triploid scaffolded per set with YaHS: the two haplotypes of one subgenome
+  (hap1, hap2; 98.6% identical) and the third copy (sub2), each with its Hi-C BAM and YaHS AGP,
+  against a synthetic lineage reference.
+  * `hic_ends.tsv` should show the pieces of three chromosomes YaHS left apart as uninformative or
+    unsupported.
+  * A join a curator made in hap1 should be strongly supported (raw 707 vs end-pair median 45), with
+    two joins in hap2 as a cross-check.
+  * Signal ratio between the haplotype sets and sub2 should be about 7×.
+* **Test assembly 2**, haplotype-resolved: a junction bounding a 70 kb insert of another chromosome
+  contradicts at both clipped windows; the junction at its other end is reported.
+* **Test assembly 3**, a hybrid with a contig joining chromosomes of two subgenomes at ~640 kb in a
+  shared repeat array: contradicts at the junction, or uninformative if the array swallows the
+  windows.
 * Unit tests: AGP parsing, composition and snapping on synthetic AGPs. Pair streaming on a tiny
   pysam-written name-sorted BAM (duplicates, secondary, supplementary, unmapped mates, MAPQ
   classes). Crossing counts vs brute force. Window clipping. Verdicts and every rule in the table.
@@ -275,33 +280,36 @@ inexact at bin edges.
 
 ### Results (2026-12-15)
 
-Runs under `dnadis/hic_validation/` of the project tree (drivers `run_*.sh`, code from exported commits).
+Runs on SLURM, with code from exported commits.
 
-* **Index.** La9669 A2h1/A2h2/P2 (7.5–10 GB BAMs, 39–55 M pairs): 3–4 min, 1.3–1.6 GB each. Only 11% of
-  A2 pairs and 34% of P2 pairs are unique at MAPQ ≥ 10 (A2 and A2' are 98.6% identical). kss015 (48 GB, 262 M
+* **Index.** Test assembly 1 (7.5–10 GB BAMs, 39–55 M pairs): 3–4 min, 1.3–1.6 GB each. Only 11% of
+  the haplotype sets' pairs and 34% of sub2's are unique at MAPQ ≥ 10. Test assembly 2 (48 GB, 262 M
   pairs): 19–22 min, 2.4 GB.
-* **La9669 YaHS joins** (`dnadis assess` on the three scaffold sets, sisters the run plus
-  `collab_vs_dips_A+P+T`, `--misjoin-break-scaffold-gaps`). Of 270/295/226 joins, 221/245/196 are supported,
-  none contradicted, the rest uninformative (mostly `hic_low_mapq`). All 33 junctions are `sister_supported`,
-  and Hi-C supports most and contradicts none, so no call changed.
-* **End pairs.** A2h1 scaffold_14:L–scaffold_26:R ranks first (obs/exp 277, strong). A2h2 ranks s3R–s26R and
-  s14L–s24R first (both strong). The raw counts in `end_links.py` favored the L ends of s24 and s26, but those
-  ends have more coverage: per unit coverage, contacts rise toward the R ends. The unjoined pieces read as
-  expected: A2h1 chr5 s16L–s24R is strong, while s21 is not linked to either; chr6 s11R–s22L is strong; chr20
-  s19–s25 sits at the 75th percentile; P2 chr20P s19R–s22L is mutual best but at the 86th percentile only.
-* **kss015 chr20.** j2 (the gap end of the 70 kb chr17A insert) contradicts: 46 pairs at the 65–70 kb window
-  clipped to the insert, against a control median of 908–972. Unclipped, it would read as low MAPQ, with a 1 Mb
-  ratio of 0.70. Its call is `insertion`, so it is flagged and stays `review`. j1 is `hic_low_coverage` (near
-  flank 0.29 of controls) and stays a split-read `break`. Hi-C changed no kss015 call compared with the same
-  run without it. Partner ends point to chr17:L once short sequences are excluded.
-* **La2018.** The 202612.02 rerun already cuts h2tg000007l at 640 kb (b1 in A2 scaffold_2, b2 in A1
-  scaffold_20), so there is no junction left to test.
+* **Test assembly 1, YaHS joins** (`dnadis assess` on the three scaffold sets, sisters the run plus a
+  cohort of related assemblies, `--misjoin-break-scaffold-gaps`). Of 270/295/226 joins, 221/245/196 are
+  supported, none contradicted, the rest uninformative (mostly `hic_low_mapq`). All 33 junctions are
+  `sister_supported`, and Hi-C supports most and contradicts none, so no call changed.
+* **End pairs.** In hap1 the expected end pair ranks first (obs/exp 277, strong); in hap2 the two
+  expected pairs rank first (both strong). Raw counts favored the other end of two of these
+  scaffolds, but those ends have more coverage: per unit coverage, contacts rise toward the ends the
+  table ranks. The unjoined pieces read as expected: of three pieces of one chromosome, two ends are
+  strongly linked and the third piece is linked to neither; the two pieces of another are strongly
+  linked; a third pair sits at the 75th percentile; in sub2 one pair is mutual best but at the 86th
+  percentile only.
+* **Test assembly 2, the 70 kb insert.** The junction at its gap end contradicts: 46 pairs at the
+  65–70 kb window clipped to the insert, against a control median of 908–972. Unclipped, it would read
+  as low MAPQ, with a 1 Mb ratio of 0.70. Its call is `insertion`, so it is flagged and stays `review`.
+  The junction at the other end is `hic_low_coverage` (near flank 0.29 of controls) and stays a
+  split-read `break`. Hi-C changed no call compared with the same run without it. Partner ends point
+  to the insert's own chromosome once short sequences are excluded.
+* **Test assembly 3.** A rerun of its assembly already cuts the chimeric contig at 640 kb (one break
+  in each subgenome's scaffold), so there is no junction left to test.
 
 ### Phase 3 results (2026-12-15)
 
-`dnadis scaffold` on the YaHS assessment above of a triploid test assembly (three scaffold sets:
-the two haplotypes of one subgenome, hap1 and hap2, and the third copy, sub2; each with its Hi-C
-BAM and YaHS AGP; scaffolded from the input FASTAs, 16 min with `--cluster`). Every join RagTag
+`dnadis scaffold` on the YaHS assessment of test assembly 1 above (three scaffold sets, hap1, hap2
+and sub2, each with its Hi-C BAM and YaHS AGP; scaffolded from the input FASTAs, 16 min with
+`--cluster`). Every join RagTag
 proposed, and every gap fill, is in `scaffold_joins.tsv`:
 
 | Set | Joins scored | Accept | Reference | Veto |
