@@ -105,8 +105,9 @@ def _agp_gap_line(
     scaffold_end: int,
     part_number: int,
     gap_length: int,
+    evidence: str = "align_genus",
 ) -> str:
-    """Create an AGP N (gap) line."""
+    """Create an AGP N (gap) line (``evidence``: its linkage evidence)."""
     return "\t".join(map(str, [
         scaffold_name,
         scaffold_start,
@@ -116,13 +117,14 @@ def _agp_gap_line(
         gap_length,
         "scaffold",
         "yes",
-        "align_genus",
+        evidence or "align_genus",
     ]))
 
 
 # A scaffold is laid out as a list of parts: ("W", component, beg, end,
 # orientation) with 1-based inclusive component coordinates, or a gap,
-# ("N", "", 0, 0, "").  A contig with fragments placed into its input gaps
+# ("N", evidence, 0, 0, ""), with the AGP linkage evidence of the join it
+# makes (empty: ``align_genus``).  A contig with fragments placed into its input gaps
 # is a "composite": its parts in its own forward orientation, which replace
 # its full-length W part wherever the contig is laid out.
 _Part = Tuple[str, str, int, int, str]
@@ -169,7 +171,7 @@ def _render_parts(
     for kind, comp, beg, end, orient in parts:
         if kind == "N":
             if gap_size > 0 and rows and rows[-1][0] == "W":
-                rows.append(("N", 0, 0, "", 0, 0, ""))
+                rows.append(("N", 0, 0, comp, 0, 0, ""))
                 pieces.append("N" * gap_size)
             continue
         seq = query_seqs.get(comp, "")
@@ -189,7 +191,9 @@ def _render_parts(
     for part_num, (row, piece) in enumerate(zip(rows, pieces), start=1):
         end_pos = pos + len(piece) - 1
         if row[0] == "N":
-            agp_lines.append(_agp_gap_line(scaffold_name, pos, end_pos, part_num, gap_size))
+            agp_lines.append(_agp_gap_line(
+                scaffold_name, pos, end_pos, part_num, gap_size, row[3] or "align_genus",
+            ))
         else:
             _, _, _, comp, beg, end, orient = row
             agp_lines.append(_agp_component_line(
@@ -424,6 +428,7 @@ def _place_fragments_in_gaps(
     query_gaps: Dict[str, List[Tuple[int, int]]],
     ref_blocks: Dict[Tuple[str, str], List[_RefBlock]],
     query_lengths: Dict[str, int],
+    hic=None,
 ) -> Tuple[Dict[str, List[_Part]], Dict[str, str], Dict[str, str]]:
     """Place fragments into the input scaffold gaps of anchor contigs.
 
@@ -443,6 +448,13 @@ def _place_fragments_in_gaps(
     fragments are placed.  Each filled gap becomes fragment(s) between
     gaps of the scaffolder's gap size.
 
+    With ``hic`` (a ``ScaffoldHic``), no fragment goes into a locked gap
+    (``ScaffoldHic.gap_lock()``: a curator join, or Hi-C supporting the
+    join of the two sides), and the joins of the fragments placed are scored
+    (``ScaffoldHic.fill()``): a fragment of a vetoed join is not placed
+    (``hic_other_partner``), and the gaps of accepted joins carry
+    ``proximity_ligation`` evidence.
+
     Args:
         anchors: chrom_assigned contigs of the group (original names).
         fragments: Other group members that may be placed.
@@ -456,8 +468,9 @@ def _place_fragments_in_gaps(
         its parts with fragments in its gaps, ``placed`` maps each placed
         fragment to a log description, and ``unplaced`` maps each fragment
         that was not placed to ``chimeric_fragment``, ``gap_ambiguous`` (it
-        fits several gaps, or overlaps another fragment fitting the same gap)
-        or ``no_gap_bracket``.
+        fits several gaps, or overlaps another fragment fitting the same gap),
+        ``no_gap_bracket``, or with ``hic`` ``curator_join_gap``,
+        ``hic_gap_supported`` or ``hic_other_partner``.
     """
     brackets: List[_GapBracket] = []
     for anchor in anchors:
@@ -510,7 +523,9 @@ def _place_fragments_in_gaps(
         shorter = min(a[1] - a[0], b[1] - b[0])
         return ov / shorter if shorter > 0 else 0.0
 
-    fills: Dict[str, List[Tuple[Tuple[int, int], List[Tuple[str, str]]]]] = defaultdict(list)
+    fills: Dict[str, List[Tuple[Tuple[int, int], List[Tuple[str, str]], List[str]]]] = (
+        defaultdict(list)
+    )
     placed: Dict[str, str] = {}
     for (anchor, gap), entries in sorted(by_gap.items()):
         frags = [f for _, f, _ in entries]
@@ -523,6 +538,21 @@ def _place_fragments_in_gaps(
             continue
         br = bracket_of[(anchor, gap)]
         oriented = [(f, orient) for _, f, orient in sorted(entries)]
+        evidence = [""] * (len(oriented) + 1)
+        if hic is not None:
+            lock = hic.gap_lock(anchor, gap)
+            if lock:
+                for f in frags:
+                    unplaced[f] = lock
+                logger.info(
+                    f"Not placing {', '.join(frags)} into gap {anchor}:{gap[0] + 1}-{gap[1]}: "
+                    + ("a curator join" if lock == "curator_join_gap"
+                       else "Hi-C supports the join of its two sides")
+                )
+                continue
+            oriented, evidence = _hic_fill(hic, anchor, gap, oriented, unplaced, query_lengths)
+            if not oriented:
+                continue
         for f, orient in oriented:
             fs, fe = footprint[f]
             placed[f] = (
@@ -530,22 +560,68 @@ def _place_fragments_in_gaps(
                 f"{br.left_ref + 1:,} {br.left_strand} / {br.right_ref + 1:,} "
                 f"{br.right_strand}; fragment {fs + 1:,}-{fe:,}, placed {orient})"
             )
-        fills[anchor].append((gap, oriented))
+        fills[anchor].append((gap, oriented, evidence))
 
     composites: Dict[str, List[_Part]] = {}
     for anchor, gap_fills in fills.items():
         parts: List[_Part] = []
         prev = 0
-        for (gs, ge), oriented in sorted(gap_fills):
+        for (gs, ge), oriented, evidence in sorted(gap_fills):
             parts.append(("W", anchor, prev + 1, gs, "+"))
-            for f, orient in oriented:
-                parts.append(_GAP_PART)
+            for (f, orient), ev in zip(oriented, evidence):
+                parts.append(("N", ev, 0, 0, ""))
                 parts.append(("W", f, 1, query_lengths[f], orient))
-            parts.append(_GAP_PART)
+            parts.append(("N", evidence[-1], 0, 0, ""))
             prev = ge
         parts.append(("W", anchor, prev + 1, query_lengths[anchor], "+"))
         composites[anchor] = parts
     return composites, placed, unplaced
+
+
+def _hic_fill(
+    hic,
+    anchor: str,
+    gap: Tuple[int, int],
+    oriented: List[Tuple[str, str]],
+    unplaced: Dict[str, str],
+    query_lengths: Dict[str, int],
+) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """The fragments of one gap fill that stay, and the linkage evidence of
+    each of their joins (one more than fragments), after leaving out a
+    fragment of each vetoed join in turn: next to a flank, the fragment;
+    between two fragments, as ``choose_out()`` decides."""
+    from dnadis.hic import joins as hj
+    from dnadis.hic.scaffold_joins import EVIDENCE_HIC, EVIDENCE_REFERENCE, choose_out
+
+    chain = list(oriented)
+    rows = []
+    while chain:
+        scores = hic.fill(anchor, gap, chain)
+        k = next((i for i, js in enumerate(scores) if js.verdict == hj.VETO), None)
+        if k is None:
+            break
+        js = scores[k]
+        if k == 0:
+            out = chain[0][0]
+        elif k == len(chain):
+            out = chain[-1][0]
+        else:
+            out = choose_out(js, chain[k - 1][0], chain[k][0], {c for c, _ in chain},
+                             query_lengths)
+        unplaced[out] = js.reason
+        rows.append(hj.join_row(anchor, "gap_fill", js, f"not_placed:{out}"))
+        logger.info(f"Not placing {out} into gap {anchor}:{gap[0] + 1}-{gap[1]}: Hi-C links "
+                    f"its end elsewhere ({js.left} - {js.right}: {js.verdict})")
+        chain = [x for x in chain if x[0] != out]
+    if not chain:
+        hic.add_rows(rows)
+        return [], []
+    evidence = []
+    for js in scores:
+        rows.append(hj.join_row(anchor, "gap_fill", js, "joined"))
+        evidence.append(EVIDENCE_HIC if js.verdict == hj.ACCEPT else EVIDENCE_REFERENCE)
+    hic.add_rows(rows)
+    return chain, evidence
 
 
 # ---------------------------------------------------------------------------
@@ -784,6 +860,7 @@ def _builtin_scaffold(
     footprints: Optional[Dict[str, Tuple[int, int]]] = None,
     telomeres: Optional[Dict[str, Tuple[bool, bool]]] = None,
     contig_ends: Optional[Dict[str, Tuple[int, int]]] = None,
+    hic=None,
 ) -> Tuple[str, List[str], Dict[str, str], Dict[str, Optional[str]], Dict[str, bool]]:
     """Built-in scaffolder: sort contigs by reference position midpoint.
 
@@ -809,6 +886,8 @@ def _builtin_scaffold(
         telomeres: Contig -> (5', 3') telomere calls on its input strand.
         contig_ends: Contig -> reference positions of its 5' and 3' ends
             (``_contig_ends``).
+        hic: ``GroupHic`` scoring the joins with Hi-C (``_guard_layout``);
+            the components it leaves out are in ``hic.excluded``.
 
     Returns:
         Tuple of (scaffolded_sequence, agp_lines, out_of_order,
@@ -830,11 +909,12 @@ def _builtin_scaffold(
     layout = [(c, "-" if orientations.get(c, False) else "+") for c in order]
     flip, out_of_order, telomere_inward = _guard_layout(
         layout, fragments or set(), footprints or {}, telomeres or {}, contig_ends,
-        {c: len(sequences[c]) for c in order},
+        {c: len(sequences[c]) for c in order}, hic=hic,
     )
+    hic_out = hic.excluded if hic is not None else {}
     parts: List[_Part] = []
     for contig, orient in layout:
-        if contig in out_of_order or contig in telomere_inward:
+        if contig in out_of_order or contig in telomere_inward or contig in hic_out:
             continue
         if parts:
             parts.append(_GAP_PART)
@@ -842,7 +922,8 @@ def _builtin_scaffold(
             orient = _FLIP[orient]
         parts.append(("W", contig, 1, len(sequences[contig]), orient))
     seq, agp_lines = _render_parts(
-        scaffold_name, _expand_composites(parts, composites or {}), sequences, gap_size,
+        scaffold_name, _expand_composites(_annotate_gaps(parts, hic), composites or {}),
+        sequences, gap_size,
     )
     return seq, agp_lines, out_of_order, telomere_inward, flip
 
@@ -1057,6 +1138,7 @@ def _guard_layout(
     telomeres: Dict[str, Tuple[bool, bool]],
     contig_ends: Optional[Dict[str, Tuple[int, int]]] = None,
     lengths: Optional[Dict[str, int]] = None,
+    hic=None,
 ) -> Tuple[Dict[str, bool], Dict[str, str], Dict[str, Optional[str]]]:
     """Components to leave out of, and to reverse in, a scaffold layout
     (RagTag's or the built-in ordering).
@@ -1072,6 +1154,11 @@ def _guard_layout(
     checks are repeated until no further component is left out for
     telomeres; the components to reverse are those of the final layout.
 
+    With ``hic`` (a ``hic.scaffold_joins.GroupHic``), the joins of the
+    layout left are then scored, and a component of a vetoed join (Hi-C
+    links its end elsewhere, or the join rejoins a curator break) is left out
+    too, recorded in ``hic.excluded``; the checks are repeated after each.
+
     Returns:
         (reversed, out_of_order, telomere_inward): components to reverse
         (-> True at the scaffold start, False at its end), fragments out of
@@ -1081,13 +1168,37 @@ def _guard_layout(
     """
     telomere_inward: Dict[str, Optional[str]] = {}
     while True:
-        base = [x for x in layout if x[0] not in telomere_inward]
+        base = [x for x in layout if x[0] not in telomere_inward
+                and (hic is None or x[0] not in hic.excluded)]
         out_of_order = _out_of_order_fragments([c for c, _ in base], fragments, footprints)
         kept = [x for x in base if x[0] not in out_of_order]
         left_out, flip = _telomere_conflicts(kept, telomeres, footprints, contig_ends, lengths)
-        if not left_out:
-            return flip, out_of_order, telomere_inward
-        telomere_inward |= left_out
+        if left_out:
+            telomere_inward |= left_out
+            continue
+        if hic is not None and hic.veto([(c, _FLIP[o] if c in flip else o) for c, o in kept]):
+            continue
+        return flip, out_of_order, telomere_inward
+
+
+def _annotate_gaps(parts: List[_Part], hic) -> List[_Part]:
+    """A scaffold layout with the gaps between its components carrying the
+    linkage evidence of their joins (``hic.evidence()``), one gap per join;
+    *parts* unchanged without ``hic``."""
+    if hic is None:
+        return parts
+    out: List[_Part] = []
+    last: Optional[_Part] = None
+    gap = False
+    for part in parts:
+        if part[0] == "N":
+            gap = last is not None
+            continue
+        if last is not None and gap:
+            out.append(("N", hic.evidence((last[1], last[4]), (part[1], part[4])), 0, 0, ""))
+        out.append(part)
+        last, gap = part, False
+    return out
 
 
 def _run_ragtag_scaffold(
@@ -1155,6 +1266,7 @@ def _scaffold_from_ragtag_agp(
     footprints: Optional[Dict[str, Tuple[int, int]]] = None,
     telomeres: Optional[Dict[str, Tuple[bool, bool]]] = None,
     contig_ends: Optional[Dict[str, Tuple[int, int]]] = None,
+    hic=None,
 ) -> Tuple[Optional[str], List[str], List[str], Dict[str, str], Dict[str, Optional[str]], Dict[str, bool]]:
     """Build scaffold sequence + dnadis-style AGP lines from RagTag's AGP.
 
@@ -1192,6 +1304,8 @@ def _scaffold_from_ragtag_agp(
             is a contig with telomeres at both ends (``_telomere_conflicts``).
         contig_ends: Contig -> reference positions of its 5' and 3' ends
             (``_contig_ends``).
+        hic: ``GroupHic`` scoring the joins with Hi-C (``_guard_layout``);
+            the components it leaves out are in ``hic.excluded``.
 
     Returns:
         Tuple of (scaffold_seq, agp_lines, unplaced, out_of_order,
@@ -1231,14 +1345,16 @@ def _scaffold_from_ragtag_agp(
     flip, out_of_order, telomere_inward = _guard_layout(
         [(r[1], r[4]) for r in placed if r[0] == "W"],
         fragments or set(), footprints or {}, telomeres or {}, contig_ends,
-        {r[1]: r[3] - r[2] + 1 for r in placed if r[0] == "W"},
+        {r[1]: r[3] - r[2] + 1 for r in placed if r[0] == "W"}, hic=hic,
     )
+    hic_out = hic.excluded if hic is not None else {}
     # _render_parts drops the gaps left at the ends or doubled.
     placed = [
         (k, c, b, e, _FLIP[o]) if k == "W" and c in flip else (k, c, b, e, o)
         for (k, c, b, e, o) in placed
-        if not (k == "W" and (c in out_of_order or c in telomere_inward))
+        if not (k == "W" and (c in out_of_order or c in telomere_inward or c in hic_out))
     ]
+    placed = _annotate_gaps(placed, hic)
 
     if not any(r[0] == "W" for r in placed):
         return None, [], unplaced, out_of_order, telomere_inward, flip
@@ -1329,6 +1445,8 @@ class _ScaffoldGroupResult:
     out_of_order: Dict[str, str] = field(default_factory=dict)
     # Components left out because a telomere would face into the scaffold.
     telomere_inward: Dict[str, Optional[str]] = field(default_factory=dict)
+    # Components left out for Hi-C or a curator break -> the reason.
+    hic_excluded: Dict[str, str] = field(default_factory=dict)
 
 
 def _scaffold_group(
@@ -1350,6 +1468,7 @@ def _scaffold_group(
     footprints: Optional[Dict[str, Tuple[int, int]]] = None,
     telomeres: Optional[Dict[str, Tuple[bool, bool]]] = None,
     contig_ends: Optional[Dict[str, Tuple[int, int]]] = None,
+    hic=None,
 ) -> _ScaffoldGroupResult:
     """Scaffold a single multi-contig group (RagTag or built-in fallback).
 
@@ -1382,6 +1501,8 @@ def _scaffold_group(
             out of the scaffold (``_telomere_conflicts``).
         contig_ends: Contig -> reference positions of its 5' and 3' ends
             (``_contig_ends``), which decide whether such a contig is reversed.
+        hic: ``ScaffoldHic`` of the assembly: joins are scored with Hi-C,
+            and a component of a vetoed join is left out.
 
     Returns:
         _ScaffoldGroupResult with scaffold sequence, AGP lines, and confidences.
@@ -1445,11 +1566,12 @@ def _scaffold_group(
             )
 
             if agp_path:
+                gh = hic.group(scaffold_name) if hic is not None else None
                 (scaffold_seq, agp_lines, unplaced, out_of_order,
                  telomere_inward, telomere_reversed) = _scaffold_from_ragtag_agp(
                     agp_path, query_seqs, scaffold_name, gap_size, ref_seq_key,
                     composites=composites, fragments=fragments, footprints=footprints,
-                    telomeres=telomeres, contig_ends=contig_ends,
+                    telomeres=telomeres, contig_ends=contig_ends, hic=gh,
                 )
                 conf_path = ragtag_dir / "ragtag.scaffold.confidence.txt"
                 confidences = _parse_ragtag_confidence(conf_path)
@@ -1471,6 +1593,12 @@ def _scaffold_group(
                     result.telomere_inward = telomere_inward
                     for contig in telomere_inward:
                         confidences.pop(contig, None)
+                    if gh is not None:
+                        _log_hic_excluded(scaffold_name, gh)
+                        result.hic_excluded = dict(gh.excluded)
+                        gh.commit()
+                        for contig in gh.excluded:
+                            confidences.pop(contig, None)
                     # RagTag's orientation confidence is the share of aligned
                     # bp supporting the orientation it chose; a reversed
                     # contig gets the share supporting the one written.
@@ -1497,6 +1625,7 @@ def _scaffold_group(
             logger.warning(f"{scaffold_name}: reference sequence not found, falling back")
 
     # Fallback: built-in scaffolder (no RagTag confidences)
+    gh = hic.group(scaffold_name) if hic is not None else None
     scaffold_seq, agp_lines, out_of_order, telomere_inward, telomere_reversed = _builtin_scaffold(
         contig_names=contig_names,
         sequences=query_seqs,
@@ -1510,15 +1639,28 @@ def _scaffold_group(
         footprints=footprints,
         telomeres=telomeres,
         contig_ends=contig_ends,
+        hic=gh,
     )
     if scaffold_seq:
         _log_out_of_order(scaffold_name, out_of_order, footprints or {})
         _log_telomere_layout(scaffold_name, telomere_inward, telomere_reversed, telomeres or {})
         result.out_of_order = out_of_order
         result.telomere_inward = telomere_inward
+        if gh is not None:
+            _log_hic_excluded(scaffold_name, gh)
+            result.hic_excluded = dict(gh.excluded)
+            gh.commit()
         result.scaffold_seq = scaffold_seq
         result.agp_lines = agp_lines
     return result
+
+
+def _log_hic_excluded(scaffold_name: str, gh) -> None:
+    for contig, reason in gh.excluded.items():
+        why = ("it would rejoin a curator break" if reason == "curator_break"
+               else "Hi-C links its end to another sequence end")
+        logger.info(f"{scaffold_name}: leaving {contig} out of the scaffold: {why} "
+                    f"(see scaffold_joins.tsv)")
 
 
 def _log_out_of_order(
@@ -1605,6 +1747,7 @@ def scaffold_chromosomes(
     no_join: Optional[Set[str]] = None,
     query_gaps: Optional[Dict[str, List[Tuple[int, int]]]] = None,
     macro_block_rows=None,
+    hic=None,
 ) -> Tuple[Dict[str, str], List[str], Dict[str, Tuple[float, float, float]]]:
     """Produce scaffolded chromosome pseudomolecules.
 
@@ -1658,6 +1801,13 @@ def scaffold_chromosomes(
             a gap.
         macro_block_rows: Macro block tuples from chain parsing, which give
             the reference positions of gap flanks and fragments.
+        hic: ``hic.scaffold_joins.ScaffoldHic`` of the assembly (Hi-C and
+            curator edits): locked gaps get no fragment, a component or
+            fragment of a vetoed join is left out (``scaffold_exclusion`` =
+            ``hic_other_partner``, ``curator_break``, ``hic_gap_supported``
+            or ``curator_join_gap``), gaps of joins Hi-C accepts carry
+            ``proximity_ligation`` evidence, and every join scored is in
+            ``hic.rows``.
 
     Returns:
         Tuple of (scaffolded_sequences, agp_lines, scaffold_confidences) where:
@@ -1736,6 +1886,8 @@ def scaffold_chromosomes(
     composites: Dict[str, List[_Part]] = {}
     gap_unplaced: Dict[str, str] = {}
     ref_blocks = _index_ref_blocks(macro_block_rows)
+    if hic is not None:
+        hic.gaps = query_gaps or {}
     if query_gaps:
         query_lengths = {name: len(seq) for name, seq in query_seqs.items()}
         for (ref_id, grp), members in sorted(groups.items()):
@@ -1748,7 +1900,7 @@ def scaffold_chromosomes(
             if not gapped or not fragments:
                 continue
             fills, placed, unplaced = _place_fragments_in_gaps(
-                gapped, fragments, ref_id, query_gaps, ref_blocks, query_lengths,
+                gapped, fragments, ref_id, query_gaps, ref_blocks, query_lengths, hic=hic,
             )
             composites.update(fills)
             gap_unplaced.update(unplaced)
@@ -1894,8 +2046,12 @@ def scaffold_chromosomes(
         work_list.append((scaffold_name, ref_id, contig_names))
 
     out_of_order: Dict[str, str] = {}
+    hic_excluded: Dict[str, str] = {}
 
     def _collect_group_result(result: _ScaffoldGroupResult) -> None:
+        for contig, reason in result.hic_excluded.items():
+            clf_lookup[contig].scaffold_exclusion = reason
+        hic_excluded.update(result.hic_excluded)
         for contig, neighbour in result.out_of_order.items():
             clf_lookup[contig].scaffold_exclusion = "out_of_reference_order"
             nb = clf_lookup.get(neighbour)
@@ -1962,6 +2118,7 @@ def scaffold_chromosomes(
                 gap_size=gap_size,
                 assembly_context=_asm_ctx,
                 composites=composites,
+                hic=hic,
                 **_guard_args(ref_id, contig_names),
             )
             _collect_group_result(result)
@@ -1993,6 +2150,7 @@ def scaffold_chromosomes(
                     gap_size=gap_size,
                     assembly_context=_asm_ctx,
                     composites=composites,
+                    hic=hic,
                     **_guard_args(r_id, c_names),
                 )
 
@@ -2033,6 +2191,8 @@ def scaffold_chromosomes(
                 if clf.original_name in own_copies
                 else f"within {out_of_order[clf.original_name]} on the reference, not joined:"
                 if clf.original_name in out_of_order
+                else f"{hic_excluded[clf.original_name]}, not joined:"
+                if clf.original_name in hic_excluded
                 else "telomere would face into the scaffold, not joined:"
                 if telomere_inward.get(clf.original_name, "") is None
                 else f"beyond the telomere of {telomere_inward[clf.original_name]}, not joined:"
