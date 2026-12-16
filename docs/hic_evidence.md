@@ -240,8 +240,12 @@ inexact at bin edges.
   component a veto leaves out; they no longer decide whether a veto happens.
 * **Power veto.** The controls are pairs of adjacent stretches of the join's two sizes inside
   sequences, every max(size) along each sequence, never spanning an input gap, with both stretches
-  at least half the median coverage of such stretches. Each control's pairs divided by its
-  coverage-factor product, times the join's, is what the join would show if real. Missing
+  at 0.5–2× the median coverage of such stretches. Each control's pairs divided by its
+  coverage-factor product, times the join's, is what the join would show if real. Coverage
+  factors are capped per bin at `coverage_cap` (2) × the median bin's: a collapsed repeat (a
+  satellite, knob or rDNA array assembled as one copy) has coverage scaled by its copy number, but
+  its pairs with its neighbor are not (one 100 kb bin at 167× median coverage at the end of a
+  short contig made a real maize join expect 29× too many pairs). Missing
   sequence at a join lowers that (measured on the triploid test assemblies, 1 Mb stretches keep 0.85 of
   their pairs across 100 kb, 0.42 across 1 Mb, 0.26 across 2 Mb, 0.10 across 5 Mb and 0.035
   across 10 Mb; 200 kb stretches keep 0.16 across 1 Mb and 0.03 across 5 Mb), so the test is
@@ -253,7 +257,7 @@ inexact at bin edges.
   the join is `reference` with reason `hic_low_power`. A weak join that is present (more than
   about 0.1 of an adjacent join's pairs) is never vetoed, nor one whose stretches have too
   little unique coverage to tell.
-* The thresholds (99th percentile, 2×, 95th, 0.1, 0.001, 10 pairs) are constants of
+* The thresholds (99th percentile, 2×, 95th, 0.1, 0.001, 10 pairs, coverage cap 2×) are constants of
   `JoinParams`, not options; `dnadis scaffold --no-hic` turns the scoring off.
 * **Which component a veto leaves out.** When one end is pulled to a rival on another component
   of the same layout (or gap-fill chain), the component it was joined to is its odd partner and
@@ -383,3 +387,67 @@ proposed, and every gap fill, is in `scaffold_joins.tsv`:
   would be lost: at 300 kb the rival of the 1 Mb end beside the 636 kb fragment falls below
   `partner_min_pairs` (10), and the fragment (0 pairs) would be placed on the reference alone.
   This led to the matched-size accept and the power veto above.
+
+### Matched-size accept and power veto (2026-12-16)
+
+Scored on three plant assemblies with chromosome-scale contigs, a Hi-C BAM and a curated release:
+one sorghum and two maize. At MAPQ ≥ 10 the sorghum index keeps 96 M pairs (24% of pairs, 132 k
+per Mb), maize 1 122 M (7%, 50 k per Mb) and maize 2 294 M (18%, 132 k per Mb).
+
+* **Truth set.** Contigs of 20 Mb or more were cut on coarse-bin boundaries into blocks of eight
+  pieces of 100, 200, 300 and 500 kb and 1 and 2 Mb (up to six blocks per contig, at least 2 Mb
+  apart), so the cut index is the contig index relabeled, with exact counts. Joins: true
+  neighbors, true with a long neighbor, true with one piece flipped, skips of 1, 2 and 5 pieces,
+  and pieces of different contigs (trans). Shares of all joins of a kind, for pieces of 200 kb
+  to 2 Mb (100 kb pieces, with one-bin ends, are untestable under both scorings), previous
+  scoring → this one:
+
+  | | Sorghum | Maize 1 | Maize 2 |
+  |---|---|---|---|
+  | True, accepted | 99–100 → 99–100% | 89–95 → 88–95% | 99–100 → 98–100% |
+  | True, vetoed | 0 → 0% | 0–3 → 0% | 0–1 → 0% |
+  | True, untestable | 0 → 0–1% | 0 → 5–11% | 0 → 0–1% |
+  | Flipped piece < 1 Mb, accepted | 99–100 → 0–1% | 88–90 → 1–4% | 98–100 → 1–4% |
+  | Skip 1 < 1 Mb, accepted | 98–99 → 2–4% | 88 → 2–4% | 96–99 → 4–6% |
+  | Skips ≥ 1 Mb, vetoed | 64–100 → 0% | 87–96 → 0–10% | 96–100 → 0–17% |
+  | Trans, vetoed | 100 → 86–100% | 98–100 → 74–84% | 100 → 93–100% |
+
+  Flipped and skipped short pieces were accepted before because only 1 Mb sequences were rivals;
+  with rivals down to 200 kb and the partner's far end, they stay on the reference
+  (`hic_orientation` for 85–99% of flipped pieces). A near-but-wrong join at 1 Mb or more is
+  mostly no longer vetoed (its pairs are present, if fewer), but it is not accepted either
+  (0–3%). Of the testable trans joins 97.8% are vetoed in sorghum (the rest are 0.5–2 Mb
+  pieces, 33 of 44 at 2 Mb, at P 0.001–0.07) and 99.8–100% in maize; nearly all the others are untestable, with a
+  low-MAPQ share of 0.8 or more (0.95 in maize 1), where the previous scoring vetoed from rival
+  noise and also vetoed 2–8% of true joins.
+* **Repeat-dense pieces** (the tenth with the highest low-MAPQ share; in maize 1 these have no
+  unique pairs at all): true joins are accepted at 98% (sorghum), 27% (maize 1) and 92% (maize 2),
+  as before, and none is vetoed (before: 0, 8 and 2%); the rest are untestable.
+* **`max_p`.** True joins never come near the veto (lowest P 0.99 in sorghum, 0.90 and 0.91 in
+  maize). At 0.01, trans vetoes gain 0–2 points, while vetoes of skip-5 joins (1–10 Mb of
+  sequence missing, as at a real join across an unassembled centromere or NOR) rise from 0 to 2%
+  in sorghum and from 7 to 19% and 26% in maize; `max_p` stays 0.001.
+* **Real joins.** The joins of the curated releases: none is vetoed. Sorghum's one join is
+  accepted as before. Of maize 1's seven, five are accepted, as before, but not the same five:
+  one at the 98.7th percentile before reaches the 99.3rd at matched size, and one with 9–11
+  pairs, accepted before at the 99.3rd, drops to the 98.75th and is untestable
+  (`hic_low_power`), so it stays on the reference; one more stays on the reference at the 98.75th
+  percentile under both. Of maize 2's ten, five are accepted as before; two curator joins around
+  an 850 kb segment the curator moved, vetoed before by rivals, now stay on the reference (P 0.99
+  and 0.12), and a join with 1–2 pairs is untestable. One join, of a 0.9 Mb contig whose last
+  100 kb bin is at 167× median coverage, was vetoed until coverage was capped (6,922 pairs
+  against 261,000 expected; capped, 11,000 expected and P = 1). Flipped variants of the curator
+  joins are vetoed or not accepted; in maize 1 one accepted before is now `hic_orientation`.
+* **Test assembly 1** (the phase-3 runs above), changes from the previous scoring:
+  * The 636 kb fragment is no longer refused its gap: it has 7 unique pairs in all and its bins
+    are entirely low-MAPQ, so the join is untestable (0.5 pairs expected) and it stays where the
+    reference puts it. The previous veto came from the flank's rival, which is the anchor's own
+    chromosome-end partner, not evidence about the fragment.
+  * The nearer scaffold of that layout is still left out, now as `hic_absent` (P = 2 × 10⁻⁴).
+  * Three joins of two long components (5–17 Mb pieces of one chromosome, joined by RagTag on
+    the reference) are vetoed: 12, 16 and 79 pairs against 1,772, 1,082 and 4,694 expected. The
+    pairs between each two are flat along their whole length (for example 5–17 per Mb window),
+    with no rise at the joined ends, so Hi-C does not put them side by side, and the shorter is
+    left out.
+  * Two gap-fill joins go from accept to `hic_orientation`: the fragment's far end scores above
+    its near end against the flank. The fragment is still placed.

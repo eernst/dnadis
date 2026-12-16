@@ -577,7 +577,7 @@ The assembly report adds a "Reference chromosomes" row to its BUSCO Completeness
 | `percentile` | float | Percentile of `oe` among all pairs of ends of `bins` bins of different contigs of at least 1 Mb |
 | `left_rival`, `right_rival` | string | Best partner of each clipped stretch among ends of `bins` bins on other contigs of at least 200 kb and the two ends of the other contig of the join (the other stretch left out), with at least 10 pairs: `contig:L|R:pairs:oe`. An end of a contig too short for `bins`-bin ends is scored at its own size (`oe` at that size) and set against the join after dividing by the adjacent obs/exp ratio of the two sizes |
 | `observed` | int | Veto test (joins not accepted and not `hic_orientation`): unique pairs between the whole stretches |
-| `expected`, `expected_low` | float | Pairs of an adjacent join of these stretch sizes at their coverage: mean of the controls (adjacent stretch pairs inside contigs, away from gaps), and its one-sided 95% lower bound |
+| `expected`, `expected_low` | float | Pairs of an adjacent join of these stretch sizes at their coverage: mean of the controls (adjacent stretch pairs inside contigs, away from gaps), and its one-sided 95% lower bound; coverage capped per bin at 2× the median |
 | `p_absent` | float | Chance of at most `observed` pairs at a join keeping 0.1 of `expected_low` (missing sequence of up to a few Mb); vetoed at ≤ 0.001 when 0.1 × `expected_low` ≥ 10 and there are at least 20 controls (else `hic_low_power`) |
 | `action` | string | `joined`, `left_out:<contig>` (a `join` vetoed) or `not_placed:<fragment>` (a `gap_fill` vetoed) |
 

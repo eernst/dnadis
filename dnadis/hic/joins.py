@@ -25,7 +25,12 @@ controls' ratio of adjacent obs/exp at the two sizes (``size_factor()``).
 has about as many pairs as two adjacent stretches of the same sizes inside a
 sequence, scaled by coverage: the controls (``power()``), taken every
 stretch length along every sequence, away from input gaps, with both
-stretches at least ``control_anchor_ratio`` of the median coverage.  Since
+stretches at least ``control_anchor_ratio`` and at most ``coverage_cap``
+times the median coverage.  Coverage factors are capped per bin at
+``coverage_cap`` times the median bin's, for the controls and the join: a
+collapsed repeat (a satellite, knob or rDNA array assembled as one copy) has
+coverage scaled by its copy number, but its pairs with the neighbor are not,
+so an uncapped factor would expect far more pairs than any join has.  Since
 sequence may be missing at a join (contacts fall off with distance, so a
 join across a few Mb keeps a fraction of them), the join is vetoed only when
 its pairs are fewer than ``absent_ratio`` of the controls': as for reads at a
@@ -97,6 +102,7 @@ class JoinParams:
     z: float = 1.645
     min_controls: int = 20
     control_anchor_ratio: float = 0.5
+    coverage_cap: float = 2.0
     # an input gap is locked (no fragment goes in) only when the pairs
     # crossing it reach this share of the controls' median: with contacts
     # decaying as ~1/distance, a gap missing 50 kb keeps ~0.5 of them over a
@@ -210,6 +216,7 @@ class JoinScorer:
         self._ctrl: Dict[Tuple[int, int], np.ndarray] = {}
         self._diag: List[np.ndarray] = []
         self._gap_bin: Optional[np.ndarray] = None
+        self._cap: Optional[np.ndarray] = None
         # scaffold groups are scored in threads: caches are filled under it
         self._lock = threading.RLock()
 
@@ -425,15 +432,28 @@ class JoinScorer:
     def control_ratios(self, k1: int, k2: int) -> np.ndarray:
         """Pairs / (coverage factor product) of adjacent stretches of *k1*
         then *k2* bins inside sequences, every max(k1, k2) bins, away from
-        input gaps, both stretches at least ``control_anchor_ratio`` of the
-        median coverage."""
+        input gaps, both stretches at least ``control_anchor_ratio`` and at
+        most ``coverage_cap`` of the median coverage; factors capped
+        (``factors()``)."""
         with self._lock:
             return self._control_ratios(k1, k2)
+
+    def factors(self) -> np.ndarray:
+        """Per-bin coverage factors capped at ``coverage_cap`` times the
+        median of the bins with coverage."""
+        with self._lock:
+            if self._cap is None:
+                _, tm = self.ev.coarse()
+                tm = np.asarray(tm, dtype=float)
+                pos = tm[tm > 0]
+                cap = self.p.coverage_cap * float(np.median(pos)) if len(pos) else np.inf
+                self._cap = np.minimum(tm, cap)
+            return self._cap
 
     def _control_ratios(self, k1: int, k2: int) -> np.ndarray:
         key = (k1, k2)
         if key not in self._ctrl:
-            _, tm = self.ev.coarse()
+            tm = self.factors()
             diag = self._diagonals(k1 + k2 - 1)
             off = np.asarray(self.ev.idx.coarse_offsets, dtype=np.int64)
             step = max(k1, k2)
@@ -453,8 +473,10 @@ class JoinScorer:
             fr = ct[xs + k2] - ct[xs]
             ratios = np.zeros(0)
             if len(xs):
-                ok = ((fl >= self.p.control_anchor_ratio * np.median(fl))
-                      & (fr >= self.p.control_anchor_ratio * np.median(fr)) & (fl > 0) & (fr > 0))
+                ml, mr = np.median(fl), np.median(fr)
+                ok = ((fl >= self.p.control_anchor_ratio * ml) & (fr >= self.p.control_anchor_ratio * mr)
+                      & (fl <= self.p.coverage_cap * ml) & (fr <= self.p.coverage_cap * mr)
+                      & (fl > 0) & (fr > 0))
                 ratios = obs[ok] / (fl[ok] * fr[ok])
             self._ctrl[key] = ratios
         return self._ctrl[key]
@@ -463,9 +485,10 @@ class JoinScorer:
         """Whether the pairs between whole stretches *x* and *y* are fewer
         than a real join of their sizes would have (see the module doc)."""
         bx, by = self.bins(x), self.bins(y)
-        row, fx = self._row(*bx)
-        _, fy = self._row(*by)
+        row, _ = self._row(*bx)
         obs = int(row[by[0]:by[1]].sum())
+        tm = self.factors()
+        fx, fy = float(tm[bx[0]:bx[1]].sum()), float(tm[by[0]:by[1]].sum())
         k1, k2 = bx[1] - bx[0], by[1] - by[0]
         ratios = self.control_ratios(k1, k2)
         if not len(ratios) or fx <= 0 or fy <= 0:
