@@ -1784,10 +1784,13 @@ def _run_assembly_phases(
                 f"names), reads aligned to both at once split by haplotype, and there is "
                 f"no per-haplotype alignment ({why})")
     if use_cluster:
-        from dnadis.utils.resource_estimation import estimate_read_test_resources
+        from dnadis.utils.resource_estimation import (
+            estimate_heterozygosity_resources, estimate_read_test_resources,
+        )
         read_test_spec = estimate_read_test_resources(cluster_config)
+        het_spec = estimate_heterozygosity_resources(cluster_config)
     else:
-        read_test_spec = None
+        read_test_spec = het_spec = None
 
     # Heterozygosity reads chrom_assigned contigs only, which the copy classes
     # do not change: submitted first, beside the copy read test.
@@ -1804,7 +1807,8 @@ def _run_assembly_phases(
             reference=qry,
             depth_scale=het_scale,
             haplotypes=bool(hap_groups),
-            resource_spec=read_test_spec,
+            threads=het_spec.cores if het_spec is not None else args.threads,
+            resource_spec=het_spec,
         )
 
     site_support_by_contig: Dict = {}
