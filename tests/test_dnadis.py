@@ -1958,6 +1958,87 @@ def test_compute_collinearity_score_mixed_strands():
     assert abs(score - 0.5) < 0.01
 
 
+def test_compute_collinearity_score_expanded_repeat_array():
+    """An array expanded in the query re-aligns the reference's array many
+    times, out of order and on both strands; those blocks are left out."""
+    from dnadis.alignment.chain_parsing import compute_collinearity_score
+
+    rows = [
+        _make_macro_row("ctg1", "chr1A", "+", 0, 1_000_000, 900_000, 0, 1_000_000),
+        # Reference array at 1.0-1.5 Mb, aligned once by its largest block
+        _make_macro_row("ctg1", "chr1A", "+", 1_000_000, 1_500_000, 400_000, 1_000_000, 1_500_000),
+        _make_macro_row("ctg1", "chr1A", "+", 4_000_000, 5_000_000, 900_000, 1_500_000, 2_500_000),
+    ]
+    # 2.5 Mb of extra array copies between them in the query, shuffled
+    starts = [1_300_000, 1_050_000, 1_400_000, 1_100_000, 1_250_000, 1_150_000, 1_350_000, 1_200_000]
+    for i, rs in enumerate(starts):
+        q = 1_500_000 + i * 300_000
+        strand = "-" if i % 2 else "+"
+        rows.append(_make_macro_row("ctg1", "chr1A", strand, q, q + 100_000, 90_000, rs, rs + 100_000))
+    assert compute_collinearity_score(rows, "ctg1", "chr1A") == 1.0
+
+
+def test_compute_collinearity_score_inversion_kept():
+    """An inverted block on reference sequence no other block covers still
+    counts as discordant; one overlapping a larger block by under half too."""
+    from dnadis.alignment.chain_parsing import compute_collinearity_score
+
+    rows = [
+        _make_macro_row("ctg1", "chr1A", "+", 0, 100000, 100000, 0, 100000),
+        # Inverted, overlapping the first block's reference by 40%
+        _make_macro_row("ctg1", "chr1A", "-", 100000, 200000, 50000, 60000, 160000),
+        _make_macro_row("ctg1", "chr1A", "+", 200000, 300000, 100000, 200000, 300000),
+    ]
+    # Both pairs cross the inversion: weight 50k each, both discordant
+    assert compute_collinearity_score(rows, "ctg1", "chr1A") == 0.0
+
+
+def test_compute_collinearity_score_inversion_in_chain_gap():
+    """A chain's ref_start..ref_end can span reference it never aligned; an
+    inverted block in that gap is scored (merged intervals, row[19])."""
+    from dnadis.alignment.chain_parsing import compute_collinearity_score
+
+    chain = _make_macro_row("ctg1", "chr1A", "+", 0, 2_000_000, 1_800_000, 0, 2_000_000)
+    chain = chain + (((0, 900_000), (1_100_000, 2_000_000)), ((0, 2_000_000),))
+    inv = _make_macro_row("ctg1", "chr1A", "-", 900_000, 1_100_000, 200_000, 900_000, 1_100_000)
+    inv = inv + (((900_000, 1_100_000),), ((900_000, 1_100_000),))
+    tail = _make_macro_row("ctg1", "chr1A", "+", 2_100_000, 3_000_000, 900_000, 2_100_000, 3_000_000)
+    tail = tail + (((2_100_000, 3_000_000),), ((2_100_000, 3_000_000),))
+    # Query order: chain (mid 1.0 Mb), inv (1.0 Mb, after by tie order), tail
+    score = compute_collinearity_score([chain, inv, tail], "ctg1", "chr1A")
+    assert score < 1.0
+
+
+def test_compute_collinearity_score_duplication_kept():
+    """Two copies of one reference stretch (a duplication, a haplotig joined
+    into a chromosome) are both scored: the extra copy breaks the order."""
+    from dnadis.alignment.chain_parsing import compute_collinearity_score
+
+    rows = [
+        _make_macro_row("ctg1", "chr1A", "+", 0, 1_000_000, 1_000_000, 0, 1_000_000),
+        _make_macro_row("ctg1", "chr1A", "+", 1_000_000, 2_000_000, 1_000_000, 1_000_000, 2_000_000),
+        # Second copy of 0.2-0.7 Mb after the second block
+        _make_macro_row("ctg1", "chr1A", "+", 2_000_000, 2_500_000, 500_000, 200_000, 700_000),
+        _make_macro_row("ctg1", "chr1A", "+", 2_500_000, 3_500_000, 1_000_000, 2_000_000, 3_000_000),
+    ]
+    # Pairs: 1 Mb in order, 0.5 Mb out of order (the copy), 0.5 Mb in order
+    assert compute_collinearity_score(rows, "ctg1", "chr1A") == pytest.approx(0.75)
+
+
+def test_collinearity_from_rows_counts_kept_blocks():
+    """The block count returned with the score leaves out array copies, so
+    the confidence lift (>= 5 blocks) cannot rest on one block."""
+    from dnadis.alignment.chain_parsing import collinearity_from_rows
+
+    rows = [_make_macro_row("ctg1", "chr1A", "+", 0, 500_000, 500_000, 0, 500_000)]
+    for i in range(7):
+        q = 600_000 + i * 200_000
+        rows.append(_make_macro_row("ctg1", "chr1A", "-" if i % 2 else "+", q, q + 100_000,
+                                    100_000, 100_000 + i * 30_000, 200_000 + i * 30_000))
+    score, n_blocks = collinearity_from_rows(rows)
+    assert (score, n_blocks) == (1.0, 1)
+
+
 def test_macro_block_rows_ref_coords():
     """Test that macro_block_rows from PAF parsing include ref_start/ref_end."""
     ev = dnadis.parse_paf_chain_evidence_and_segments(

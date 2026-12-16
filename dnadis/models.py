@@ -174,6 +174,8 @@ class ChainEvidenceResult:
     qr_ref_ranges: Dict[Tuple[str, str], Tuple[int, int]] = None  # (contig, ref_id) -> (ref_min, ref_max)
     # Collinearity score per (contig, ref_id) — fraction of aligned bp in reference order
     qr_collinearity: Dict[Tuple[str, str], float] = None  # (contig, ref_id) -> score [0.0, 1.0]
+    # Blocks the collinearity score rests on (repeat-array copies left out)
+    qr_collinearity_blocks: Dict[Tuple[str, str], int] = None
 
 
 # ----------------------------

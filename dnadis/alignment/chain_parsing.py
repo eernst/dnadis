@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, NamedTuple, Optional
 
 try:
     from intervaltree import IntervalTree
@@ -215,20 +215,121 @@ def _infer_contig_strand_from_all_blocks(
     return "-" if reverse_votes > forward_votes else "+"
 
 
-def compute_collinearity_score(
-    macro_block_rows: list[tuple],
-    contig: str,
-    ref_id: str,
-) -> float | None:
-    """Compute bp-weighted consecutive concordance for a (contig, ref_id) pair.
+# Collinearity score: a macro block is an extra copy when at least this
+# fraction of its reference sequence (merged alignment intervals) is covered
+# by larger blocks; see _drop_array_copies().
+COLLINEARITY_REF_REDUNDANT_FRAC = 0.5
+# Blocks aligning to one stretch of reference before it is treated as a
+# repeat array and its extra copies are left out. Two copies (a duplication,
+# a haplotig joined into a chromosome) are both scored.
+COLLINEARITY_MIN_ARRAY_COPIES = 3
+
+
+class _CollinBlock(NamedTuple):
+    q_mid: float
+    ref_mid: float
+    union_bp: int
+    strand: str
+    ref_ivs: tuple  # merged reference intervals of the block's alignments
+
+
+def _collin_block(row: tuple) -> _CollinBlock:
+    """A macro block row as a _CollinBlock. Rows from chain parsing carry the
+    merged reference intervals of their alignments (row[19]); a chain of
+    repeat copies can join hits megabases apart, so its ref_start..ref_end
+    range would cover reference it never aligned. Rows without them (19-field
+    rows, e.g. read back from macro_blocks.tsv) fall back to that range."""
+    ref_start, ref_end = int(row[17]), int(row[18])
+    if len(row) >= 20 and row[19]:
+        ref_ivs = tuple((int(a), int(b)) for a, b in row[19] if int(b) > int(a))
+    else:
+        ref_ivs = ((ref_start, ref_end),) if ref_end > ref_start else ()
+    return _CollinBlock(
+        q_mid=(int(row[7]) + int(row[8])) / 2.0,
+        ref_mid=(ref_start + ref_end) / 2.0,
+        union_bp=int(row[10]),
+        strand=row[5],
+        ref_ivs=ref_ivs,
+    )
+
+
+def _deep_ref_spans(blocks: list[_CollinBlock], min_depth: int) -> list[tuple[int, int]]:
+    """Reference spans covered by the alignments of at least min_depth blocks
+    (each block counted once where its own intervals overlap)."""
+    events: list[tuple[int, int]] = []
+    for blk in blocks:
+        merged, _ = merge_intervals(list(blk.ref_ivs))
+        for s, e in merged:
+            events.append((s, 1))
+            events.append((e, -1))
+    events.sort()
+    spans: list[tuple[int, int]] = []
+    depth = 0
+    start = None
+    for pos, step in events:
+        depth += step
+        if depth >= min_depth and start is None:
+            start = pos
+        elif depth < min_depth and start is not None:
+            if pos > start:
+                spans.append((start, pos))
+            start = None
+    return spans
+
+
+def _covered_bp(ivs: tuple, tree: IntervalTree) -> int:
+    """Bp of intervals ivs covered by the intervals in tree."""
+    clipped = [(max(s, iv.begin), min(e, iv.end)) for s, e in ivs for iv in tree.overlap(s, e)]
+    return merge_intervals(clipped)[1] if clipped else 0
+
+
+def _drop_array_copies(blocks: list[_CollinBlock]) -> list[_CollinBlock]:
+    """Score one copy of each repeat array.
+
+    Blocks are taken largest first (union bp). A block is an extra copy when
+    at least COLLINEARITY_REF_REDUNDANT_FRAC of its reference sequence is
+    covered by the larger blocks kept before it, and it is dropped when that
+    much of its reference also lies where COLLINEARITY_MIN_ARRAY_COPIES or
+    more blocks align: a repeat array (a knob, a centromere, rDNA). An array
+    expanded in the query aligns many-to-many with the reference's array, in
+    shuffled order and on both strands, and its copies say how many there
+    are, not how the sequence is ordered. The largest block on the array is
+    kept: often the syntenic chain running through it. Where only two blocks
+    align (a duplication, a haplotig joined into a chromosome) both are
+    scored, so the extra copy still breaks the order.
+
+    Returns the kept blocks in input order.
+    """
+    deep = IntervalTree.from_tuples(_deep_ref_spans(blocks, COLLINEARITY_MIN_ARRAY_COPIES))
+    order = sorted(range(len(blocks)), key=lambda i: (-blocks[i].union_bp, blocks[i].q_mid, i))
+    kept_tree = IntervalTree()
+    kept: list[int] = []
+    for i in order:
+        ivs = blocks[i].ref_ivs
+        length = sum(e - s for s, e in ivs)
+        if length > 0:
+            need = COLLINEARITY_REF_REDUNDANT_FRAC * length
+            if _covered_bp(ivs, kept_tree) >= need and _covered_bp(ivs, deep) >= need:
+                continue
+            for s, e in ivs:
+                kept_tree.addi(s, e)
+        kept.append(i)
+    return [blocks[i] for i in sorted(kept)]
+
+
+def collinearity_from_rows(rows: list[tuple]) -> tuple[float | None, int]:
+    """Collinearity score of one (contig, ref_id) pair's macro block rows, and
+    the number of blocks it rests on (after _drop_array_copies()).
 
     Measures what fraction of aligned bp maintains reference coordinate order
-    when chains are sorted by query midpoint. This provides a confidence signal:
-    highly ordered evidence strengthens confidence, while disordered evidence
-    (possible chimera or misassembly) flags lower confidence.
+    when blocks are sorted by query midpoint. This provides a confidence
+    signal: highly ordered evidence strengthens confidence, while disordered
+    evidence (possible chimera or misassembly) flags lower confidence.
+    Sequence the reference lacks (an insertion) has no blocks, so it costs
+    nothing; extra copies of a repeat array are left out.
 
     Algorithm:
-        1. Collect macro block rows for this (contig, ref_id)
+        1. Keep one copy of each repeat array (_drop_array_copies())
         2. Sort by query midpoint
         3. For each consecutive pair, check concordance relative to strand:
            - Same strand "+": concordant if ref_mid[i+1] > ref_mid[i]
@@ -237,62 +338,46 @@ def compute_collinearity_score(
         4. Weight each pair by min(union_bp_i, union_bp_{i+1})
         5. Score = sum(concordant_weights) / sum(all_weights)
 
-    Args:
-        macro_block_rows: List of macro block tuples from chain parsing.
-            Indices: 0=contig, 2=ref_id, 5=strand, 7=qstart, 8=qend,
-                     10=union_bp, 17=ref_start, 18=ref_end
-        contig: Query contig name
-        ref_id: Reference chromosome ID
-
-    Returns:
-        Collinearity score in [0.0, 1.0], or None if fewer than 2 chains.
-        Returns 1.0 for exactly 1 chain (trivially collinear).
+    Returns (None, 0) without blocks and (1.0, 1) when one block is left
+    (trivially collinear).
     """
-    # Collect rows for this (contig, ref_id) pair
-    rows = []
-    for row in macro_block_rows:
-        if len(row) < 19:
-            continue
-        if row[0] == contig and row[2] == ref_id:
-            q_mid = (int(row[7]) + int(row[8])) / 2.0
-            ref_mid = (int(row[17]) + int(row[18])) / 2.0
-            union_bp = int(row[10])
-            strand = row[5]
-            rows.append((q_mid, ref_mid, union_bp, strand))
+    blocks = [_collin_block(r) for r in rows if len(r) >= 19]
+    if not blocks:
+        return None, 0
+    blocks = _drop_array_copies(blocks)
+    if len(blocks) == 1:
+        return 1.0, 1
 
-    if len(rows) == 0:
-        return None
-    if len(rows) == 1:
-        return 1.0
-
-    # Sort by query midpoint
-    rows.sort(key=lambda x: x[0])
-
+    blocks.sort(key=lambda b: b.q_mid)
     concordant_weight = 0.0
     total_weight = 0.0
-
-    for i in range(len(rows) - 1):
-        _, ref_mid_i, bp_i, strand_i = rows[i]
-        _, ref_mid_j, bp_j, strand_j = rows[i + 1]
-
-        w = min(bp_i, bp_j)
+    for b_i, b_j in zip(blocks, blocks[1:]):
+        w = min(b_i.union_bp, b_j.union_bp)
         total_weight += w
-
-        if strand_i != strand_j:
-            # Different strands → inversion boundary → discordant
-            continue
-
-        if strand_i == "+":
-            if ref_mid_j > ref_mid_i:
+        if b_i.strand != b_j.strand:
+            continue  # inversion boundary: discordant
+        if b_i.strand == "+":
+            if b_j.ref_mid > b_i.ref_mid:
                 concordant_weight += w
-        else:  # strand == "-"
-            if ref_mid_j < ref_mid_i:
-                concordant_weight += w
+        elif b_j.ref_mid < b_i.ref_mid:
+            concordant_weight += w
 
     if total_weight <= 0:
-        return 1.0  # No weight to judge (all zero-bp chains)
+        return 1.0, len(blocks)  # No weight to judge (all zero-bp chains)
+    return concordant_weight / total_weight, len(blocks)
 
-    return concordant_weight / total_weight
+
+def compute_collinearity_score(
+    macro_block_rows: list[tuple],
+    contig: str,
+    ref_id: str,
+) -> float | None:
+    """Collinearity score of one (contig, ref_id) pair from all macro block
+    rows (see collinearity_from_rows()). Rows: 0=contig, 2=ref_id, 5=strand,
+    7=qstart, 8=qend, 10=union_bp, 17=ref_start, 18=ref_end, 19=merged
+    reference intervals (optional)."""
+    rows = [r for r in macro_block_rows if len(r) >= 19 and r[0] == contig and r[2] == ref_id]
+    return collinearity_from_rows(rows)[0]
 
 
 def _tp_keep(fields: list[str], assign_tp: str) -> bool:
@@ -920,17 +1005,18 @@ def _chains_to_evidence_and_segments(
         if ivs:
             qr_ref_ranges[key] = (min(s for s, _ in ivs), max(e for _, e in ivs))
 
-    # Compute collinearity score per (contig, ref_id)
-    qr_collinearity: dict[tuple[str, str], float] = {}
-    seen_pairs: set[tuple[str, str]] = set()
+    # Collinearity score per (contig, ref_id), and the blocks it rests on
+    rows_by_pair: dict[tuple[str, str], list[tuple]] = defaultdict(list)
     for row in macro_block_rows:
         if len(row) >= 19:
-            pair = (row[0], row[2])
-            seen_pairs.add(pair)
-    for q_name, rid in seen_pairs:
-        score = compute_collinearity_score(macro_block_rows, q_name, rid)
+            rows_by_pair[(row[0], row[2])].append(row)
+    qr_collinearity: dict[tuple[str, str], float] = {}
+    qr_collinearity_blocks: dict[tuple[str, str], int] = {}
+    for pair, pair_rows in rows_by_pair.items():
+        score, n_blocks = collinearity_from_rows(pair_rows)
         if score is not None:
-            qr_collinearity[(q_name, rid)] = score
+            qr_collinearity[pair] = score
+            qr_collinearity_blocks[pair] = n_blocks
 
     contig_total = defaultdict(int)
     contig_refs = defaultdict(set)
@@ -1068,4 +1154,5 @@ def _chains_to_evidence_and_segments(
         qr_ident=qr_ident,
         qr_ref_ranges=qr_ref_ranges,
         qr_collinearity=qr_collinearity if qr_collinearity else None,
+        qr_collinearity_blocks=qr_collinearity_blocks if qr_collinearity_blocks else None,
     )

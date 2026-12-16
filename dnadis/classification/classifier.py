@@ -1949,7 +1949,12 @@ def classify_all_contigs(
         collin_score = None
         if ev.qr_collinearity:
             collin_score = ev.qr_collinearity.get((contig, ref_id))
-        n_chains = ev.qr_nchains_kept.get((contig, ref_id), 0)
+        # Gate on the blocks the score rests on, not all chains: the extra
+        # copies of a repeat array are left out of the score.
+        if ev.qr_collinearity_blocks:
+            n_chains = ev.qr_collinearity_blocks.get((contig, ref_id), 0)
+        else:
+            n_chains = ev.qr_nchains_kept.get((contig, ref_id), 0)
         if collin_score is not None and n_chains >= 3:
             if collin_score >= 0.9 and n_chains >= 5 and confidence == "medium":
                 confidence = "high"
