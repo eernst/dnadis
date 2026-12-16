@@ -54,8 +54,11 @@ read_dnadis_tsv <- function(path, col_types = NULL, ...) {
   for (nm in union(intersect(header, dnadis_name_cols), grep("^misjoin_", header, value = TRUE))) {
     if (is.null(spec$cols[[nm]])) spec$cols[[nm]] <- readr::col_character()
   }
-  if ("junction_pos" %in% header && is.null(spec$cols[["junction_pos"]])) {
-    spec$cols[["junction_pos"]] <- readr::col_double()
+  # Numeric columns that can be empty in most rows (junction_pos; the
+  # heterozygosity of chromosome contigs only), which a guess from a sample
+  # of rows would read as logical
+  for (nm in intersect(header, c("junction_pos", "heterozygosity", "het_callable_bp"))) {
+    if (is.null(spec$cols[[nm]])) spec$cols[[nm]] <- readr::col_double()
   }
   readr::read_tsv(path, col_types = spec, show_col_types = FALSE, ...)
 }

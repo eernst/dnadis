@@ -921,3 +921,22 @@ def test_assembly_heterozygosity_pools_contigs():
     assert pooled.strip() == "0.001250"
     assert missing.strip() == "TRUE"
     assert formatted.strip() == "0.125%,0.00120%,\u2014"
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_sparse_heterozygosity_columns_are_read_as_numbers(tmp_path):
+    """Heterozygosity is set on chromosome contigs only: among thousands of
+    empty rows a type guessed from sampled rows would be logical."""
+    common = Path(__file__).resolve().parents[1] / "dnadis" / "output" / "reports" / "common.R"
+    tsv = tmp_path / "s.tsv"
+    rows = ["contig\theterozygosity\thet_callable_bp"]
+    rows += [f"c{i}\t\t" for i in range(5000)] + ["chr1\t0.00125\t400000"]
+    tsv.write_text("\n".join(rows) + "\n")
+    script = f"""
+    suppressMessages(source("{common}"))
+    df <- read_dnadis_tsv("{tsv}")
+    cat(class(df$heterozygosity), sprintf("%.5f", assembly_heterozygosity(df)))
+    """
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip().splitlines()[-1] == "numeric 0.00125"

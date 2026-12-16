@@ -1241,7 +1241,9 @@ if (has_any_chrom) {
   hm_right_in <- function(panel_in) max(0.03, hm_min_width - panel_in - label_margin_in)
   hm_width  <- hm_panel_in + label_margin_in + hm_right_in(hm_panel_in)
   hm_height <- n_asm * row_pitch_in + 1.2
-  pdf_w     <- hm_panel_in * pdf_scale + label_margin_in + hm_right_in(hm_panel_in * pdf_scale)
+  # The PDF panel is narrowed further where labels and panel would pass 7.2 in
+  hm_pdf_panel_in <- min(hm_panel_in * pdf_scale, 7.2 - label_margin_in - 0.03)
+  pdf_w     <- hm_pdf_panel_in + label_margin_in + hm_right_in(hm_pdf_panel_in)
   pdf_h     <- hm_height * pdf_scale
 
   rect_hh     <- 0.32   # half-height of core rectangle (straight edges)
@@ -1449,7 +1451,7 @@ if (has_any_chrom) {
                   size = size_pt / .pt, color = "white",
                   fontface = "bold", family = base_family)
   }
-  p_hm_pdf  <- hm_finish(add_multi_labels(p_hm, (base_font_pt - 1) * 0.8), hm_panel_in * pdf_scale)
+  p_hm_pdf  <- hm_finish(add_multi_labels(p_hm, (base_font_pt - 1) * 0.8), hm_pdf_panel_in)
   p_hm_html <- hm_finish(add_multi_labels(p_hm, base_font_pt + 2), hm_panel_in)
 
   save_pdf(pdf_heatmap, p_hm_pdf, width = pdf_w, height = pdf_h)
@@ -1531,33 +1533,34 @@ ctdf <- compl_df %>%
   )
 
 # Cells of a fixed size, wide enough for the badges.  The subgenomes sit
-# side by side while they fit in the content column, else one under another;
+# side by side while they fit in the plot's width, else one under another;
 # only when one group's columns do not fit either are the cells narrowed,
-# and the badges then take two lines.
-ct_cell_w_in <- 0.42
-ct_cell_h_in <- 0.26
+# the badges then take two lines, and the chromosome numbers alternate
+# between two rows when two-digit numbers would run together.  The HTML plot
+# and the PDF are laid out each for its own width (text keeps its size).
 ct_label_in <- max(25, max(nchar(as.character(asm_names))) * base_font_pt * 0.55) / 72 + 0.1
 ct_groups <- ctdf %>% distinct(sg, chrom_num) %>% count(sg, name = "n_cols")
-ct_avail_in <- html_plot_width_in - ct_label_in - 0.2
-ct_stacked <- has_subgenomes && nrow(ct_groups) > 1 &&
-  (sum(ct_groups$n_cols) * ct_cell_w_in + 0.1 * (nrow(ct_groups) - 1) > ct_avail_in)
-ct_row_cols <- if (ct_stacked) max(ct_groups$n_cols) else sum(ct_groups$n_cols)
-ct_cell_w_in <- min(ct_cell_w_in, ct_avail_in / ct_row_cols)
-if (ct_cell_w_in < 0.3) {
-  ctdf <- ctdf %>% mutate(badge = gsub(" ", "\n", badge))
+ct_layout <- function(max_width_in) {
+  avail <- max_width_in - ct_label_in - 0.2
+  stacked <- has_subgenomes && nrow(ct_groups) > 1 &&
+    (sum(ct_groups$n_cols) * 0.42 + 0.1 * (nrow(ct_groups) - 1) > avail)
+  row_cols <- if (stacked) max(ct_groups$n_cols) else sum(ct_groups$n_cols)
+  gaps_in <- if (!stacked && has_subgenomes) 0.1 * (nrow(ct_groups) - 1) else 0
+  cell_w <- min(0.42, (avail - gaps_in) / row_cols)
+  # Wide enough for the two-row legend
+  width <- max(4.6, ct_label_in + row_cols * cell_w + gaps_in + 0.2)
+  legend_rows <- if (width < 6) 2 else 1
+  n_panels <- if (stacked) nrow(ct_groups) else 1
+  height <- 0.3 + n_panels * (n_asm * 0.26 + (if (has_subgenomes) 0.22 else 0) + 0.22) +
+    0.45 * legend_rows
+  list(stacked = stacked, row_cols = row_cols, cell_w = cell_w, width = width,
+       height = height, legend_rows = legend_rows,
+       two_line_badges = cell_w < 0.3,
+       dodge = if (cell_w * 72 < 1.4 * base_font_pt) 2 else 1)
 }
-ct_n_panels <- if (ct_stacked) nrow(ct_groups) else 1
-ct_strip_in <- if (has_subgenomes) 0.22 else 0
-ct_axis_in <- 0.22
-ct_legend_in <- 0.45
-ct_title_in <- 0.3
-ct_width_in <- ct_label_in + ct_row_cols * ct_cell_w_in +
-  (if (!ct_stacked && has_subgenomes) 0.1 * (nrow(ct_groups) - 1) else 0) + 0.2
-ct_legend_rows <- if (ct_width_in < 6) 2 else 1
-ct_height_in <- ct_title_in + ct_n_panels * (n_asm * ct_cell_h_in + ct_strip_in + ct_axis_in) +
-  ct_legend_in * ct_legend_rows
 
-ct_plot <- function(df) {
+ct_plot <- function(df, lay) {
+  if (lay$two_line_badges) df <- df %>% mutate(badge = gsub(" ", "\n", badge))
   ggplot(df, aes(x = chrom_num, y = assembly, fill = state)) +
   ggiraph::geom_tile_interactive(
     aes(tooltip = tooltip, data_id = paste(assembly, ref_id)),
@@ -1578,9 +1581,9 @@ ct_plot <- function(df) {
     label.r = unit(0.05, "lines")) +
   scale_fill_manual(values = chrom_state_colors, labels = chrom_state_labels,
                     drop = FALSE, name = "State") +
-  scale_x_discrete(expand = c(0, 0)) +
+  scale_x_discrete(expand = c(0, 0), guide = guide_axis(n.dodge = lay$dodge)) +
   scale_y_discrete(expand = c(0, 0)) +
-  guides(fill = guide_legend(nrow = ct_legend_rows)) +
+  guides(fill = guide_legend(nrow = lay$legend_rows)) +
   { if (has_subgenomes) facet_grid(cols = vars(sg), scales = "free_x", space = "free_x",
                                    labeller = as_labeller(function(g) sg_group_title(g, sg_levels))) } +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
@@ -1592,29 +1595,31 @@ ct_plot <- function(df) {
   labs(x = NULL, y = NULL)
 }
 ct_title <- "Per-chromosome assembly state across assemblies"
-p_ct_hm <- if (ct_stacked) {
-  # One row per group, each padded on the right to the widest group's
-  # columns, so cells keep one width
-  rows <- lapply(as.character(ct_groups$sg), function(g) {
-    n <- ct_groups$n_cols[ct_groups$sg == g]
-    p <- ct_plot(ctdf %>% filter(sg == g))
-    if (n < ct_row_cols) (p | plot_spacer()) + plot_layout(widths = c(n, ct_row_cols - n)) else p
-  })
-  wrap_plots(rows, ncol = 1) +
-    plot_layout(guides = "collect") +
-    plot_annotation(title = ct_title,
-                    theme = theme(plot.title = element_text(size = base_font_pt,
-                                                            family = base_family))) &
-    theme(legend.position = "bottom")
-} else {
-  ct_plot(ctdf) + labs(title = ct_title) + theme(plot.title.position = "plot")
+ct_build <- function(lay) {
+  if (lay$stacked) {
+    # One row per group, each padded on the right to the widest group's
+    # columns, so cells keep one width
+    rows <- lapply(as.character(ct_groups$sg), function(g) {
+      n <- ct_groups$n_cols[ct_groups$sg == g]
+      p <- ct_plot(ctdf %>% filter(sg == g), lay)
+      if (n < lay$row_cols) (p | plot_spacer()) + plot_layout(widths = c(n, lay$row_cols - n)) else p
+    })
+    wrap_plots(rows, ncol = 1) +
+      plot_layout(guides = "collect") +
+      plot_annotation(title = ct_title,
+                      theme = theme(plot.title = element_text(size = base_font_pt,
+                                                              family = base_family))) &
+      theme(legend.position = "bottom")
+  } else {
+    ct_plot(ctdf, lay) + labs(title = ct_title) + theme(plot.title.position = "plot")
+  }
 }
 
+ct_html <- ct_layout(html_plot_width_in)
+ct_pdf <- ct_layout(7.2)
 pdf_ct_hm <- paste0(params$out_prefix, ".chromosome_contiguity.pdf")
-ct_pdf_scale <- 7.2 / html_plot_width_in
-save_pdf(pdf_ct_hm, p_ct_hm, width = ct_width_in * ct_pdf_scale,
-         height = ct_height_in * ct_pdf_scale)
-girafe_styled(ggobj = p_ct_hm, width_svg = ct_width_in, height_svg = ct_height_in,
+save_pdf(pdf_ct_hm, ct_build(ct_pdf), width = min(7.2, ct_pdf$width), height = ct_pdf$height)
+girafe_styled(ggobj = ct_build(ct_html), width_svg = ct_html$width, height_svg = ct_html$height,
               natural_size = TRUE)
 ```
 

@@ -177,6 +177,7 @@ def run_assembly_report(
     top_n_cobionts: int = 10,
     rearrangements_tsv: Optional[Path] = None,
     self_contained: bool = False,
+    heterozygosity: Optional[float] = None,
 ) -> bool:
     """Generate unified HTML report with all plots and summary tables.
 
@@ -227,6 +228,7 @@ def run_assembly_report(
         .replace("__REARRANGEMENTS__", rearr_str)
         .replace("__ASMNAME__", str(assembly_name).replace('"', '\\"'))
         .replace("__REFNAME__", str(reference_name).replace('"', '\\"'))
+        .replace("__HET__", "" if heterozygosity is None else f"{heterozygosity:.6g}")
         .replace("__SYNTENY_MODE__", str(synteny_mode))
         .replace("__CHRLIKE__", str(int(chr_like_minlen)))
         .replace("__SUFFIX__", str(plot_title_suffix).replace('"', '\\"'))

@@ -18,6 +18,8 @@ params:
   rearrangements_tsv: "__REARRANGEMENTS__"
   assembly_name: "__ASMNAME__"
   reference_name: "__REFNAME__"
+  # The assembly's heterozygosity as the run estimated it (empty without one)
+  heterozygosity: "__HET__"
   synteny_mode: "__SYNTENY_MODE__"
   chr_like_minlen: "__CHRLIKE__"
   plot_suffix: "__SUFFIX__"
@@ -313,6 +315,10 @@ mean_ident <- if ("seq_identity_vs_ref" %in% names(chr_df_stats) && any(!is.na(c
 # contigs (contig_summary heterozygosity, het_callable_bp; absent in runs
 # from before they existed)
 het_total <- assembly_heterozygosity(summary_df)
+# An estimate recorded without per-contig counts (its alignment since
+# removed) is only the assembly's
+if (is.na(het_total)) het_total <- suppressWarnings(as.numeric(params$heterozygosity))
+if (length(het_total) != 1) het_total <- NA_real_
 
 n_cobionts <- sum(summary_df$classification == "cobiont")
 n_rdna <- sum(summary_df$classification == "rDNA")
@@ -1464,8 +1470,9 @@ if (has_subgenomes) {
                        plot.margin = margin(5.5, 5.5, 5.5, 5.5)) +
     labs(x = "Assigned subgenome", y = "Alignment identity")
 } else {
-  ref_label <- paste0("Reference: ",
-                      if (nzchar(params$reference_name)) params$reference_name else "\u2014")
+  ref_label <- stringr::str_wrap(
+    paste0("Reference: ", if (nzchar(params$reference_name)) params$reference_name else "\u2014"),
+    width = 28)
   df_id_assigned <- df_plot %>%
     filter(!is.na(best_identity), assigned_ref_id != "NA") %>%
     mutate(assigned_bin = factor(ref_label, levels = ref_label))
