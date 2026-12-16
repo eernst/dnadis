@@ -37,7 +37,8 @@ AGP_ROWS = [
 AX_GAP = (1_000_000, 1_000_100)
 B_GAP = (2_000_000, 2_000_100)
 PARAMS = hc.IndexParams(min_mapq=10, fine_bin=5_000, max_cis=1 * MB, coarse_bin=100_000)
-JP = hj.JoinParams(accept_percentile=95.0)
+# a small genome: few control pairs of 1 Mb stretches, so a looser power test
+JP = hj.JoinParams(accept_percentile=95.0, min_controls=3, max_p=0.01)
 
 
 @dataclass
@@ -90,6 +91,7 @@ def asm(tmp_path_factory, records):
     ev = he.HicEvidence(idx, he.HicParams(min_expected=5))
     sh = sj.ScaffoldHic("x", a.lengths(), hj.JoinScorer(ev, JP),
                         gaps={"AX": [AX_GAP], "B": [B_GAP]})
+    sh.scorer.set_gaps(sh.gaps)
     return a, path, sh, tmp
 
 
@@ -114,7 +116,9 @@ def test_adjacent_ends_accepted(asm):
 def test_end_linked_elsewhere_vetoed(asm):
     sh = asm[2]
     js = sh.join(("C", "+"), ("AM", "+"))            # AM:L belongs beside AX:L
-    assert js.verdict == hj.VETO and js.reason == "hic_other_partner"
+    assert js.verdict == hj.VETO and js.reason == hj.REASON_ABSENT
+    assert js.power.testable(JP) and js.power.observed < 0.1 * js.power.expected
+    # the rival decides which component a veto leaves out, not whether
     assert js.pulled == (False, True)
     assert js.right_rival.label == "AX:L" and js.right_rival.oe >= 3 * js.oe
 
@@ -134,13 +138,15 @@ def test_neighbor_reversed_not_accepted(asm):
     weak = hj.JoinScore("s26:L", "s14:L", hj.REFERENCE, 129, 199.0, 99.9,
                         left_rival=hj.Rival("s14:R", 48, 11.6, 90.0),
                         right_rival=hj.Rival("s26:R", 201, 276.9, 100.0),
-                        reason="hic_orientation")
+                        reason="hic_orientation", pulled=(False, True))
     assert hj.orientation_rival(weak) == (weak.right_rival, "s26")
 
 
-def test_unlinked_ends_reference_only(asm):
+def test_unlinked_ends_vetoed_for_missing_contacts(asm):
+    # two whole chromosomes: no end is linked elsewhere, but the join has a
+    # twentieth of the pairs adjacent 1 Mb stretches have
     js = asm[2].join(("C", "+"), ("D", "+"))
-    assert js.verdict == hj.REFERENCE
+    assert js.verdict == hj.VETO and js.reason == hj.REASON_ABSENT
     assert js.oe < 2 and not any(js.pulled)
 
 
@@ -167,7 +173,7 @@ def test_guard_leaves_out_component_between_linked_ends(asm):
     gh = asm[2].group("chrA")
     layout = [("AX", "-"), ("C", "+"), ("AM", "+")]
     flip, ooo, tel = sc._guard_layout(layout, set(), {}, {}, hic=gh)
-    assert gh.excluded == {"C": "hic_other_partner"}
+    assert gh.excluded == {"C": hj.REASON_ABSENT}
     assert not flip and not ooo and not tel
     assert gh.rows[0][-1] == "left_out:C"
 
@@ -222,7 +228,7 @@ def test_veto_keeps_a_join_whose_rival_is_behind():
     za = hj.JoinScore("Z:R", "A:L", hj.REFERENCE, 20, 5.0, 99.0,
                       right_rival=hj.Rival("Z:L", 30, 9.0, 99.9), reason="hic_orientation")
     ab = hj.JoinScore("A:R", "B:L", hj.VETO, 2, 0.5, 40.0, pulled=(True, False),
-                      left_rival=hj.Rival("Z:R", 60, 30.0, 99.9), reason="hic_other_partner")
+                      left_rival=hj.Rival("Z:R", 60, 30.0, 99.9), reason="hic_absent")
     stub = _StubHic({"Z": 9, "A": 5, "B": 1}, {("Z", "A"): za, ("A", "B"): ab})
     gh = stub.group("chrZ")
     layout = [("Z", "+"), ("A", "+"), ("B", "+")]
@@ -236,7 +242,7 @@ def test_veto_keeps_a_join_whose_rival_is_behind():
     stub.scores[("A", "B")] = ab
     gh = stub.group("chrZ")
     sc._guard_layout([("A", "+"), ("B", "+"), ("Z", "+")], set(), {}, {}, hic=gh)
-    assert gh.excluded == {"B": "hic_other_partner"}
+    assert gh.excluded == {"B": "hic_absent"}
 
 
 def test_gap_fill_keeps_a_join_whose_rival_is_behind():
@@ -247,7 +253,7 @@ def test_gap_fill_keeps_a_join_whose_rival_is_behind():
     orient = hj.JoinScore("F1:R", "F2:L", hj.REFERENCE, reason="hic_orientation")
     veto = hj.JoinScore("F2:R", "F3:L", hj.VETO, 1, 0.1, 10.0, pulled=(True, False),
                         left_rival=hj.Rival("F1:L", 40, 12.0, 99.9),
-                        reason="hic_other_partner")
+                        reason="hic_absent")
 
     class Fill:
         lengths = {"F1": 3, "F2": 2, "F3": 1}
@@ -279,14 +285,14 @@ def test_gap_fill_keeps_a_join_whose_rival_is_behind():
     unplaced = {}
     chain, _ = sc._hic_fill(hic, "AN", (10, 20), [("F1", "+"), ("F2", "+"), ("F3", "+")],
                             unplaced, Fill.lengths)
-    assert [c for c, _ in chain] == ["F1", "F2"] and unplaced == {"F3": "hic_other_partner"}
+    assert [c for c, _ in chain] == ["F1", "F2"] and unplaced == {"F3": "hic_absent"}
 
 
 def test_telomere_drops_recomputed_after_a_hic_veto():
     # Y X W with X's telomere facing Y: Y (shorter than X) is left out as
     # beyond X's telomere.  Hi-C then vetoes X-W and leaves X out (the
     # shorter); Y is no longer beyond any telomere and stays.
-    xw = hj.JoinScore("X:R", "W:L", hj.VETO, 0, 0.0, 1.0, reason="hic_other_partner",
+    xw = hj.JoinScore("X:R", "W:L", hj.VETO, 0, 0.0, 1.0, reason="hic_absent",
                       pulled=(True, True))
     stub = _StubHic({"Y": 1, "X": 2, "W": 5}, {("X", "W"): xw})
     gh = stub.group("chrX")
@@ -294,7 +300,7 @@ def test_telomere_drops_recomputed_after_a_hic_veto():
     lengths = {"Y": 1, "X": 2, "W": 5}
     flip, ooo, tel = sc._guard_layout(layout, set(), {}, {"X": (True, False)},
                                       lengths=lengths, hic=gh)
-    assert gh.excluded == {"X": "hic_other_partner"}
+    assert gh.excluded == {"X": "hic_absent"}
     assert tel == {}
     # without Hi-C, Y stays left out beyond X's telomere
     flip, ooo, tel = sc._guard_layout(layout, set(), {}, {"X": (True, False)}, lengths=lengths)
@@ -314,7 +320,7 @@ def test_scaffold_group_ragtag_path_with_hic(tmp_path, monkeypatch):
         "chr1_RagTag\t251\t275\t5\tW\tR\t1\t25\t-",
     ]) + "\n")
     monkeypatch.setattr(sc, "_run_ragtag_scaffold", lambda *a, **k: rag)
-    pq = hj.JoinScore("P:R", "Q:L", hj.VETO, 0, 0.0, 1.0, reason="hic_other_partner",
+    pq = hj.JoinScore("P:R", "Q:L", hj.VETO, 0, 0.0, 1.0, reason="hic_absent",
                       pulled=(True, False), left_rival=hj.Rival("R:R", 50, 20.0, 99.9))
     pr = hj.JoinScore("P:R", "R:R", hj.ACCEPT, 80, 40.0, 99.9)
     stub = _StubHic({"P": 30, "Q": 20, "R": 25}, {("P", "Q"): pq, ("P", "R"): pr})
@@ -333,7 +339,7 @@ def test_scaffold_group_ragtag_path_with_hic(tmp_path, monkeypatch):
     assert [f[5] for f in w if f[4] == "W"] == ["P", "R"]        # Q left out
     gaps = [f for f in w if f[4] == "N"]
     assert len(gaps) == 1 and gaps[0][8] == sj.EVIDENCE_HIC      # _annotate_gaps
-    assert res.hic_excluded == {"Q": "hic_other_partner"}
+    assert res.hic_excluded == {"Q": "hic_absent"}
     assert [r[-1] for r in stub.rows] == ["left_out:Q", "joined"]  # committed
 
     # RagTag's scaffold is not used (here: forced to fail after the guard
@@ -348,7 +354,7 @@ def test_scaffold_group_ragtag_path_with_hic(tmp_path, monkeypatch):
 
     monkeypatch.setattr(sc, "_scaffold_from_ragtag_agp", failing)
     res = run()
-    assert res.scaffold_seq and res.hic_excluded == {"Q": "hic_other_partner"}
+    assert res.scaffold_seq and res.hic_excluded == {"Q": "hic_absent"}
     assert [r[-1] for r in stub.rows] == ["left_out:Q", "joined"]
 
 
@@ -361,7 +367,7 @@ def test_builtin_scaffold_writes_linkage_evidence(asm):
         ["AX", "AM", "C"], seqs, {"AX": True}, ranges, "chrA", "chrA", 10, hic=gh)
     gaps = [ln.split("\t") for ln in agp if ln.split("\t")[4] == "N"]
     assert len(gaps) == 1 and gaps[0][8] == "align_genus;proximity_ligation"
-    assert gh.excluded == {"C": "hic_other_partner"}
+    assert gh.excluded == {"C": hj.REASON_ABSENT}
     assert [ln.split("\t")[5] for ln in agp if ln.split("\t")[4] == "W"] == ["AX", "AM"]
     gh.commit()
     assert [r[-1] for r in sh.rows][-1] == "joined"
@@ -421,7 +427,7 @@ def test_gap_fill_scored(asm):
     assert evidence == [sj.EVIDENCE_REFERENCE, sj.EVIDENCE_REFERENCE]
     # a fragment whose end belongs elsewhere is not placed
     chain, evidence = sc._hic_fill(sh, "B", B_GAP, [("AM", "+")], unplaced, sh.lengths)
-    assert chain == [] and unplaced == {"AM": "hic_other_partner"}
+    assert chain == [] and unplaced == {"AM": hj.REASON_ABSENT}
 
 
 def test_gap_fill_in_composite_parts(asm):
@@ -560,8 +566,12 @@ def test_write_join_rows(tmp_path):
     assert hj.write_join_rows([hj.join_row("chr1", "join", js, "joined")], p) == 1
     head, row = p.read_text().splitlines()
     assert head.split("\t") == hj.JOIN_COLUMNS
-    assert row.split("\t") == ["chr1", "join", "a:R", "b:L", "accept", "", "120", "14.20",
-                               "99.5", "b:L:120:14.20", "", "joined"]
+    assert row.split("\t") == ["chr1", "join", "a:R", "b:L", "accept", "", "", "120", "14.20",
+                               "99.5", "b:L:120:14.20", "", "", "", "", "", "joined"]
+    js.bins, js.power = 4, hj.Power(3, 250.0, 210.0, 1e-40, 30)
+    js.verdict, js.reason = hj.VETO, hj.REASON_ABSENT
+    row = hj.join_row("chr1", "join", js, "left_out:b")
+    assert row[6] == "4" and row[12:16] == ["3", "250.0", "210.0", "1e-40"]
 
 
 # ---------------------------------------------------------------------------
