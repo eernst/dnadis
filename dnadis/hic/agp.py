@@ -242,6 +242,26 @@ def resolve(agp: Agp, lower: Sequence[Agp] = (),
             for obj, parts in agp.objects.items()}
 
 
+def compose(agp: Agp, lower: Dict[str, List[Part]]) -> Dict[str, List[Part]]:
+    """Every object of *agp* with each component that is an object of *lower*
+    (already resolved) replaced by its parts over the component range: one
+    level, so an object may keep the name of its component (a break AGP's
+    unbroken contigs)."""
+    out: Dict[str, List[Part]] = {}
+    for obj, parts in agp.objects.items():
+        res: List[Part] = []
+        for p in parts:
+            if isinstance(p, Gap) or p.comp not in lower:
+                res.append(p)
+                continue
+            sub = _clip(lower[p.comp], p.cstart, p.cend)
+            if p.strand == "-":
+                sub = _flip(sub, p.cend - p.cstart)
+            res.extend(_shift(sub, p.start))
+        out[obj] = merge_contiguous(res)
+    return out
+
+
 def leaves(resolved: Dict[str, List[Part]]) -> Set[str]:
     return {p.comp for parts in resolved.values() for p in parts if isinstance(p, Seg)}
 

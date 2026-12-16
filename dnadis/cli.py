@@ -2181,6 +2181,20 @@ def _run_assembly_phases(
         logger.phase("Phase 16: Reference-guided scaffolding")
         from dnadis.output.scaffolding import scaffold_chromosomes, write_agp, orientations_from_agp
 
+        # Hi-C and curator edits of the assembly (dnadis scaffold: from the
+        # assessment's --hic / --assembly-agp); joins are scored with them.
+        scaffold_hic = None
+        try:
+            from dnadis.hic.scaffold_joins import prepare_scaffold_hic
+            scaffold_hic = prepare_scaffold_hic(
+                assembly_name, qry, args, work_dir / "scaffolding",
+                executor=executor, cluster_config=cluster_config,
+            )
+        except Exception as e:
+            logger.warning(f"Hi-C and AGP evidence unavailable for scaffolding; joins "
+                           f"rest on the reference alone: {e}")
+            scaffold_hic = None
+
         scaffolded_seqs, agp_lines, scaffold_confidences = scaffold_chromosomes(
             query_fasta=qry,
             classifications=classifications,
@@ -2199,7 +2213,13 @@ def _run_assembly_phases(
             no_join=sister_applied,
             query_gaps=qry_gaps,
             macro_block_rows=ev.macro_block_rows,
+            hic=scaffold_hic,
         )
+        from dnadis.hic.scaffold_joins import write_scaffold_joins
+        joins_tsv = Path(str(outprefix) + ".scaffold_joins.tsv")
+        n = write_scaffold_joins(scaffold_hic, joins_tsv)
+        if n is not None:
+            logger.done(f"Scaffold joins:    {joins_tsv} ({n} scored with Hi-C or the AGP)")
 
         if scaffolded_seqs:
             write_agp(agp_lines, agp_path)
@@ -3543,6 +3563,10 @@ def _command_arguments(p: argparse.ArgumentParser, command: str) -> None:
                        help="AGP of a --fasta FASTA to the assembly's input contigs (repeatable)")
         g.add_argument("--no-breaks", action="store_true",
                        help="Scaffold the input FASTAs, not the broken ones")
+        g.add_argument("--no-hic", action="store_true",
+                       help="Do not score joins with the Hi-C and assembly AGPs of the "
+                            "assessment (--hic, --assembly-agp): joins rest on the reference "
+                            "alone, as without them")
         p.add_argument_group("Misjoin check of fusion calls").add_argument(
             "--skip-fusion-misjoin-check", action=argparse.BooleanOptionalAction,
             default=False,

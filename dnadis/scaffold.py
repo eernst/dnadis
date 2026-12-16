@@ -45,7 +45,7 @@ EXECUTION_DESTS = frozenset({
     "partition", "qos", "keep_executor_cache", "skip_plot", "keep_depth_bam",
     "verbose", "quiet", "log_file", "config", "dump_config", "no_self_contained_html",
     "uncompressed_fasta", "skip_fusion_misjoin_check", "scaffold_gap_size",
-    "scaffold_rdna_contigs", "results_dir", "fasta", "agp", "no_breaks",
+    "scaffold_rdna_contigs", "results_dir", "fasta", "agp", "no_breaks", "no_hic",
 })
 
 
@@ -144,7 +144,7 @@ def scaffold_args(cli_args, explicit: set, record: dict, results_dir: Path):
         if dest not in EXECUTION_DESTS and str(value) != str(recorded):
             changed.append(f"--{dest.replace('_', '-')} {value} (assessed with {recorded})")
         setattr(args, dest, value)
-    for dest in ("results_dir", "fasta", "agp", "no_breaks", "config"):
+    for dest in ("results_dir", "fasta", "agp", "no_breaks", "no_hic", "config"):
         setattr(args, dest, getattr(cli_args, dest, None))
     if "log_file" not in explicit:
         args.log_file = None
@@ -195,6 +195,9 @@ def main(argv: List[str]) -> int:
         logger.info(f"{si.name}: scaffolding {si.fasta}"
                     + (" (broken)" if si.broken else ""))
     seed_from_assess(results_dir, scaffold_dir, inputs, threads=args.threads)
+    # the Hi-C index of a broken assembly composes its AGP after the lift to
+    # the input (hic.scaffold_joins)
+    args.scaffold_break_agps = {si.name: si.agp for si in inputs if si.broken and si.agp}
     run_pipeline(args, is_multi, command="scaffold",
                  assemblies=[(si.fasta, si.name, si.reads) for si in inputs],
                  run_paths={si.name: si.input_fasta for si in inputs})

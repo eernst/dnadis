@@ -1,7 +1,7 @@
 # Hi-C and AGP evidence (design note)
 
-Status: proposal, before implementation. Phases 1–2 first; phase 3 (scaffold) may follow as a
-second round.
+Status: phases 1–2 implemented (`dnadis/hic/`, `dnadis/misjoin/hic.py`); phase 3 implemented in
+`dnadis/hic/joins.py` and `dnadis/hic/scaffold_joins.py` (see "As implemented" under phase 3).
 
 ## Why
 
@@ -214,6 +214,47 @@ inexact at bin edges.
   reoriented, and no fragment is placed into their gaps. Curator breaks are never rejoined: a
   proposed join of the two ends of a curator break is vetoed (`curator_break`).
 
+### As implemented
+
+* **Index.** For an assembly scaffolded from its input FASTA, the assessment's cache
+  (`misjoin_work/hic/`) is reused when its key matches. For a broken one, the break AGP is
+  composed one level over the input (`agp.compose()`: an unbroken contig keeps its name in a break
+  AGP, which `resolve()` would read as a cycle), and the index is cached in
+  `<name>_classification/scaffolding/hic/`.
+* **Stretches.** A component end is the outer min(1 Mb, half the length) of the sequence; ends of
+  sequences shorter than two coarse bins (200 kb) are uninformative. A gap flank is up to 1 Mb of
+  the anchor beside the gap, stopping at the next gap, and at least one coarse bin.
+* **Rivals** are taken among the ends of sequences of at least `min_end_seq` (1 Mb) on other
+  sequences, with at least `partner_min_pairs`, as for the partner columns; the join's other
+  stretch is left out. "With power" for a veto is a rival at the 95th percentile or above of the
+  background. The thresholds (99th percentile, 2×, 3×, 95th) are constants of `JoinParams`, not
+  options; `dnadis scaffold --no-hic` turns the scoring off.
+* **Which component a veto leaves out.** When one end is pulled to a rival on another component
+  of the same layout (or gap-fill chain), the component it was joined to is its odd partner and
+  is left out. The exception is a rival on the pulled component's other neighbor whose join with
+  it is `hic_orientation`: Hi-C then links the pulled component's ends the other way round, it
+  may be reversed, and the join stays on the reference (reason `hic_rival_behind`, with a
+  warning) instead of leaving out a component the conflict does not concern. Otherwise the
+  shorter component is left out. The guard then reruns the out-of-order and telomere checks on
+  the layout without the components Hi-C left out, the telomere ones from scratch (a component
+  left out as beyond the telomere of one Hi-C then left out stays). Hi-C never reverses a
+  component.
+* **Orientation.** A join where a stretch's rival is the far end of the other component of the
+  join, scoring above the join, is `reference` with reason `hic_orientation`: never accepted (no
+  `proximity_ligation` on an orientation Hi-C does not back) and never vetoed for this; the log
+  names the component that may be reversed.
+* **Locked gaps.** Since input sequences are the scaffolder's units, input adjacencies are never
+  reordered anyway; the lock applies to gap filling. A gap is locked when it overlaps a curator
+  join, or when Hi-C supports the join at the smallest window (100 kb) with a crossing count of at
+  least `gap_lock_ratio` (0.8) of the controls' median: nothing is missing between the sides.
+  "Supports" alone (0.3 of the median) is not enough, since with contacts decaying as ~1/distance
+  a gap missing 50 kb keeps about half of the crossing pairs over 100 kb, and one missing 100 kb
+  about 0.4, so fragments of up to 100–150 kb could never be placed. A gap supported only at 1 Mb
+  stays open.
+* **Outputs.** Gap lines of accepted joins carry `align_genus;proximity_ligation`; every scored
+  join and fill is a row of `<name>.scaffold_joins.tsv`; `scaffold_exclusion` gains
+  `hic_other_partner`, `curator_break`, `hic_gap_supported` and `curator_join_gap`.
+
 ## Validation (SLURM, scratch in `$TMPDIR`)
 
 Three test assemblies:
@@ -263,3 +304,55 @@ Runs on SLURM, with code from exported commits.
   to the insert's own chromosome once short sequences are excluded.
 * **Test assembly 3.** A rerun of its assembly already cuts the chimeric contig at 640 kb (one break
   in each subgenome's scaffold), so there is no junction left to test.
+
+### Phase 3 results (2026-12-15)
+
+`dnadis scaffold` on the YaHS assessment of test assembly 1 above (three scaffold sets, hap1, hap2
+and sub2, each with its Hi-C BAM and YaHS AGP; scaffolded from the input FASTAs, 16 min with
+`--cluster`). Every join RagTag
+proposed, and every gap fill, is in `scaffold_joins.tsv`:
+
+| Set | Joins scored | Accept | Reference | Veto |
+|---|---|---|---|---|
+| hap1 | 7 joins + 3 gap-fill joins | 3 + 2 | 2 (1 `hic_orientation`) | 2 + 1 |
+| hap2 | 6 joins | 3 | 3 | 0 |
+| sub2 | 1 join + 2 gap-fill joins | 0 + 2 | 1 | 0 |
+
+* **Expected joins accepted.** Two joins in hap1 (obs/exp 20 and, with a 103 kb end, 1,399) and
+  two in hap2 (250–263), the ends the coverage-normalized end table pointed to; a third hap2 join
+  is accepted at 248. Gap fills into one hap1 and one sub2 scaffold are accepted on both sides
+  (obs/exp 112–375).
+* **A veto as expected.** In one hap1 chromosome, RagTag laid out a 636 kb fragment and two
+  scaffolds against a fourth. That scaffold's end is linked to the far one of the two (15.5,
+  99.3rd percentile), so the fragment (0 pairs) and then the nearer scaffold (2.9) are left out
+  as its odd partners (`hic_other_partner`), and the linked pair is joined with
+  `proximity_ligation`. The fragment is also refused the gap it fit on the reference.
+* **Weak joins stay on the reference.** Four joins at the 27th–98.6th percentile (two just
+  under the accept threshold, neither end with a rival 3× stronger) keep `align_genus`.
+* **Orientation.** In one hap1 chromosome, an end prefers the far end of its neighbor (277) over
+  the near end RagTag puts beside it (199). The first run accepted the join (within 2×) and
+  labeled it `proximity_ligation`. A profile of the first 500 kb of the one against the other's
+  100 kb bins shows no gradient: the highest obs/exp is at the near tip (694, 10 pairs), the 277
+  comes from a bump 1.4–1.6 Mb in (43 pairs), and counts are 2–25 pairs per bin. Hi-C links the
+  two but does not settle the orientation. The `hic_orientation` rule was added for this case:
+  the join now stays on the reference (`align_genus`) with a warning. It is the only accepted
+  join of the three sets the rule changes.
+* **Index reuse.** The first run rebuilt the three indexes (3–4 min each) instead of reusing the
+  assessment's, because the scaffold run listed the sequences in FASTA order and the assessment in
+  contig_summary order, and the cache key includes the order. `assessed_order()` now takes the
+  assessment's order when the sequences are the same; the rerun reused all three (5.5 min in all,
+  against 16).
+* **Not exercised on real data:** curator edits (no baseline AGP here) and a broken assembly's
+  composed index; both are covered by unit tests.
+* **Stretch size (checked 2026-12-16).** Join stretches range from a fragment's 100 kb half-end
+  to 1 Mb, while the background and the rivals are 1 Mb ends. With contacts decaying as about
+  1/distance, obs/exp of adjacent stretches scales as about 1/size: in these sets two adjacent
+  100 kb stretches inside a sequence score a median of 1,280–1,420, 1 Mb stretches 166–176; the
+  99th percentile of the end-pair background is 43–193 for 100 kb ends and 5–12 for 1 Mb ends.
+  Pairs farther apart than the stretches do not scale. Rescored at matched size (both stretches
+  clipped to the smaller, against a background and rivals of ends of that size), every accepted
+  join of the three sets stays at the 99.7th percentile or above, so no accept changes. One veto
+  would be lost: at 300 kb the rival of the 1 Mb end beside the 636 kb fragment falls below
+  `partner_min_pairs` (10), and the fragment (0 pairs) would be placed on the reference alone.
+  Scoring is unchanged for now; a size-matched comparison needs a rival threshold that scales
+  with the stretch (open).
