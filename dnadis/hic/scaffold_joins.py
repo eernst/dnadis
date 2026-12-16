@@ -118,8 +118,8 @@ class ScaffoldHic:
         in order) placed into *gap* of *anchor*: left flank -> first
         fragment, between fragments, last fragment -> right flank."""
         prev, nxt = self._neighbors(anchor, gap)
-        lab_l = f"{anchor}:{gap[0]}<"
-        lab_r = f"{anchor}:>{gap[1] + 1}"
+        lab_l = f"{anchor}:{prev + 1}-{gap[0]}"
+        lab_r = f"{anchor}:{gap[1] + 1}-{nxt}"
         out = []
         sc = self.scorer
         lf = sc.flank(anchor, gap[0], "L", prev) if sc else None

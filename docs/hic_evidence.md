@@ -1,7 +1,7 @@
 # Hi-C and AGP evidence (design note)
 
-Status: proposal, before implementation. Phases 1–2 first; phase 3 (scaffold) may follow as a
-second round.
+Status: phases 1–2 implemented (`dnadis/hic/`, `dnadis/misjoin/hic.py`); phase 3 implemented in
+`dnadis/hic/joins.py` and `dnadis/hic/scaffold_joins.py` (see "As implemented" under phase 3).
 
 ## Why
 
@@ -212,6 +212,34 @@ inexact at bin edges.
 * **Locked blocks:** curator joins and Hi-C-supported input adjacencies are never reordered or
   reoriented, and no fragment is placed into their gaps. Curator breaks are never rejoined: a
   proposed join of the two ends of a curator break is vetoed (`curator_break`).
+
+### As implemented
+
+* **Index.** For an assembly scaffolded from its input FASTA, the assessment's cache
+  (`misjoin_work/hic/`) is reused when its key matches. For a broken one, the break AGP is
+  composed one level over the input (`agp.compose()`: an unbroken contig keeps its name in a break
+  AGP, which `resolve()` would read as a cycle), and the index is cached in
+  `<name>_classification/scaffolding/hic/`.
+* **Stretches.** A component end is the outer min(1 Mb, half the length) of the sequence; ends of
+  sequences shorter than two coarse bins (200 kb) are uninformative. A gap flank is up to 1 Mb of
+  the anchor beside the gap, stopping at the next gap, and at least one coarse bin.
+* **Rivals** are taken among the ends of sequences of at least `min_end_seq` (1 Mb) on other
+  sequences, with at least `partner_min_pairs`, as for the partner columns; the join's other
+  stretch is left out. "With power" for a veto is a rival at the 95th percentile or above of the
+  background. The thresholds (99th percentile, 2×, 3×, 95th) are constants of `JoinParams`, not
+  options; `dnadis scaffold --no-hic` turns the scoring off.
+* **Which component a veto leaves out.** When one end is pulled to a rival on another component
+  of the same layout, the component it was joined to stands between the two and is left out;
+  otherwise the shorter. The guard then reruns the out-of-order and telomere checks on the layout
+  without it. Hi-C never reverses a component, so a component whose end prefers the far end of its
+  neighbor is left out rather than reoriented.
+* **Locked gaps.** Since input sequences are the scaffolder's units, input adjacencies are never
+  reordered anyway; the lock applies to gap filling. A gap is locked when it overlaps a curator
+  join, or when the crossing count supports the join at the smallest window (100 kb: nothing large
+  is missing between the sides). A gap supported only at 1 Mb stays open.
+* **Outputs.** Gap lines of accepted joins carry `align_genus;proximity_ligation`; every scored
+  join and fill is a row of `<name>.scaffold_joins.tsv`; `scaffold_exclusion` gains
+  `hic_other_partner`, `curator_break`, `hic_gap_supported` and `curator_join_gap`.
 
 ## Validation (SLURM `-p cpuq --qos=cpu_snice`, scratch in `$TMPDIR`, nothing written into asm-workflow results)
 
