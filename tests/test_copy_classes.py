@@ -308,10 +308,10 @@ def _sub(seq, pos):
     return seq[:pos] + ("T" if seq[pos] != "T" else "A") + seq[pos + 1:]
 
 
-def test_heterozygosity_counts_two_allele_sites(tmp_path):
-    pysam = pytest.importorskip("pysam")
+def _two_allele_bam(pysam, tmp_path):
+    """Reads with one two-allele site and the artifacts the rules leave out,
+    over 3 kb of chr1 at single-copy depth 21."""
     import random
-    from dnadis.analysis.heterozygosity import estimate_heterozygosity
     rng = random.Random(3)
     ref = "".join(rng.choice("ACGT") for _ in range(2_000)) + "ATT" * 40 \
         + "".join(rng.choice("ACGT") for _ in range(880))
@@ -338,12 +338,39 @@ def test_heterozygosity_counts_two_allele_sites(tmp_path):
     bed = tmp_path / "depth.regions.bed.gz"
     with gzip.open(bed, "wt") as fh:
         fh.write("chr1\t0\t1000\t21\nchr1\t1000\t2000\t21\nchr1\t2000\t3000\t21\n")
+    return bam, bed
+
+
+def test_heterozygosity_counts_two_allele_sites(tmp_path):
+    pysam = pytest.importorskip("pysam")
+    from dnadis.analysis.heterozygosity import estimate_heterozygosity
+    bam, bed = _two_allele_bam(pysam, tmp_path)
     est = estimate_heterozygosity(bam, bed, ["chr1"], baseline=21.0)
     # the adjacent windows are read as one stretch
     assert (est.het_sites, est.strand_biased, est.callable_bp, est.windows) == (1, 2, 3_000, 1)
     assert est.per_contig == {"chr1": (1, 3_000)}
     # windows away from single-copy depth are left out
     assert estimate_heterozygosity(bam, bed, ["chr1"], baseline=60.0) is None
+
+
+def test_heterozygosity_in_processes_matches_one(tmp_path, monkeypatch):
+    """Stretches counted in several processes add up to the same estimate."""
+    pysam = pytest.importorskip("pysam")
+    from dnadis.analysis import heterozygosity as H
+    bam, bed = _two_allele_bam(pysam, tmp_path)
+    cut = H.sample_blocks
+    monkeypatch.setattr(H, "sample_blocks", lambda w, t: cut(w, t, block_bp=400))
+    one = H.estimate_heterozygosity(bam, bed, ["chr1"], baseline=21.0)
+    many = H.estimate_heterozygosity(bam, bed, ["chr1"], baseline=21.0, threads=3)
+    assert one.windows == many.windows == 8
+    assert (many.het_sites, many.strand_biased, many.callable_bp) == (1, 2, 3_000)
+    assert many == one
+
+    def broken(*a, **k):
+        from concurrent.futures.process import BrokenProcessPool
+        raise BrokenProcessPool("worker failed to start")
+    monkeypatch.setattr(H, "_count_in_processes", broken)
+    assert H.estimate_heterozygosity(bam, bed, ["chr1"], baseline=21.0, threads=3) == one
 
 
 def test_strand_balance_and_fisher_exact():

@@ -456,6 +456,14 @@ def estimate_read_test_resources(config: ClusterConfig) -> ResourceSpec:
     return clamp_resources(spec, config)
 
 
+def estimate_heterozygosity_resources(config: ClusterConfig) -> ResourceSpec:
+    """Resources for the heterozygosity estimate (phase 12): pysam counts over
+    ~50 Mb of single-copy stretches, split across processes (~20 min on one
+    core at 30x single-copy depth)."""
+    spec = ResourceSpec(cores=8, memory_gb=8.0, time_minutes=240, job_name="heterozygosity")
+    return clamp_resources(spec, config)
+
+
 def estimate_organelle_graph_resources(config: ClusterConfig) -> ResourceSpec:
     """Resources for the chrM master circle (phase 12): the reads on the
     chrM contigs mapped to the graph nodes, a small integer program."""

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import gzip
 import math
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -45,10 +46,13 @@ SINGLE_COPY_DEPTH = (0.75, 1.25)
 # BLOCK_BP evenly spaced along the chromosomes.  count_coverage walks every
 # read overlapping a stretch along its whole length, so scattered 1 kb windows
 # cost ~20x their bases with long reads (3 h for 10 Mb at 180x).  Above
-# TARGET_DEPTH, fewer bases are sampled (the same read bases).
-TARGET_BP = 10_000_000
+# TARGET_DEPTH, fewer bases are sampled (the same read bases).  ~20 min
+# on one core at 30x; the stretches are counted in up to MAX_WORKERS
+# processes (estimate_heterozygosity(threads=)).
+TARGET_BP = 50_000_000
 TARGET_DEPTH = 30.0
 BLOCK_BP = 100_000
+MAX_WORKERS = 16
 # A position is callable at >= half single-copy depth (and >= MIN_DEPTH
 # reads); heterozygous when its second base is carried by >= MIN_MINOR_READS
 # reads and >= MIN_MINOR_FRAC of them.
@@ -195,6 +199,7 @@ def estimate_heterozygosity(
     target_bp: int = TARGET_BP,
     reference: Optional[Path] = None,
     depth_scale: float = 1.0,
+    threads: int = 1,
 ) -> Optional[HeterozygosityEstimate]:
     """Heterozygous sites per callable base in single-copy chromosome windows.
 
@@ -202,12 +207,13 @@ def estimate_heterozygosity(
     single-copy depth in *regions_bed_gz* (which picks the windows),
     *depth_scale* the depth in *bam_path* relative to it (2 for one
     haplotype in a per-haplotype alignment), *reference* the FASTA for a
-    CRAM.  ``windows`` in the result counts the stretches sampled.  Returns
-    None when pysam is missing, the alignment cannot be read, or no window
-    qualifies.
+    CRAM, *threads* the processes counting the stretches (the result does
+    not depend on it).  ``windows`` in the result counts the stretches
+    sampled.  Returns None when pysam is missing, the alignment cannot be
+    read, or no window qualifies.
     """
     try:
-        import pysam
+        import pysam  # noqa: F401  (used by _count_blocks)
     except ImportError:
         logger.warning("pysam not installed; no heterozygosity estimate")
         return None
@@ -219,39 +225,25 @@ def estimate_heterozygosity(
     depth = baseline * depth_scale
     chosen = sample_blocks(windows, int(target_bp * min(1.0, TARGET_DEPTH / depth)))
     min_depth = max(MIN_DEPTH, 0.5 * depth)
-    het = callable_bp = strand_biased = 0
-    per_contig: Dict[str, List[int]] = {}
-    kwargs = {"reference_filename": str(reference)} if reference else {}
+    counts = None
+    if threads > 1 and len(chosen) > 1:
+        try:
+            counts = _count_in_processes(bam_path, reference, chosen, min_depth, threads)
+        except BrokenProcessPool as e:
+            # A worker could not start (e.g. a main script without an
+            # ``if __name__ == "__main__"`` guard, which spawning re-runs)
+            logger.warning(f"Heterozygosity: worker processes failed ({e}); "
+                           f"counting in one process")
+        except (OSError, ValueError, KeyError) as e:
+            logger.warning(f"No heterozygosity estimate: cannot read {bam_path}: {e}")
+            return None
     try:
-        with pysam.AlignmentFile(str(bam_path), **kwargs) as bam:
-            for contig, s, e in chosen:
-                fwd = _strand_coverage(bam, contig, s, e, reverse=False)
-                rev = _strand_coverage(bam, contig, s, e, reverse=True)
-                het0, callable0 = het, callable_bp
-                for i in range(e - s):
-                    f = (fwd[0][i], fwd[1][i], fwd[2][i], fwd[3][i])
-                    r = (rev[0][i], rev[1][i], rev[2][i], rev[3][i])
-                    tot = [f[k] + r[k] for k in range(4)]
-                    depth = sum(tot)
-                    if depth < min_depth:
-                        continue
-                    callable_bp += 1
-                    order = sorted(range(4), key=tot.__getitem__)
-                    mj = order[3]
-                    minor = tot[order[2]]
-                    if minor >= MIN_MINOR_READS and minor >= MIN_MINOR_FRAC * depth:
-                        # a base tied with the second counts as well
-                        if any(strand_balanced((f[mj], r[mj]), (f[k], r[k]))
-                               for k in order[:3] if tot[k] == minor):
-                            het += 1
-                        else:
-                            strand_biased += 1
-                counts = per_contig.setdefault(contig, [0, 0])
-                counts[0] += het - het0
-                counts[1] += callable_bp - callable0
+        if counts is None:
+            counts = _count_blocks(bam_path, reference, chosen, min_depth)
     except (OSError, ValueError, KeyError) as e:
         logger.warning(f"No heterozygosity estimate: cannot read {bam_path}: {e}")
         return None
+    het, callable_bp, strand_biased, per_contig = counts
     if not callable_bp:
         logger.warning(f"No heterozygosity estimate: no position of the {len(chosen)} "
                        f"single-copy stretches has {min_depth:.0f} reads at MAPQ >= "
@@ -259,6 +251,79 @@ def estimate_heterozygosity(
                        f"both haplotypes in one FASTA, put reads at MAPQ 0)")
     return HeterozygosityEstimate(het, callable_bp, len(chosen), strand_biased,
                                   {c: (h, n) for c, (h, n) in per_contig.items()})
+
+
+def _count_blocks(
+    bam_path: Path,
+    reference: Optional[Path],
+    blocks: List[Tuple[str, int, int]],
+    min_depth: float,
+) -> Tuple[int, int, int, Dict[str, List[int]]]:
+    """Heterozygous sites, callable bp, strand-biased two-base sites and
+    per-contig (sites, callable bp) over *blocks* (a worker process's share,
+    or all of them)."""
+    import pysam
+    het = callable_bp = strand_biased = 0
+    per_contig: Dict[str, List[int]] = {}
+    kwargs = {"reference_filename": str(reference)} if reference else {}
+    with pysam.AlignmentFile(str(bam_path), **kwargs) as bam:
+        for contig, s, e in blocks:
+            fwd = _strand_coverage(bam, contig, s, e, reverse=False)
+            rev = _strand_coverage(bam, contig, s, e, reverse=True)
+            het0, callable0 = het, callable_bp
+            for i in range(e - s):
+                f = (fwd[0][i], fwd[1][i], fwd[2][i], fwd[3][i])
+                r = (rev[0][i], rev[1][i], rev[2][i], rev[3][i])
+                tot = [f[k] + r[k] for k in range(4)]
+                depth = sum(tot)
+                if depth < min_depth:
+                    continue
+                callable_bp += 1
+                order = sorted(range(4), key=tot.__getitem__)
+                mj = order[3]
+                minor = tot[order[2]]
+                if minor >= MIN_MINOR_READS and minor >= MIN_MINOR_FRAC * depth:
+                    # a base tied with the second counts as well
+                    if any(strand_balanced((f[mj], r[mj]), (f[k], r[k]))
+                           for k in order[:3] if tot[k] == minor):
+                        het += 1
+                    else:
+                        strand_biased += 1
+            counts = per_contig.setdefault(contig, [0, 0])
+            counts[0] += het - het0
+            counts[1] += callable_bp - callable0
+    return het, callable_bp, strand_biased, per_contig
+
+
+def _count_in_processes(
+    bam_path: Path,
+    reference: Optional[Path],
+    blocks: List[Tuple[str, int, int]],
+    min_depth: float,
+    threads: int,
+) -> Tuple[int, int, int, Dict[str, List[int]]]:
+    """:func:`_count_blocks` over *blocks* in up to *threads* processes
+    (at most ``MAX_WORKERS``), each opening the alignment itself.  Shares are
+    every n-th stretch, so each spans the chromosomes alike.  Spawned, not
+    forked: the caller may run threads (multi-assembly runs)."""
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+    workers = max(1, min(threads, MAX_WORKERS, len(blocks)))
+    shares = [blocks[i::workers] for i in range(workers)]
+    het = callable_bp = strand_biased = 0
+    per_contig: Dict[str, List[int]] = {}
+    with ProcessPoolExecutor(max_workers=workers,
+                             mp_context=multiprocessing.get_context("spawn")) as pool:
+        futures = [pool.submit(_count_blocks, bam_path, reference, share, min_depth)
+                   for share in shares]
+        for fut in futures:
+            h, n, sb, pc = fut.result()
+            het, callable_bp, strand_biased = het + h, callable_bp + n, strand_biased + sb
+            for c, (ch, cn) in pc.items():
+                counts = per_contig.setdefault(c, [0, 0])
+                counts[0] += ch
+                counts[1] += cn
+    return het, callable_bp, strand_biased, per_contig
 
 
 def _cache_key(bam_path: Path, contigs: List[str], baseline: float,
@@ -317,6 +382,7 @@ def estimate_heterozygosity_cached(
     reference: Optional[Path] = None,
     depth_scale: float = 1.0,
     haplotypes: bool = False,
+    threads: int = 1,
 ) -> Optional[HeterozygosityEstimate]:
     """:func:`estimate_heterozygosity`, reused while alignment, contigs and
     baseline are unchanged (and the record has per-contig counts, which
@@ -333,7 +399,8 @@ def estimate_heterozygosity_cached(
     except (OSError, ValueError, KeyError, TypeError):
         pass
     est = estimate_heterozygosity(bam_path, regions_bed_gz, contigs, baseline,
-                                  reference=reference, depth_scale=depth_scale)
+                                  reference=reference, depth_scale=depth_scale,
+                                  threads=threads)
     if est is not None:
         tmp = cache_path.with_name(cache_path.name + ".tmp")
         tmp.write_text(json.dumps({"key": key, "rules": RULES_VERSION, "haplotypes": haplotypes,
