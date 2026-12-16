@@ -200,19 +200,18 @@ def satellite_spans(
             cached = json.loads(meta.read_text())
         except (OSError, json.JSONDecodeError):
             cached = None
-        if isinstance(cached, dict):
-            scanned = set(cached.pop("scanned", []))
-            if cached == record and names <= scanned:
-                spans: Dict[str, List[Tuple[int, int]]] = {}
-                with cache_bed.open() as fh:
-                    for line in fh:
-                        c, s, e = line.rstrip("\n").split("\t")[:3]
-                        if c in names:
-                            spans.setdefault(c, []).append((int(s), int(e)))
-                logger.info(f"Reusing cached satellite arrays: {cache_bed}")
-                return spans
+        if isinstance(cached, dict) and isinstance(cached.get("scanned"), list):
+            cached_scanned = set(cached.pop("scanned"))
+            if cached == record and names <= cached_scanned:
+                try:
+                    cached_spans = _read_cache_bed(cache_bed, names)
+                except (OSError, ValueError) as e:  # damaged: recomputed
+                    logger.warning(f"Could not read cached satellite arrays {cache_bed} ({e})")
+                else:
+                    logger.info(f"Reusing cached satellite arrays: {cache_bed}")
+                    return cached_spans
 
-    spans = {}
+    spans: Dict[str, List[Tuple[int, int]]] = {}
     scanned: Set[str] = set()
     workers = max(1, min(int(threads or 1), 8))
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -242,6 +241,16 @@ def satellite_spans(
     return spans
 
 
+def _read_cache_bed(cache_bed: Path, names: Set[str]) -> Dict[str, List[Tuple[int, int]]]:
+    spans: Dict[str, List[Tuple[int, int]]] = {}
+    with cache_bed.open() as fh:
+        for line in fh:
+            c, s, e = line.rstrip("\n").split("\t")[:3]
+            if c in names:
+                spans.setdefault(c, []).append((int(s), int(e)))
+    return spans
+
+
 def _write_cache(cache_bed: Path, meta: Path, spans: Dict[str, List[Tuple[int, int]]],
                  record: dict) -> None:
     """Write the span cache; a failure is logged, not raised (the spans are
@@ -255,6 +264,10 @@ def _write_cache(cache_bed: Path, meta: Path, spans: Dict[str, List[Tuple[int, i
                 for s, e in spans[c]:
                     fh.write(f"{c}\t{s}\t{e}\n")
         tmp_meta.write_text(json.dumps(record, indent=1))
+        # The record goes first and comes back last, so a BED is never read
+        # with another scan's record (after a crash between the two, or by a
+        # concurrent run)
+        meta.unlink(missing_ok=True)
         tmp.replace(cache_bed)
         tmp_meta.replace(meta)
     except OSError as e:

@@ -47,6 +47,11 @@ class ReferenceContext:
     # for the reference and every assembly
     telomere_motif: str = "TTTAGGG"
     telomere_caller: str = "builtin"
+    # Reference nuclear GC with satellite arrays kept (ref_gc_mean/std leave
+    # them out when --gc-satellite-mask is on), for contigs whose deviation GC
+    # keeps theirs; None: same as ref_gc_mean/std
+    ref_gc_mean_whole: Optional[float] = None
+    ref_gc_std_whole: Optional[float] = None
     # Reference compleasm run (detection.compleasm.ReferenceCompleasm), set by
     # main() inside the executor scope; None when compleasm is off
     compleasm: Optional[object] = field(default=None, repr=False, compare=False)

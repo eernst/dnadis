@@ -3996,8 +3996,8 @@ def test_rdna_array_does_not_lower_chromosome_confidence(tmp_path):
 
 def test_assembly_baseline_matches_contig_masking(tmp_path):
     """A contig whose satellites stay in its GC is compared with the assembly
-    baseline that keeps them (asm_gc_*_whole); one in gc_satellite_masked
-    with the baseline that leaves them out."""
+    and reference baselines that keep them (asm_gc_*_whole, ref_gc_*_whole);
+    one in gc_satellite_masked with the baselines that leave them out."""
     from dnadis.classification.classifier import classify_all_contigs
 
     fa = tmp_path / "asm.fa"
@@ -4008,7 +4008,7 @@ def test_assembly_baseline_matches_contig_masking(tmp_path):
         {("chr1", "chr1A"): 200_000},
     )
 
-    def classify(masked_set):
+    def classify(masked_set, name="u1"):
         clfs = classify_all_contigs(
             query_fasta=fa,
             query_lengths={"chr1": 200_000, "u1": 100_000},
@@ -4033,10 +4033,12 @@ def test_assembly_baseline_matches_contig_masking(tmp_path):
             gc_satellite_masked=masked_set,
             asm_gc_mean_whole=0.465,
             asm_gc_std_whole=0.005,
+            ref_gc_mean_whole=0.461,
+            ref_gc_std_whole=0.004,
             ref_lengths={"chr1A": 200_000},
             synteny_mode="nucleotide",
         )
-        (clf,) = [c for c in clfs if c.original_name == "u1"]
+        (clf,) = [c for c in clfs if c.original_name == name]
         return clf
 
     kept = classify({"chr1"})  # u1's satellites stay in: baseline that keeps them
@@ -4047,6 +4049,11 @@ def test_assembly_baseline_matches_contig_masking(tmp_path):
     assert masked.gc_deviation == pytest.approx(11 / 3)
     assert masked.classification_confidence == "low"
     assert classify(None).gc_deviation == pytest.approx(11 / 3)  # masking off: one baseline
+    # The reference baseline likewise: chr1 with its satellites kept against
+    # the reference GC that keeps them
+    assert classify({"chr1"}, "chr1").gc_deviation == pytest.approx(0.0)
+    assert classify({"u1"}, "chr1").gc_deviation == pytest.approx(1.5)
+    assert classify(None, "chr1").gc_deviation == pytest.approx(0.0)
 
 
 def test_blast_cache_keyed_on_options(tmp_path, monkeypatch):

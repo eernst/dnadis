@@ -1702,6 +1702,8 @@ def classify_all_contigs(
     gc_satellite_masked: Optional[Set[str]] = None,
     asm_gc_mean_whole: Optional[float] = None,
     asm_gc_std_whole: Optional[float] = None,
+    ref_gc_mean_whole: Optional[float] = None,
+    ref_gc_std_whole: Optional[float] = None,
     organelle_hits: Optional[Dict[str, OrganelleHit]] = None,
     rdna_hits: Optional[Dict[str, RdnaHit]] = None,
     chrom_debris_hits: Optional[Dict[str, DebrisHit]] = None,
@@ -1758,8 +1760,8 @@ def classify_all_contigs(
       - other categories: compared to assembly chromosome GC
       - both leave the contig's rDNA (and satellite) array spans out
         (query_gc_ex_rdna), except for rDNA contigs, which keep whole-contig
-        GC; a contig whose satellites stay in is compared with the assembly
-        baseline that keeps them too (asm_gc_mean_whole)
+        GC; a contig whose satellites stay in is compared with the baseline
+        that keeps them too (asm_gc_mean_whole, ref_gc_mean_whole)
     - Coverage: Alignment coverage fraction (0.0-1.0)
     - Identity: Alignment identity (0.0-1.0)
 
@@ -1795,6 +1797,9 @@ def classify_all_contigs(
             asm_gc_mean/asm_gc_std, every other contig with
             asm_gc_mean_whole/asm_gc_std_whole (the chromosome baseline with
             satellites kept), when given
+        ref_gc_mean_whole: Reference nuclear GC mean with satellites kept;
+            used instead of ref_gc_mean for contigs not in
+            gc_satellite_masked, when given (ref_gc_std_whole likewise)
         organelle_hits: Dict of contig -> OrganelleHit with detection details
         rdna_hits: Dict of contig -> RdnaHit with detection details
         chrom_debris_hits: Dict of contig -> DebrisHit from chromosome debris detection
@@ -1823,7 +1828,12 @@ def classify_all_contigs(
         return (query_gc_ex_rdna or {}).get(contig, query_gc.get(contig))
 
     # Deviation vs REFERENCE (for chrom_assigned/chrom_fragment validation)
+    # Like the assembly baseline below: a contig whose GC keeps its satellites
+    # (over the half-masked cap) against the reference that keeps them.
     def _gc_deviation_vs_ref(contig: str) -> Optional[float]:
+        if (gc_satellite_masked is not None and contig not in gc_satellite_masked
+                and ref_gc_std_whole is not None):
+            return gc_deviation(_gc_for_deviation(contig), ref_gc_mean_whole, ref_gc_std_whole)
         return gc_deviation(_gc_for_deviation(contig), ref_gc_mean, ref_gc_std)
 
     # Deviation vs ASSEMBLY chromosomes (for non-chrom classifications).

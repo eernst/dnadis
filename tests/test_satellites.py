@@ -1,4 +1,5 @@
 """Satellite arrays for the GC check of confidence (detection/satellites.py)."""
+import json
 import random
 
 import pytest
@@ -116,6 +117,77 @@ def test_threaded_scan_matches_serial(tmp_path):
     assert serial == {f"c{i}": [(10_000 * i, 10_000 * i + 20_000)] for i in range(1, 6)}
 
 
+def test_damaged_cache_bed_is_recomputed(tmp_path):
+    rng = random.Random(12)
+    unit = _random_seq(180, rng)
+    fa = tmp_path / "asm.fa"
+    fa.write_text(">c1\n" + _random_seq(20_000, rng) + _array(unit, 112, 0.03, rng)[:20_000] + "\n")
+    bed = tmp_path / "asm.satellites.bed"
+    first = satellite_spans(fa, {"c1"}, bed)
+    bed.write_text("c1\t20000\n")  # truncated line
+    assert satellite_spans(fa, {"c1"}, bed) == first
+    assert bed.read_text() == "c1\t20000\t40000\n"
+
+
+def test_cache_record_is_removed_before_the_bed_is_replaced(tmp_path, monkeypatch):
+    """A failure between replacing the BED and its record leaves no record, so
+    the BED is never read with another scan's record."""
+    rng = random.Random(13)
+    fa = tmp_path / "asm.fa"
+    fa.write_text(">c1\n" + _random_seq(20_000, rng) + "\n>c2\n" + _random_seq(20_000, rng) + "\n")
+    bed = tmp_path / "asm.satellites.bed"
+    meta = tmp_path / "asm.satellites.bed.json"
+    satellite_spans(fa, {"c1", "c2"}, bed)
+    assert meta.exists()
+    real_replace = type(bed).replace
+
+    def _replace(self, target):
+        if str(target) == str(meta):
+            raise OSError("killed")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(type(bed), "replace", _replace)
+    fa.touch()  # a changed FASTA: rescanned, cache rewritten
+    satellite_spans(fa, {"c1"}, bed)
+    assert not meta.exists()
+
+
+def test_satellite_only_chromosome_over_cap(tmp_path):
+    """A chromosome more than half satellite, without rDNA, keeps whole GC: in
+    the baseline with satellites kept, not in the one without."""
+    from dnadis.cli import _gc_without_rdna_arrays
+
+    rng = random.Random(14)
+    unit = _random_seq(180, rng)
+    seqs = {
+        "c1": _random_seq(20_000, rng) + _array(unit, 200, 0.02, rng)[:30_000],  # 60% array
+        "c2": _random_seq(30_000, rng) + _array(unit, 60, 0.02, rng)[:10_000],
+    }
+    fa = tmp_path / "asm.fa"
+    fa.write_text("".join(f">{n}\n{s}\n" for n, s in seqs.items()))
+    lengths = {n: len(s) for n, s in seqs.items()}
+    qry_gc = {n: _gc(s) for n, s in seqs.items()}
+    res = _gc_without_rdna_arrays(
+        fa, qry_gc, lengths, {}, set(lengths), set(lengths), max_gap=25_000,
+        fallback_mean=None, fallback_std=None, satellite_cache=tmp_path / "asm.satellites.bed")
+    assert "c1" not in res.gc_ex
+    assert res.sat_masked == {"c2"}
+    assert res.mean == pytest.approx(_gc(seqs["c2"][:30_000]), abs=1e-6)
+    assert res.whole_mean == pytest.approx((qry_gc["c1"] + qry_gc["c2"]) / 2)
+
+
+def test_no_chromosomes_falls_back_to_both_reference_baselines(tmp_path):
+    from dnadis.cli import _gc_without_rdna_arrays
+
+    fa = tmp_path / "asm.fa"
+    fa.write_text(">u1\n" + _random_seq(20_000, random.Random(15)) + "\n")
+    res = _gc_without_rdna_arrays(
+        fa, {"u1": 0.5}, {"u1": 20_000}, {}, {"u1"}, set(), max_gap=25_000,
+        fallback_mean=0.46, fallback_std=0.002, satellite_cache=tmp_path / "asm.satellites.bed",
+        fallback_whole_mean=0.45, fallback_whole_std=0.005)
+    assert (res.mean, res.std, res.whole_mean, res.whole_std) == (0.46, 0.002, 0.45, 0.005)
+
+
 def test_cache_write_failure_is_not_fatal(tmp_path):
     rng = random.Random(10)
     fa = tmp_path / "asm.fa"
@@ -168,8 +240,9 @@ def test_gc_mask_unions_rdna_and_satellites(tmp_path):
     # c4: rDNA alone is 20 of 70 kb too, so it keeps its rDNA mask
     assert res.gc_ex["c4"] == pytest.approx(_gc(c4[:40_000] + c4[60_000:]), abs=1e-6)
     assert res.sat_masked == {"c1", "c2"}
-    masked = [res.gc_ex["c1"], res.gc_ex["c2"], res.gc_ex["c3"]]
-    assert res.mean == pytest.approx(sum(masked) / 3)
+    # c3, over the cap, keeps its satellites: not in the masked baseline
+    masked = [res.gc_ex["c1"], res.gc_ex["c2"]]
+    assert res.mean == pytest.approx(sum(masked) / 2)
     # Baseline with satellites kept: rDNA-only GC of each chromosome
     kept = [_gc(c1[:40_000] + c1[60_000:]), _gc(c2[:60_000]), _gc(c3[20_000:])]
     assert res.whole_mean == pytest.approx(sum(kept) / 3)
@@ -199,11 +272,21 @@ def test_reference_gc_without_satellites(tmp_path, monkeypatch):
     out = _ref_gc_without_satellites(ref, whole, prefix)
     assert out["chr1"] == pytest.approx(_gc(seqs["chr1"][:30_000]), abs=1e-6)
     assert out["chr2"] == whole["chr2"]
-    assert out["chr3"] == whole["chr3"]  # over half arrays: whole sequence
-    assert (tmp_path / "reference.ref_gc_ex_satellites.json").exists()
+    assert "chr3" not in out  # over half arrays: left out of this baseline
+    gc_json = tmp_path / "reference.ref_gc_ex_satellites.json"
+    assert gc_json.exists()
 
     def _fail(*a, **k):
         raise AssertionError("cache not used")
 
-    monkeypatch.setattr(satellites, "satellite_spans", _fail)
+    with monkeypatch.context() as m:
+        m.setattr(satellites, "satellite_spans", _fail)
+        assert _ref_gc_without_satellites(ref, whole, prefix) == pytest.approx(out)
+
+    # A damaged cache is recomputed, not fatal
+    gc_json.write_text('{"record": {}, "gc": {"chr1": null}')
+    assert _ref_gc_without_satellites(ref, whole, prefix) == pytest.approx(out)
+    cached = json.loads(gc_json.read_text())
+    cached["gc"]["chr1"] = None
+    gc_json.write_text(json.dumps(cached))
     assert _ref_gc_without_satellites(ref, whole, prefix) == pytest.approx(out)
