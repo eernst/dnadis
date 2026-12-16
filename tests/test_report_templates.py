@@ -277,7 +277,14 @@ def test_html_plots_are_drawn_at_the_content_width():
     assert re.search(rf"\.gt_table {{ font-size: {table_px}px !important; }}", css)
     for template in TEMPLATES:
         text = template.read_text()
-        widths = re.findall(r"width_svg\s*=\s*([^,)\s]+)", text)
+        # A plot of another width is drawn at that width (natural_size), as a
+        # share of the content column, so its points are CSS points too.
+        for call in re.findall(r"girafe_styled\((.*?)\)\s*$", text, re.M | re.S):
+            width = re.search(r"width_svg\s*=\s*([^,)\s]+)", call)
+            if width and width.group(1) != "html_plot_width_in":
+                assert re.search(r"natural_size\s*=\s*TRUE", call), (template.name, call[:80])
+        text_no_styled = re.sub(r"girafe_styled\((.*?)\)\s*$", "", text, flags=re.M | re.S)
+        widths = re.findall(r"width_svg\s*=\s*([^,)\s]+)", text_no_styled)
         assert set(widths) <= {"html_plot_width_in"}, (template.name, widths)
         # Direct girafe() calls take ggiraph's default width unless given one.
         for call in re.findall(r"ggiraph::girafe\((.*?)\)\s*$", text, re.M | re.S):
@@ -893,3 +900,24 @@ def test_organelle_length_reads_the_circle_length():
     lengths, inputs = proc.stdout.strip().splitlines()[-2:]
     assert lengths.split()[0].split(",") == ["600123", "154000", "50000", "900000", "154000"]
     assert inputs.strip() == "4,NA"
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_assembly_heterozygosity_pools_contigs():
+    """The assembly's heterozygosity is sites over callable bp of every
+    sampled contig; a summary without the columns (an older run) has none."""
+    common = Path(__file__).resolve().parents[1] / "dnadis" / "output" / "reports" / "common.R"
+    script = f"""
+    suppressMessages(source("{common}"))
+    df <- tibble::tibble(heterozygosity = c(0.002, 0.001, NA),
+                         het_callable_bp = c(1e6, 3e6, NA))
+    cat(sprintf("%.6f", assembly_heterozygosity(df)), "\\n")
+    cat(is.na(assembly_heterozygosity(tibble::tibble(length = 1))), "\\n")
+    cat(paste(fmt_heterozygosity(c(0.00125, 1.2e-5, NA)), collapse = ","))
+    """
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    pooled, missing, formatted = proc.stdout.strip().splitlines()[-3:]
+    assert pooled.strip() == "0.001250"
+    assert missing.strip() == "TRUE"
+    assert formatted.strip() == "0.125%,0.00120%,\u2014"

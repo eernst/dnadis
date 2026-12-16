@@ -300,6 +300,11 @@ class ContigClassification:
     # bp in 10 kb depth bins at >= 1.5x single-copy depth (analysis/copy_number.py):
     # copies assembled as one, or amplified sequence.  None without read depth.
     collapsed_bp: Optional[int] = None
+    # Heterozygosity (analysis/heterozygosity.py): two-base sites per callable
+    # base in the single-copy stretches sampled on this contig, and the bases
+    # sampled.  None for contigs not sampled (only chrom_assigned contigs are).
+    heterozygosity: Optional[float] = None
+    het_callable_bp: Optional[int] = None
     # Own-assembly redundancy (detection/redundancy.py): the region of a
     # chromosome-length contig that best explains this contig, and the depth
     # of that region.  None for chromosome-length contigs and contigs with no

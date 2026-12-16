@@ -116,3 +116,27 @@ th a.asm-link:hover, th a.asm-link:focus {
   outline: none;
 }
 .docs-link svg { display: block; }
+
+/* A table closed under a one-line button (cat_collapsed_table() in common.R) */
+details.table-toggle { margin: 8px 0 16px 0; }
+details.table-toggle > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12px;
+  color: #2c3e50;
+  background: #f8f9fa;
+  border: 1px solid #d5dbe1;
+  border-radius: 4px;
+  padding: 3px 10px;
+  user-select: none;
+}
+details.table-toggle > summary::-webkit-details-marker { display: none; }
+details.table-toggle > summary:hover { background: #eef1f4; }
+details.table-toggle > summary svg { display: block; color: #94a3b8; }
+details.table-toggle[open] > summary { margin-bottom: 8px; }
+details.table-toggle .when-open { display: none; }
+details.table-toggle[open] .when-open { display: inline; }
+details.table-toggle[open] .when-closed { display: none; }

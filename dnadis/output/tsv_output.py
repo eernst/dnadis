@@ -106,6 +106,8 @@ def write_contig_summary_tsv(
     - n_gaps, gap_bp: scaffold gaps (N runs) in the input sequence and their bp
     - depth_ratio: median read depth over single-copy depth
     - collapsed_bp: bp at >= 1.5x single-copy depth (copies assembled as one)
+    - heterozygosity, het_callable_bp: two-base sites per callable base in the
+      single-copy stretches sampled on the contig, and the bases sampled
     - ref_gene_proportion
     - genes_per_Mbp (for chromosome-assigned contigs)
 
@@ -149,6 +151,8 @@ def write_contig_summary_tsv(
         "is_circular",
         "depth_ratio",
         "collapsed_bp",
+        "heterozygosity",
+        "het_callable_bp",
         "redundancy_target",
         "redundancy_region",
         "redundancy_cov",
@@ -332,6 +336,8 @@ def write_contig_summary_tsv(
             is_circular = "yes" if clf and clf.is_circular else ("no" if clf and clf.is_circular is not None else "")
             depth_ratio = f"{clf.depth_ratio:.2f}" if clf and clf.depth_ratio is not None else ""
             collapsed_bp = str(clf.collapsed_bp) if clf and clf.collapsed_bp is not None else ""
+            heterozygosity = f"{clf.heterozygosity:.6g}" if clf and clf.heterozygosity is not None else ""
+            het_callable_bp = str(clf.het_callable_bp) if clf and clf.het_callable_bp is not None else ""
             redundancy_target = clf.redundancy_target if clf and clf.redundancy_target else ""
             redundancy_region = clf.redundancy_region if clf and clf.redundancy_region else ""
             redundancy_cov = f"{clf.redundancy_cov:.3f}" if clf and clf.redundancy_cov is not None else ""
@@ -417,6 +423,8 @@ def write_contig_summary_tsv(
                         is_circular,
                         depth_ratio,
                         collapsed_bp,
+                        heterozygosity,
+                        het_callable_bp,
                         redundancy_target,
                         redundancy_region,
                         redundancy_cov,

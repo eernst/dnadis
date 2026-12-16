@@ -581,6 +581,74 @@ if (has_per_asm && !is.null(all_agp_df) && nrow(all_agp_df) > 0) {
 has_scaffolding <- !is.null(scaf_tbl) && nrow(scaf_tbl) > 0
 ```
 
+## Summary
+
+```{r overview_table}
+# Detect whether reference has a plastid (chrC/chrPt) sequence
+ref_has_plastid <- any(grepl("^chr[C]$|^chrPt$", ref_lengths$ref_id))
+any_asm_has_chrC <- any(comp_df$chrC_found %in% c("yes", "partial"), na.rm = TRUE)
+.org_mark <- function(found) {
+  case_when(found == "yes" ~ "\u2713", found == "partial" ~ "\u25D0", TRUE ~ "\u2014")
+}
+show_chrC <- ref_has_plastid || any_asm_has_chrC
+
+tbl <- comp_df %>%
+  transmute(
+    Assembly = assembly,
+    Contigs  = total_contigs,
+    `Size (Mb)` = round(total_bp / 1e6, 1),
+    N50 = round(n50 / 1e6, 2),
+    L50 = l50,
+    `Contig N50` = round(contig_n50 / 1e6, 2),
+    Gaps = n_gaps,
+    `Largest (Mb)` = round(largest_contig / 1e6, 1),
+    `Asgn / Unasgn / Chim` = paste(n_chrom_assigned, "/",
+                                     n_chrom_unassigned, "/",
+                                     n_chimeric),
+    `Chr-scale` = n_chromosome_scale,
+    `Both telo` = n_both_telomeres,
+    `Mean ref cov` = ifelse(is.na(mean_ref_coverage), "\u2014",
+                            sprintf("%.1f%%", mean_ref_coverage * 100)),
+    `Mean identity` = ifelse(is.na(mean_identity), "\u2014",
+                             sprintf("%.2f%%", mean_identity * 100)),
+    Heterozygosity = fmt_heterozygosity(
+      if ("heterozygosity" %in% names(comp_df)) suppressWarnings(as.numeric(heterozygosity))
+      else NA_real_),
+    Cobionts = n_cobionts,
+    rDNA = n_rdna,
+    chrC = .org_mark(chrC_found),
+    chrM = .org_mark(chrM_found)
+  )
+
+gt_obj <- tbl %>%
+  gt() %>%
+  fmt(columns = Assembly, fns = function(x) lapply(asm_report_link(x), html)) %>%
+  gt_theme() %>%
+  tab_header(title = "Assembly Comparison Summary") %>%
+  cols_align(align = "right", columns = where(is.numeric)) %>%
+  { if (any_gaps) . else cols_hide(., c(`Contig N50`, Gaps)) } %>%
+  { if (all(tbl$Heterozygosity == "\u2014")) cols_hide(., Heterozygosity) else . } %>%
+  { if (any_gaps) tab_source_note(., md(
+      "Some input sequences contain scaffold gaps (N runs). **N50** is over the input sequences; **Contig N50** is over the pieces between gaps.")) else . } %>%
+  tab_spanner(label = "Contiguity", columns = c(Contigs, `Size (Mb)`, N50, L50, `Contig N50`, Gaps, `Largest (Mb)`)) %>%
+  tab_spanner(label = "Chromosomes", columns = c(`Asgn / Unasgn / Chim`, `Chr-scale`, `Both telo`, `Mean ref cov`, `Mean identity`, Heterozygosity))
+
+# Conditionally include chrC in "Other" spanner
+if (show_chrC) {
+  gt_obj <- gt_obj %>%
+    tab_spanner(label = "Other", columns = c(Cobionts, rDNA, chrC, chrM))
+} else {
+  gt_obj <- gt_obj %>%
+    cols_hide(columns = chrC) %>%
+    tab_spanner(label = "Other", columns = c(Cobionts, rDNA, chrM))
+}
+if (any(c(comp_df$chrC_found, comp_df$chrM_found) == "partial", na.rm = TRUE)) {
+  gt_obj <- gt_obj %>%
+    tab_source_note(md("◐ No single contig covers the organelle reference; several contigs together do (organelle_partial)."))
+}
+gt_obj
+```
+
 ## Classification
 
 ```{r classification_table, eval=has_per_asm, results='asis'}
@@ -687,98 +755,6 @@ clf_gt_df %>%
   { if (has_scaffolding) tab_source_note(., md(
       "Classes are per contig. The Scaffolding tab shows how Chr and ChrF contigs were joined into scaffolds."
     )) else . } %>%
-  tab_style(
-    style = css(vertical_align = "middle"),
-    locations = cells_body()
-  ) %>%
-  gt_theme()
-```
-
-`r if (has_scaffolding) "## Scaffolding" else ""`
-
-```{r scaffolding_table, eval=has_scaffolding, results='asis'}
-make_scaf_bar <- function(joined, single, unplaced) {
-  vals <- c(joined, single, unplaced)
-  cols <- unname(scaf_state_colors[scaf_states])
-  total <- sum(vals, na.rm = TRUE)
-  if (is.na(total) || total == 0) return("")
-  bar_w <- 200; bar_h <- 14; x <- 0; rects <- ""
-  for (j in seq_along(vals)) {
-    w <- vals[j] / total * bar_w
-    if (!is.na(w) && w > 0.1) {
-      rects <- paste0(rects, sprintf(
-        '<rect x="%.1f" y="0" width="%.1f" height="%d" fill="%s"/>', x, w, bar_h, cols[j]))
-      x <- x + w
-    }
-  }
-  sprintf('<svg width="%d" height="%d" style="vertical-align:middle" xmlns="http://www.w3.org/2000/svg">%s</svg>',
-          bar_w, bar_h, rects)
-}
-
-scaf_gt_df <- scaf_tbl %>%
-  rowwise() %>%
-  mutate(bar = make_scaf_bar(joined_mb, single_mb, unplaced_mb)) %>%
-  ungroup() %>%
-  transmute(
-    Assembly = assembly, bar,
-    chr_mb, joined_pct, frag_placed_mb, unplaced_mb, joins, in_gaps,
-    ctg_n50, scaf_n50,
-    one_ctg, one_scaf, n_slots
-  )
-
-missing_agp <- setdiff(asm_names, scaf_tbl$assembly)
-
-scaf_gt_df %>%
-  gt() %>%
-  fmt(columns = bar, fns = function(x) lapply(x, html)) %>%
-  fmt(columns = Assembly, fns = function(x) lapply(asm_report_link(x), html)) %>%
-  fmt_number(columns = c(chr_mb, frag_placed_mb, unplaced_mb), decimals = 1) %>%
-  fmt_number(columns = joined_pct, decimals = 0, pattern = "{x}%") %>%
-  fmt_number(columns = c(ctg_n50, scaf_n50), decimals = 1) %>%
-  fmt_integer(columns = c(joins, in_gaps, one_ctg, one_scaf, n_slots)) %>%
-  { if (any(scaf_gt_df$in_gaps > 0, na.rm = TRUE)) . else cols_hide(., in_gaps) } %>%
-  cols_label(
-    bar = "", chr_mb = "Chr + ChrF", joined_pct = "Joined",
-    frag_placed_mb = "ChrF placed", unplaced_mb = "ChrF alone",
-    joins = "Joins", in_gaps = "Input gaps",
-    ctg_n50 = "Contig", scaf_n50 = "Scaffold",
-    one_ctg = "Contigs", one_scaf = "Scaffolds", n_slots = "Of"
-  ) %>%
-  tab_spanner(label = "Chromosome sequence (Mb)",
-              columns = c(chr_mb, joined_pct, frag_placed_mb, unplaced_mb)) %>%
-  tab_spanner(label = "N50 (Mb)", columns = c(ctg_n50, scaf_n50)) %>%
-  tab_spanner(label = "Chromosomes in one piece",
-              columns = c(one_ctg, one_scaf, n_slots)) %>%
-  # A wrapped spanner label sits lower than the others, so its rule does
-  # not line up with theirs.
-  tab_style(style = cell_text(whitespace = "nowrap"),
-            locations = cells_column_spanners()) %>%
-  cols_align(align = "right",
-             columns = c(chr_mb, joined_pct, frag_placed_mb, unplaced_mb, joins,
-                         in_gaps, ctg_n50, scaf_n50, one_ctg, one_scaf, n_slots)) %>%
-  tab_header(
-    title = md("**Scaffolding**"),
-    subtitle = "Chromosome contigs (Chr + ChrF) after reference-guided scaffolding"
-  ) %>%
-  tab_source_note(md(paste(
-    sapply(scaf_states, function(s) {
-      sprintf('<span style="white-space:nowrap;"><span style="display:inline-block;width:12px;height:12px;background:%s;margin-right:3px;vertical-align:middle;"></span>%s</span>',
-              scaf_state_colors[[s]], scaf_state_labels[[s]])
-    }),
-    collapse = " &nbsp; "
-  ))) %>%
-  tab_source_note(md(paste0(
-    "**Joined**: share of Chr + ChrF Mb inside multi-contig scaffolds. ",
-    "**ChrF placed / alone**: fragment Mb joined into a scaffold or left on its own. ",
-    "**Joins**: contigs added to scaffolds (n − 1 for a scaffold of n contigs; a fragment placed into an input gap counts once). ",
-    if (any(scaf_gt_df$in_gaps > 0, na.rm = TRUE))
-      "**Input gaps**: scaffold gaps (N runs) already inside the input sequences; contig N50 is over the pieces between them, and a slot whose contig has gaps is not counted as one contig. " else "",
-    "**Chromosomes in one piece**: reference chromosome × copy-set slots whose ",
-    "Chr contigs (or ChrF contigs, if the slot has no Chr contig) form one contig, ",
-    "and one scaffold, out of all slots with chromosome contigs."
-  ))) %>%
-  { if (length(missing_agp) > 0) tab_source_note(., md(sprintf(
-      "No scaffolds: %s", paste(missing_agp, collapse = ", ")))) else . } %>%
   tab_style(
     style = css(vertical_align = "middle"),
     locations = cells_body()
@@ -917,68 +893,96 @@ busco_df %>%
   gt_theme()
 ```
 
-## Summary Table
+`r if (has_scaffolding) "## Scaffolding" else ""`
 
-```{r overview_table}
-# Detect whether reference has a plastid (chrC/chrPt) sequence
-ref_has_plastid <- any(grepl("^chr[C]$|^chrPt$", ref_lengths$ref_id))
-any_asm_has_chrC <- any(comp_df$chrC_found %in% c("yes", "partial"), na.rm = TRUE)
-.org_mark <- function(found) {
-  case_when(found == "yes" ~ "\u2713", found == "partial" ~ "\u25D0", TRUE ~ "\u2014")
+```{r scaffolding_table, eval=has_scaffolding, results='asis'}
+make_scaf_bar <- function(joined, single, unplaced) {
+  vals <- c(joined, single, unplaced)
+  cols <- unname(scaf_state_colors[scaf_states])
+  total <- sum(vals, na.rm = TRUE)
+  if (is.na(total) || total == 0) return("")
+  bar_w <- 200; bar_h <- 14; x <- 0; rects <- ""
+  for (j in seq_along(vals)) {
+    w <- vals[j] / total * bar_w
+    if (!is.na(w) && w > 0.1) {
+      rects <- paste0(rects, sprintf(
+        '<rect x="%.1f" y="0" width="%.1f" height="%d" fill="%s"/>', x, w, bar_h, cols[j]))
+      x <- x + w
+    }
+  }
+  sprintf('<svg width="%d" height="%d" style="vertical-align:middle" xmlns="http://www.w3.org/2000/svg">%s</svg>',
+          bar_w, bar_h, rects)
 }
-show_chrC <- ref_has_plastid || any_asm_has_chrC
 
-tbl <- comp_df %>%
+scaf_gt_df <- scaf_tbl %>%
+  rowwise() %>%
+  mutate(bar = make_scaf_bar(joined_mb, single_mb, unplaced_mb)) %>%
+  ungroup() %>%
   transmute(
-    Assembly = assembly,
-    Contigs  = total_contigs,
-    `Size (Mb)` = round(total_bp / 1e6, 1),
-    N50 = round(n50 / 1e6, 2),
-    L50 = l50,
-    `Contig N50` = round(contig_n50 / 1e6, 2),
-    Gaps = n_gaps,
-    `Largest (Mb)` = round(largest_contig / 1e6, 1),
-    `Asgn / Unasgn / Chim` = paste(n_chrom_assigned, "/",
-                                     n_chrom_unassigned, "/",
-                                     n_chimeric),
-    `Chr-scale` = n_chromosome_scale,
-    `Both telo` = n_both_telomeres,
-    `Mean ref cov` = ifelse(is.na(mean_ref_coverage), "\u2014",
-                            sprintf("%.1f%%", mean_ref_coverage * 100)),
-    `Mean identity` = ifelse(is.na(mean_identity), "\u2014",
-                             sprintf("%.2f%%", mean_identity * 100)),
-    Cobionts = n_cobionts,
-    rDNA = n_rdna,
-    chrC = .org_mark(chrC_found),
-    chrM = .org_mark(chrM_found)
+    Assembly = assembly, bar,
+    chr_mb, joined_pct, frag_placed_mb, unplaced_mb, joins, in_gaps,
+    ctg_n50, scaf_n50,
+    one_ctg, one_scaf, n_slots
   )
 
-gt_obj <- tbl %>%
-  gt() %>%
-  fmt(columns = Assembly, fns = function(x) lapply(asm_report_link(x), html)) %>%
-  gt_theme() %>%
-  tab_header(title = "Assembly Comparison Summary") %>%
-  cols_align(align = "right", columns = where(is.numeric)) %>%
-  { if (any_gaps) . else cols_hide(., c(`Contig N50`, Gaps)) } %>%
-  { if (any_gaps) tab_source_note(., md(
-      "Some input sequences contain scaffold gaps (N runs). **N50** is over the input sequences; **Contig N50** is over the pieces between gaps.")) else . } %>%
-  tab_spanner(label = "Contiguity", columns = c(Contigs, `Size (Mb)`, N50, L50, `Contig N50`, Gaps, `Largest (Mb)`)) %>%
-  tab_spanner(label = "Chromosomes", columns = c(`Asgn / Unasgn / Chim`, `Chr-scale`, `Both telo`, `Mean ref cov`, `Mean identity`))
+missing_agp <- setdiff(asm_names, scaf_tbl$assembly)
 
-# Conditionally include chrC in "Other" spanner
-if (show_chrC) {
-  gt_obj <- gt_obj %>%
-    tab_spanner(label = "Other", columns = c(Cobionts, rDNA, chrC, chrM))
-} else {
-  gt_obj <- gt_obj %>%
-    cols_hide(columns = chrC) %>%
-    tab_spanner(label = "Other", columns = c(Cobionts, rDNA, chrM))
-}
-if (any(c(comp_df$chrC_found, comp_df$chrM_found) == "partial", na.rm = TRUE)) {
-  gt_obj <- gt_obj %>%
-    tab_source_note(md("◐ No single contig covers the organelle reference; several contigs together do (organelle_partial)."))
-}
-gt_obj
+scaf_gt_df %>%
+  gt() %>%
+  fmt(columns = bar, fns = function(x) lapply(x, html)) %>%
+  fmt(columns = Assembly, fns = function(x) lapply(asm_report_link(x), html)) %>%
+  fmt_number(columns = c(chr_mb, frag_placed_mb, unplaced_mb), decimals = 1) %>%
+  fmt_number(columns = joined_pct, decimals = 0, pattern = "{x}%") %>%
+  fmt_number(columns = c(ctg_n50, scaf_n50), decimals = 1) %>%
+  fmt_integer(columns = c(joins, in_gaps, one_ctg, one_scaf, n_slots)) %>%
+  { if (any(scaf_gt_df$in_gaps > 0, na.rm = TRUE)) . else cols_hide(., in_gaps) } %>%
+  cols_label(
+    bar = "", chr_mb = "Chr + ChrF", joined_pct = "Joined",
+    frag_placed_mb = "ChrF placed", unplaced_mb = "ChrF alone",
+    joins = "Joins", in_gaps = "Input gaps",
+    ctg_n50 = "Contig", scaf_n50 = "Scaffold",
+    one_ctg = "Contigs", one_scaf = "Scaffolds", n_slots = "Of"
+  ) %>%
+  tab_spanner(label = "Chromosome sequence (Mb)",
+              columns = c(chr_mb, joined_pct, frag_placed_mb, unplaced_mb)) %>%
+  tab_spanner(label = "N50 (Mb)", columns = c(ctg_n50, scaf_n50)) %>%
+  tab_spanner(label = "Chromosomes in one piece",
+              columns = c(one_ctg, one_scaf, n_slots)) %>%
+  # A wrapped spanner label sits lower than the others, so its rule does
+  # not line up with theirs.
+  tab_style(style = cell_text(whitespace = "nowrap"),
+            locations = cells_column_spanners()) %>%
+  cols_align(align = "right",
+             columns = c(chr_mb, joined_pct, frag_placed_mb, unplaced_mb, joins,
+                         in_gaps, ctg_n50, scaf_n50, one_ctg, one_scaf, n_slots)) %>%
+  tab_header(
+    title = md("**Scaffolding**"),
+    subtitle = "Chromosome contigs (Chr + ChrF) after reference-guided scaffolding"
+  ) %>%
+  tab_source_note(md(paste(
+    sapply(scaf_states, function(s) {
+      sprintf('<span style="white-space:nowrap;"><span style="display:inline-block;width:12px;height:12px;background:%s;margin-right:3px;vertical-align:middle;"></span>%s</span>',
+              scaf_state_colors[[s]], scaf_state_labels[[s]])
+    }),
+    collapse = " &nbsp; "
+  ))) %>%
+  tab_source_note(md(paste0(
+    "**Joined**: share of Chr + ChrF Mb inside multi-contig scaffolds. ",
+    "**ChrF placed / alone**: fragment Mb joined into a scaffold or left on its own. ",
+    "**Joins**: contigs added to scaffolds (n − 1 for a scaffold of n contigs; a fragment placed into an input gap counts once). ",
+    if (any(scaf_gt_df$in_gaps > 0, na.rm = TRUE))
+      "**Input gaps**: scaffold gaps (N runs) already inside the input sequences; contig N50 is over the pieces between them, and a slot whose contig has gaps is not counted as one contig. " else "",
+    "**Chromosomes in one piece**: reference chromosome × copy-set slots whose ",
+    "Chr contigs (or ChrF contigs, if the slot has no Chr contig) form one contig, ",
+    "and one scaffold, out of all slots with chromosome contigs."
+  ))) %>%
+  { if (length(missing_agp) > 0) tab_source_note(., md(sprintf(
+      "No scaffolds: %s", paste(missing_agp, collapse = ", ")))) else . } %>%
+  tab_style(
+    style = css(vertical_align = "middle"),
+    locations = cells_body()
+  ) %>%
+  gt_theme()
 ```
 
 ## Nx Curves
@@ -1211,27 +1215,34 @@ if (has_any_chrom) {
   # =====================================================================
   # Figure sizing and pill geometry
   # =====================================================================
-  # Compute figure dimensions up front so pill_hw can be derived from the
-  # pdf width.  Without this, pills stretch to fill the column when n_chroms
-  # is small (a 21-column heatmap at the 7.2-in PDF cap gives 5 mm pills),
-  # but shrink to ~1.7 mm at higher column counts.  Pinning pill width in
-  # absolute inches keeps the heatmap visually consistent regardless of how
-  # many chromosomes / subgenomes are present.
+  # Fixed geometry in inches, so the heatmap looks the same whatever the
+  # number of chromosomes: one chromosome column every col_pitch_in, one
+  # assembly row every row_pitch_in, pills 2 * pill_hw columns wide.  Only
+  # when the columns would not fit in the content column are they narrowed.
   n_chroms  <- length(ref_order)
-  n_sg_gaps <- max(0, n_sg_groups - 1)
-  hm_width  <- max(6, n_chroms * 0.45 + n_sg_gaps * 0.8 + 2.5)
-  hm_height <- max(3, n_asm * 0.5 + 2.0)
-  pdf_w     <- min(7.2, hm_width)
-  pdf_h     <- max(3, pdf_w * hm_height / html_plot_width_in)
-
-  # Effective x-extent in plot units (column count + inter-subgenome gaps).
-  x_range_units <- max(x_positions$x_center) - min(x_positions$x_center) + 1.0
-
-  # Target absolute pill width.  ~1.7 mm is the size that lets a 1-2 digit
-  # copy-count label fit comfortably at the multi-label font size below.
-  target_pill_in <- 0.067
-  inches_per_unit_pdf <- pdf_w / x_range_units
-  pill_hw <- min(0.30, target_pill_in / 2 / inches_per_unit_pdf)
+  x_lo <- min(x_positions$x_center) - 0.8   # assembly labels end here
+  x_hi <- max(x_positions$x_center) + 0.6
+  x_range_units <- x_hi - x_lo
+  pill_hw <- 0.30
+  col_pitch_in <- 0.147
+  row_pitch_in <- 0.5
+  # Left margin for the assembly labels: about 0.55 em per character.
+  label_margin_pt <- max(25, max(nchar(as.character(asm_names))) * base_font_pt * 0.55)
+  label_margin_in <- label_margin_pt / 72
+  col_pitch_in <- min(col_pitch_in,
+                      (html_plot_width_in - label_margin_in - 0.1) / x_range_units)
+  hm_panel_in <- x_range_units * col_pitch_in
+  # The PDF's columns are the HTML plot's scaled as the 7.2-in page is to the
+  # content column; text and the label margin keep their size.
+  pdf_scale <- 7.2 / html_plot_width_in
+  # A narrow heatmap gets a right margin, room for the group titles and the
+  # caption
+  hm_min_width <- 4.0
+  hm_right_in <- function(panel_in) max(0.03, hm_min_width - panel_in - label_margin_in)
+  hm_width  <- hm_panel_in + label_margin_in + hm_right_in(hm_panel_in)
+  hm_height <- n_asm * row_pitch_in + 1.2
+  pdf_w     <- hm_panel_in * pdf_scale + label_margin_in + hm_right_in(hm_panel_in * pdf_scale)
+  pdf_h     <- hm_height * pdf_scale
 
   rect_hh     <- 0.32   # half-height of core rectangle (straight edges)
   cap_r_val   <- 0.08   # cap extends beyond rect; ratio = 0.32/0.40 = 80%
@@ -1364,14 +1375,15 @@ if (has_any_chrom) {
   #    HTML heatmap renders ~1.4x wider, and the PDF-tuned size becomes
   #    unreadable in the browser.  See layering below.
 
-  # 4. Subgenome separator lines + labels (polyploid only)
-  if (has_subgenomes && n_sg_groups >= 2) {
+  # 4. Group bars + titles: the subgenomes, or the reference without them
+  {
     # The group of chromosomes without a subgenome comes last and holds few
     # chromosomes: end its title at the group's right edge so it stays in the
     # plot, running left over the gap
+    ref_title <- if (nzchar(params$reference_name)) params$reference_name else "Reference"
     sg_extent <- sg_extent %>%
-      mutate(label = sg_group_title(sg, sg_levels),
-             lone = !sg %in% sg_levels,
+      mutate(label = if (has_subgenomes) sg_group_title(sg, sg_levels) else ref_title,
+             lone = has_subgenomes & !sg %in% sg_levels,
              label_x = ifelse(lone, x_max + 0.4, x_mid),
              hjust = ifelse(lone, 1, 0.5))
     sg_line_df <- sg_extent %>%
@@ -1404,21 +1416,23 @@ if (has_any_chrom) {
               size = base_font_pt / .pt, hjust = 1, family = base_family)
 
   # Scales and theme
+  hm_caption <- paste0(
+    "Pill = telomeres, rect = chromosome-scale, zigzag = shorter, ",
+    "grey = unassigned. Fill intensity = mean identity, ", id_floor, "-100%.")
   p_hm <- p_hm +
+    scale_x_continuous(limits = c(x_lo, x_hi), expand = c(0, 0)) +
     scale_y_reverse() +
     coord_cartesian(clip = "off") +
-    labs(caption = paste0(
-      "Pill = telomeres, rect = chromosome-scale, zigzag = shorter, ",
-      "grey = unassigned. Fill intensity = mean identity, ", id_floor, "-100%."
-    )) +
     theme_void(base_size = base_font_pt, base_family = base_family) +
-    theme(
-      # Left margin for the assembly labels: about 0.55 em per character.
-      plot.margin = margin(0, 2, 2,
-                           max(25, max(nchar(as.character(asm_names))) *
-                                     base_font_pt * 0.55)),
-      plot.caption = element_text(size = 6, hjust = 0, color = "#666")
-    )
+    theme(plot.caption = element_text(size = 6, hjust = 0, color = "#666"))
+  # Margins and caption for a panel panel_in wide; the caption is wrapped to
+  # the panel and right margin (6-pt text, about 3.3 pt a character).
+  hm_finish <- function(p, panel_in) {
+    right_in <- hm_right_in(panel_in)
+    p + labs(caption = paste(strwrap(hm_caption, width = floor((panel_in + right_in) * 72 / 3.3)),
+                             collapse = "\n")) +
+      theme(plot.margin = margin(0, right_in * 72, 2, label_margin_pt))
+  }
 
   # Figure dimensions (hm_width, pdf_w, pdf_h) are computed earlier
   # so pill_hw can be derived from pdf_w; reuse them here.
@@ -1435,11 +1449,13 @@ if (has_any_chrom) {
                   size = size_pt / .pt, color = "white",
                   fontface = "bold", family = base_family)
   }
-  p_hm_pdf  <- add_multi_labels(p_hm, (base_font_pt - 1) * 0.8)
-  p_hm_html <- add_multi_labels(p_hm, base_font_pt + 2)
+  p_hm_pdf  <- hm_finish(add_multi_labels(p_hm, (base_font_pt - 1) * 0.8), hm_panel_in * pdf_scale)
+  p_hm_html <- hm_finish(add_multi_labels(p_hm, base_font_pt + 2), hm_panel_in)
 
   save_pdf(pdf_heatmap, p_hm_pdf, width = pdf_w, height = pdf_h)
-  girafe_styled(ggobj = p_hm_html, height_svg = hm_height)
+  # Drawn at its own width, not stretched to the content column
+  girafe_styled(ggobj = p_hm_html, width_svg = hm_width, height_svg = hm_height,
+                natural_size = TRUE)
 } else {
   cat("No chromosome-assigned contigs found in any assembly.")
 }
@@ -1486,7 +1502,7 @@ ct_has <- has_any_chrom
 cat('<p class="section-intro">Per-reference-chromosome <b>assembly state</b> across assemblies — a companion to <b>Overview</b> (which encodes copy number and identity). Cell color reflects how the chromosome is reconstructed from its assigned contigs. Assigned contigs that overlap on the reference are separate copies; contigs that tile it are pieces of one copy. <b>T2T</b>: every copy is one contig with telomeres at both ends and no scaffold gaps; <b>T2T with gaps</b>: as T2T, but at least one copy contains scaffold gaps (N runs) from the input; <b>single contig</b>: every copy is one contig; <b>split</b>: at least one copy is in two or more pieces; <b>fragments only</b>: only chromosome fragments (below the chromosome-length cutoff) are assigned; <b>absent</b>: nothing is assigned. A <b>&times;N badge</b> marks chromosomes assembled in N copies. A <b>+N badge</b> marks chromosomes that also carry N fragment contigs (often divergent duplicates or eccDNA rather than a broken chromosome); it does not change the state color. A <b>+Nc badge</b> marks N collapsed copies: copies with at least half their length at 1.5&times; single-copy read depth or more, which hold two or more copies of the chromosome assembled as one.</p>')
 ```
 
-```{r contiguity_cmp_heatmap, eval=ct_has, fig.width=10, fig.height=max(3, n_asm * 0.34 + 2.4)}
+```{r contiguity_cmp_heatmap, eval=ct_has}
 organelle_ids <- organelle_ref_ids(ref_lengths)
 
 ctdf <- compl_df %>%
@@ -1514,12 +1530,35 @@ ctdf <- compl_df %>%
                           ifelse(n_collapsed > 0, paste0(" +", n_collapsed, "c"), "")))
   )
 
-# Chromosome numbers alternate between two rows where two-digit numbers
-# would run together in the 7.2-in PDF (about 6.3 in of columns).
-n_ct_cols <- nrow(distinct(ctdf, sg, chrom_num))
-ct_label_rows <- if (6.3 * 72 / n_ct_cols < 1.4 * base_font_pt) 2 else 1
+# Cells of a fixed size, wide enough for the badges.  The subgenomes sit
+# side by side while they fit in the content column, else one under another;
+# only when one group's columns do not fit either are the cells narrowed,
+# and the badges then take two lines.
+ct_cell_w_in <- 0.42
+ct_cell_h_in <- 0.26
+ct_label_in <- max(25, max(nchar(as.character(asm_names))) * base_font_pt * 0.55) / 72 + 0.1
+ct_groups <- ctdf %>% distinct(sg, chrom_num) %>% count(sg, name = "n_cols")
+ct_avail_in <- html_plot_width_in - ct_label_in - 0.2
+ct_stacked <- has_subgenomes && nrow(ct_groups) > 1 &&
+  (sum(ct_groups$n_cols) * ct_cell_w_in + 0.1 * (nrow(ct_groups) - 1) > ct_avail_in)
+ct_row_cols <- if (ct_stacked) max(ct_groups$n_cols) else sum(ct_groups$n_cols)
+ct_cell_w_in <- min(ct_cell_w_in, ct_avail_in / ct_row_cols)
+if (ct_cell_w_in < 0.3) {
+  ctdf <- ctdf %>% mutate(badge = gsub(" ", "\n", badge))
+}
+ct_n_panels <- if (ct_stacked) nrow(ct_groups) else 1
+ct_strip_in <- if (has_subgenomes) 0.22 else 0
+ct_axis_in <- 0.22
+ct_legend_in <- 0.45
+ct_title_in <- 0.3
+ct_width_in <- ct_label_in + ct_row_cols * ct_cell_w_in +
+  (if (!ct_stacked && has_subgenomes) 0.1 * (nrow(ct_groups) - 1) else 0) + 0.2
+ct_legend_rows <- if (ct_width_in < 6) 2 else 1
+ct_height_in <- ct_title_in + ct_n_panels * (n_asm * ct_cell_h_in + ct_strip_in + ct_axis_in) +
+  ct_legend_in * ct_legend_rows
 
-p_ct_hm <- ggplot(ctdf, aes(x = chrom_num, y = assembly, fill = state)) +
+ct_plot <- function(df) {
+  ggplot(df, aes(x = chrom_num, y = assembly, fill = state)) +
   ggiraph::geom_tile_interactive(
     aes(tooltip = tooltip, data_id = paste(assembly, ref_id)),
     color = "white", linewidth = 0.3, width = 0.95, height = 0.95,
@@ -1530,30 +1569,56 @@ p_ct_hm <- ggplot(ctdf, aes(x = chrom_num, y = assembly, fill = state)) +
   # assigned ones) and +Nc collapsed-copy badge.  A small white chip keeps it
   # legible over any fill.
   ggiraph::geom_label_interactive(
-    data = ctdf %>% filter(nzchar(badge)),
+    data = df %>% filter(nzchar(badge)),
     aes(label = badge, tooltip = tooltip,
         data_id = paste(assembly, ref_id)),
     fill = "white", alpha = 0.72, color = "grey10", fontface = "bold",
-    size = (base_font_pt - 3) / .pt, label.size = 0,
+    size = (base_font_pt - 3) / .pt, label.size = 0, lineheight = 0.85,
     label.padding = unit(0.05, "lines"),
     label.r = unit(0.05, "lines")) +
   scale_fill_manual(values = chrom_state_colors, labels = chrom_state_labels,
                     drop = FALSE, name = "State") +
-  scale_x_discrete(guide = guide_axis(n.dodge = ct_label_rows)) +
-  { if (has_subgenomes) facet_grid(cols = vars(sg), scales = "free_x", space = "free_x") } +
+  scale_x_discrete(expand = c(0, 0)) +
+  scale_y_discrete(expand = c(0, 0)) +
+  guides(fill = guide_legend(nrow = ct_legend_rows)) +
+  { if (has_subgenomes) facet_grid(cols = vars(sg), scales = "free_x", space = "free_x",
+                                   labeller = as_labeller(function(g) sg_group_title(g, sg_levels))) } +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
   report_text_theme +
   theme(panel.grid = element_blank(),
+        panel.spacing = unit(0.1, "in"),
+        strip.text = element_text(face = "bold"),
         legend.position = "bottom") +
-  labs(title = "Per-chromosome assembly state across assemblies",
-       x = "Chromosome", y = NULL)
+  labs(x = NULL, y = NULL)
+}
+ct_title <- "Per-chromosome assembly state across assemblies"
+p_ct_hm <- if (ct_stacked) {
+  # One row per group, each padded on the right to the widest group's
+  # columns, so cells keep one width
+  rows <- lapply(as.character(ct_groups$sg), function(g) {
+    n <- ct_groups$n_cols[ct_groups$sg == g]
+    p <- ct_plot(ctdf %>% filter(sg == g))
+    if (n < ct_row_cols) (p | plot_spacer()) + plot_layout(widths = c(n, ct_row_cols - n)) else p
+  })
+  wrap_plots(rows, ncol = 1) +
+    plot_layout(guides = "collect") +
+    plot_annotation(title = ct_title,
+                    theme = theme(plot.title = element_text(size = base_font_pt,
+                                                            family = base_family))) &
+    theme(legend.position = "bottom")
+} else {
+  ct_plot(ctdf) + labs(title = ct_title) + theme(plot.title.position = "plot")
+}
 
 pdf_ct_hm <- paste0(params$out_prefix, ".chromosome_contiguity.pdf")
-save_pdf(pdf_ct_hm, p_ct_hm, width = 7.2, height = max(2.4, n_asm * 0.22 + 1.8))
-girafe_styled(ggobj = p_ct_hm, height_svg = max(3, n_asm * 0.34 + 2.4))
+ct_pdf_scale <- 7.2 / html_plot_width_in
+save_pdf(pdf_ct_hm, p_ct_hm, width = ct_width_in * ct_pdf_scale,
+         height = ct_height_in * ct_pdf_scale)
+girafe_styled(ggobj = p_ct_hm, width_svg = ct_width_in, height_svg = ct_height_in,
+              natural_size = TRUE)
 ```
 
-```{r contiguity_cmp_bar, eval=ct_has, fig.width=10, fig.height=max(2.6, n_asm * 0.3 + 1.6)}
+```{r contiguity_cmp_bar, eval=ct_has}
 bar_df <- ctdf %>% count(assembly, state, name = "n")
 
 p_ct_bar <- ggplot(bar_df, aes(y = assembly, x = n, fill = state)) +
@@ -1562,11 +1627,15 @@ p_ct_bar <- ggplot(bar_df, aes(y = assembly, x = n, fill = state)) +
     width = 0.72, show.legend = TRUE) +
   scale_fill_manual(values = chrom_state_colors, labels = chrom_state_labels,
                     drop = FALSE, name = "State") +
+  # Bars start at the assembly labels
+  scale_x_continuous(expand = expansion(mult = c(0, 0.02))) +
   theme_minimal(base_size = base_font_pt, base_family = base_family) +
   report_text_theme +
   axis_theme +
-  theme(panel.grid.major.y = element_blank(), legend.position = "bottom") +
-  labs(title = "Chromosome assembly-state composition by assembly",
+  theme(panel.grid.major.y = element_blank(), legend.position = "bottom",
+        axis.text.y = element_text(margin = margin(r = 2)),
+        plot.title.position = "plot") +
+  labs(title = "Chromosome assembly-state composition",
        x = "Reference chromosomes", y = NULL)
 
 girafe_styled(ggobj = p_ct_bar, height_svg = max(3, n_asm * 0.3 + 1.6))
