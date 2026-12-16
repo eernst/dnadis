@@ -266,6 +266,9 @@ def build_placeholder_values(
         # an empty value as "no tree section."
         "__PHYLOGENY_TREEFILE__": "",
         "__PHYLOGENY_OUTGROUP__": "",
+        # The assembly's heterozygosity, absent from reports generated before
+        # it was passed
+        "__HET__": "",
     }
 
     # If the pipeline wrote a sidecar with the outgroup label, prefer that

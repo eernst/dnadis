@@ -2414,6 +2414,7 @@ def _run_assembly_phases(
             ),
             rearrangements_tsv=rearrangements_tsv,
             self_contained=not args.no_self_contained_html,
+            heterozygosity=heterozygosity.rate if heterozygosity is not None else None,
         ):
             logger.error(
                 "--plot failed: unified report could not be generated. "
