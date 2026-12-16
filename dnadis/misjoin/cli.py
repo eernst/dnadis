@@ -270,10 +270,14 @@ def add_identify_parameter_arguments(p, prefix: str = "", telomere_motif: bool =
         "with a flag saying what the reads showed; it becomes high only when no read "
         "crosses the join where crossing reads would be expected.")
     g.add_argument(o("break-scaffold-gaps"), dest=k("break_scaffold_gaps"), action="store_true",
-                   help="call breaks at scaffold gaps (joins the scaffolder made), medium "
-                        "confidence at most since reads do not test them (misjoin break "
-                        "applies them with --min-confidence medium); by default they are "
-                        "reviewed, not broken")
+                   help="call breaks at scaffold gaps (joins the scaffolder made) on sister "
+                        "evidence alone, medium confidence at most since reads do not test "
+                        "them (misjoin break applies them with --min-confidence medium); by "
+                        "default such a gap is reviewed, and broken (high) only when Hi-C "
+                        "contradicts it too and it is not a curator join (--assembly-agp-baseline)")
+    g.add_argument(o("keep-scaffold-gaps"), dest=k("keep_scaffold_gaps"), action="store_true",
+                   help="never break at a scaffold gap, even when sisters and Hi-C both "
+                        "contradict it (those are reviewed, flag hic_contradicts)")
     g.add_argument(o("low-mapq-hold"), dest=k("low_mapq_hold"), type=int, default=d.low_mapq_hold,
                    help="reads at MAPQ >= 1 crossing a break that rests on sisters alone "
                         "that send it to review")
@@ -398,7 +402,8 @@ def identify_params_from_args(args, telomere_motif: str, prefix: str = "") -> id
         min_side_density=a("min_side_density"), ref_span_gate=a("ref_span_gate"),
         read_partners=a("read_partners"),
         read_partner_max_ref_dist=a("read_partner_max_ref_dist"),
-        break_scaffold_gaps=a("break_scaffold_gaps"), low_mapq_hold=a("low_mapq_hold"),
+        break_scaffold_gaps=a("break_scaffold_gaps"),
+        keep_scaffold_gaps=a("keep_scaffold_gaps"), low_mapq_hold=a("low_mapq_hold"),
         min_expected_reads=a("min_expected_reads"), absence_max_p=a("absence_max_p"),
         anchor_min_ratio=a("anchor_min_ratio"), power_windows=a("power_windows"),
         power_reach=a("power_reach"),

@@ -119,7 +119,9 @@ contig, the same join or its reciprocal product, is kept by its own reads
 
 At a scaffold gap (flag ``scaffold_gap``) a ``break`` becomes ``review``
 unless ``break_scaffold_gaps``: the scaffolder made that join, and reads do
-not test it, so with ``break_scaffold_gaps`` it is ``medium`` at most.
+not test it, so with ``break_scaffold_gaps`` it is ``medium`` at most.  When
+Hi-C contradicts it too, ``apply_hic()`` breaks it at ``high`` with or
+without ``break_scaffold_gaps``; ``keep_scaffold_gaps`` keeps every gap.
 
 A ``break`` that reads did not confirm rests on sister assemblies alone,
 which cannot tell a misjoin from a structural variant only this assembly
@@ -211,6 +213,7 @@ class IdentifyParams:
     read_partner_max_ref_dist: int = 200_000
     # precaution (see apply_read_power)
     break_scaffold_gaps: bool = False
+    keep_scaffold_gaps: bool = False
     low_mapq_hold: int = 3
     min_expected_reads: float = 3.0
     absence_max_p: float = 0.05
@@ -226,6 +229,8 @@ class IdentifyParams:
 
 def check_params(p: IdentifyParams) -> None:
     """Raise ValueError for settings that cannot give sound calls."""
+    if p.break_scaffold_gaps and p.keep_scaffold_gaps:
+        raise ValueError("--break-scaffold-gaps and --keep-scaffold-gaps exclude each other")
     if p.power_windows < p.power_min_windows:
         raise ValueError(f"--power-windows ({p.power_windows}) must be at least "
                          f"{p.power_min_windows}, the control windows a read test needs")
@@ -848,9 +853,10 @@ def apply_read_power(jc: JunctionCall, read_evidence: bool, p: IdentifyParams) -
     """Final confidence of a ``break`` that reads did not decide.
 
     A break confirmed by split reads (``reads_split``, ``reads_one_edge``)
-    keeps its confidence.  A break at a scaffold gap (only with
-    ``break_scaffold_gaps``) is not tested by reads, so it is ``medium`` at
-    most, its ``scaffold_gap`` flag saying why.  Every other break rests on
+    keeps its confidence, and so does one that Hi-C contradicts.  A break at
+    a scaffold gap on sisters alone (only with ``break_scaffold_gaps``) is
+    not tested by reads, so it is ``medium`` at most, its ``scaffold_gap``
+    flag saying why.  Every other break rests on
     sister assemblies alone, which cannot tell a misjoin from a structural
     variant private to this assembly, so it is ``medium`` at most, with a
     flag saying what the reads showed (*jc.power*, one ``ReadPower`` per
@@ -1767,7 +1773,7 @@ def identify(
         if ah is not None and ah.evidence is not None:
             rows = mh.test_points(calls, ah, gaps_bed[name], params.repeat_edge_tol)
             for jc in calls:
-                mh.apply_hic(jc, params.break_scaffold_gaps)
+                mh.apply_hic(jc, params.keep_scaffold_gaps)
             out_dir = (out_dirs or {}).get(name, inputs.targets[name].directory)
             mh.write_joins_tsv(name, rows, ah, out_dir / f"{name}.hic_joins.tsv")
             mh.write_ends_tsv(name, ah, out_dir / f"{name}.hic_ends.tsv")

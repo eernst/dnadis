@@ -159,16 +159,22 @@ the junction's verdict at all its breaks):
 | Sisters / current call | Hi-C | Result |
 |---|---|---|
 | contradict (`break`) | contradicts | `break`; confidence `high`, flag `hic_contradicts`. This lifts the `medium` cap at scaffold gaps (with `--break-scaffold-gaps`) and the no-read cap. `apply_read_power()` treats it as confirmed. |
+| contradict, held for `review` (`misjoin`/`repeat_misjoin` at a scaffold gap, or with `copy_unconfirmed`, `sparse_sides`, `piled_side`, `nested_runs`) | contradicts | `break`, `high`, unless reads show the joined sequence; at a scaffold gap not with `--keep-scaffold-gaps` |
 | contradict (`break`) | supports | `review` (`low`), flag `hic_supports`: a lineage structural variant. `keep` when reads also span it. Never `break`, even with a read split. |
 | any | uninformative / none | unchanged (flag `hic_uninformative` when Hi-C was given) |
 | `sister_supported` (`keep`) | contradicts | `review`, flag `hic_contradicts` (two lines of evidence disagree) |
 | review calls (`unresolved`, `reference_only`, `insertion`, ...) | contradicts | unchanged action; flag `hic_contradicts` (sisters are needed to break) |
 | inside a curator join | any | `keep`, `high`, flag `curator_join`; `curator_join_contradicted` and a warning when sisters contradict |
 
-Open choice: without `--break-scaffold-gaps`, a gap junction that sisters and Hi-C both contradict
-stays `review` (flagged), so the flag keeps its meaning. The planned post-YaHS stage passes the
-flag. Hi-C then makes such breaks `high`, and gap breaks without Hi-C contradiction stay at most
-`medium`.
+Scaffold gaps (decided 2026-12-16): a gap junction that sisters contradict but that was held for
+`review` becomes a `high` `break` when Hi-C contradicts it too, by default, with or without
+`--break-scaffold-gaps`. `--keep-scaffold-gaps` opts out: no break at any scaffold gap, and such
+junctions stay `review`, flagged `hic_contradicts` (it cannot be combined with
+`--break-scaffold-gaps`). Curator joins are exempt: a manual join (from PretextView, say) that the
+`--assembly-agp-baseline` comparison finds stays `keep`, `high`, flagged `curator_join_contradicted`
+with a warning, even when sisters and Hi-C both contradict it (`apply_curator()` runs last). Without a Hi-C BAM, or where Hi-C is uninformative, nothing changes:
+`--break-scaffold-gaps` still breaks gaps on sister evidence alone at `medium` at most, and without
+it they are reviewed. Hi-C still never breaks a join by itself.
 
 **Outputs.**
 

@@ -207,7 +207,7 @@ def test_points_at_agp_joins_and_junction(assembly, tmp_path):
     assert by_pos[1_500_000].evidence.verdict == "supports"
     assert by_pos[3_000_100].call is jc
     assert jc.hic[0].verdict == "contradicts"
-    mh.apply_hic(jc, break_scaffold_gaps=True)
+    mh.apply_hic(jc)
     assert (jc.action, jc.confidence) == ("break", "high")
     out = tmp_path / "asm.hic_joins.tsv"
     mh.write_joins_tsv("asm", rows, ah, out)

@@ -187,7 +187,7 @@ def junction_verdict(evs: Sequence[Optional[he.PointEvidence]]) -> str:
     return he.VERDICT_UNINFORMATIVE
 
 
-def apply_hic(jc, break_scaffold_gaps: bool) -> None:
+def apply_hic(jc, keep_scaffold_gaps: bool = False) -> None:
     """Hi-C rules for one junction call (after reads, before
     ``apply_read_power()``):
 
@@ -196,8 +196,8 @@ def apply_hic(jc, break_scaffold_gaps: bool) -> None:
       which ``apply_read_power()`` takes as confirmation).  This also undoes
       the precautions sisters cannot settle (``copy_unconfirmed``,
       ``sparse_sides``, ``piled_side``, ``nested_runs``) unless reads show the
-      joined sequence, and a scaffold gap's ``review`` with
-      ``break_scaffold_gaps`` only;
+      joined sequence, and a scaffold gap's ``review`` (the scaffolder's
+      join, which sisters alone do not break) unless ``keep_scaffold_gaps``;
     * Hi-C supports: never ``break``: a ``break`` becomes ``review`` (a
       lineage structural variant), ``keep`` when reads span it;
     * a ``sister_supported`` (or read-kept) join that Hi-C contradicts goes
@@ -223,7 +223,7 @@ def apply_hic(jc, break_scaffold_gaps: bool) -> None:
         if jc.action == "break":
             jc.confidence = "high"
         elif jc.action == "review" and not reads_joined and (
-                (at_gap and break_scaffold_gaps)
+                (at_gap and not keep_scaffold_gaps)
                 or (not at_gap and any(f in jc.flags for f in _HIC_LIFTS))):
             jc.action, jc.confidence = "break", "high"
         elif jc.action == "keep":
