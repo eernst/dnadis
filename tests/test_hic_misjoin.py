@@ -164,3 +164,24 @@ def test_repeated_name_for_a_hic_input_is_refused():
     assert mc._name_path_pairs(["X=a.bam", "X=a.bam"], "hic") == {"X": mc.Path("a.bam")}
     with pytest.raises(SystemExit, match="X twice"):
         mc._name_path_pairs(["X=a.bam", "X=b.bam"], "hic")
+
+
+def test_curated_agp_with_yahs_names_lifts_to_contigs(tmp_path):
+    # pretext-to-asm output: chr1 from scaffold_1, scaffold_2 left alone and
+    # keeping its YaHS name; the BAM is aligned to the YaHS contigs
+    yahs = tmp_path / "yahs.agp"
+    yahs.write_text("scaffold_1\t1\t100\t1\tW\tctgA\t1\t100\t+\n"
+                    "scaffold_1\t101\t200\t2\tU\t100\tscaffold\tyes\tproximity_ligation\n"
+                    "scaffold_1\t201\t300\t3\tW\tctgB\t1\t100\t+\n"
+                    "scaffold_2\t1\t50\t1\tW\tctgC\t1\t50\t+\n")
+    cur = tmp_path / "cur.agp"
+    cur.write_text("chr1\t1\t300\t1\tW\tscaffold_1\t1\t300\t+\n"
+                   "scaffold_2\t1\t50\t1\tW\tscaffold_2\t1\t50\t+\n")
+    inp = mh.HicInputs(agp=cur, baseline=yahs)
+    agps = mh.read_agps(inp)
+    assert list(agps) == ["agp", "baseline"]
+    resolved, base = mh.resolved_for_edits(agps)
+    assert ag.curator_edits(resolved, base, 50) == []      # nothing curated
+    refs = {"ctgA": 100, "ctgB": 100, "ctgC": 50}
+    lift, sha1s = mh.make_lift(refs, {"chr1": 300, "scaffold_2": 50}, inp, mh.lift_agps(agps))
+    assert len(lift.kstart) == 3 and sha1s == [agps["agp"].sha1, agps["baseline"].sha1]

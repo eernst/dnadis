@@ -120,6 +120,31 @@ def make_lift(refs: Dict[str, int], lengths: Dict[str, int], inp: HicInputs,
     return lift, [a.sha1 for a in agps.values()]
 
 
+def read_agps(inp: HicInputs) -> Dict[str, ag.Agp]:
+    """The AGPs given, keyed ``agp``, ``baseline``, ``hic_agp`` in that order
+    (the order of the SHA-1s in the contact index's cache key)."""
+    return {k: ag.read_agp(getattr(inp, k)) for k in ("agp", "baseline", "hic_agp")
+            if getattr(inp, k) is not None}
+
+
+def resolved_for_edits(agps: Dict[str, ag.Agp]) -> Tuple[Dict[str, List[ag.Part]],
+                                                         Optional[Dict[str, List[ag.Part]]]]:
+    """``--assembly-agp`` and ``--assembly-agp-baseline`` resolved to common
+    leaves (the curated AGP through the baseline: pretext-to-asm writes its
+    components as YaHS scaffolds), for ``ag.joins()`` and ``ag.curator_edits()``;
+    the baseline is None when not given."""
+    resolved = ag.resolve(agps["agp"], [a for k, a in agps.items() if k != "agp"])
+    base = (ag.resolve(agps["baseline"], [a for k, a in agps.items()
+                                          if k not in ("agp", "baseline")])
+            if "baseline" in agps else None)
+    return resolved, base
+
+
+def lift_agps(agps: Dict[str, ag.Agp]) -> Dict[str, ag.Agp]:
+    """The AGPs ``make_lift()`` composes: the baseline only with ``--assembly-agp``."""
+    return {k: a for k, a in agps.items() if k != "baseline" or "agp" in agps}
+
+
 def prepare(name: str, directory: Path, inp: HicInputs, s: HicSettings,
             threads: int = 4, executor=None, cluster_config=None,
             out_dir: Optional[Path] = None, work_dir: Optional[Path] = None) -> AssemblyHic:
@@ -128,20 +153,13 @@ def prepare(name: str, directory: Path, inp: HicInputs, s: HicSettings,
     *directory*/<name>_classification/hic)."""
     lengths = input_lengths(directory / f"{name}.contig_summary.tsv")
     ah = AssemblyHic(name, lengths)
-    agps: Dict[str, ag.Agp] = {}
-    for key in ("agp", "baseline", "hic_agp"):
-        path = getattr(inp, key)
-        if path is not None:
-            agps[key] = ag.read_agp(path)
+    agps = read_agps(inp)
     if "agp" in agps:
         ag.check_lengths(agps["agp"], lengths, "--assembly-agp")
-        lower = [a for k, a in agps.items() if k != "agp"]
-        resolved = ag.resolve(agps["agp"], lower)
+        resolved, base = resolved_for_edits(agps)
         ah.joins = ag.joins(resolved)
         logger.info(f"{name}: {len(ah.joins)} joins in {inp.agp}")
-        if "baseline" in agps:
-            base = ag.resolve(agps["baseline"], [a for k, a in agps.items()
-                                                 if k not in ("agp", "baseline")])
+        if base is not None:
             ah.edits = ag.curator_edits(resolved, base, s.agp_snap_bp)
             ah.curator_joins = ag.curator_join_ranges(ah.edits)
             ag.write_edits(ah.edits, (out_dir or directory) / f"{name}.agp_edits.tsv")
@@ -152,8 +170,7 @@ def prepare(name: str, directory: Path, inp: HicInputs, s: HicSettings,
         logger.warning(f"{name}: --assembly-agp-baseline without --assembly-agp; ignored")
     if inp.bam is not None:
         refs = bam_references(inp.bam)
-        lift, sha1s = make_lift(refs, lengths, inp, {k: a for k, a in agps.items()
-                                                     if k != "baseline" or "agp" in agps})
+        lift, sha1s = make_lift(refs, lengths, inp, lift_agps(agps))
         cache_dir = (Path(work_dir) / HIC_DIR if work_dir is not None
                      else directory / f"{name}_classification" / HIC_DIR)
         cache = cache_dir / f"{name}.{Path(inp.bam).stem}.contacts.npz"
