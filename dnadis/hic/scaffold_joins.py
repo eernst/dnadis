@@ -101,14 +101,18 @@ class ScaffoldHic:
 
     def gap_lock(self, anchor: str, gap: Tuple[int, int]) -> str:
         """Why no fragment goes into this input gap: ``curator_join_gap``,
-        ``hic_gap_supported``, or empty."""
+        ``hic_gap_supported`` (pairs crossing it at the smallest window reach
+        ``gap_lock_ratio`` of the controls' median: nothing is missing
+        there), or empty."""
         for s, e in self.curator_join_gaps.get(anchor, ()):
             if s <= gap[1] and gap[0] <= e:
                 return "curator_join_gap"
         if self.scorer is None:
             return ""
         ev = self._gap_evidence(anchor).get(tuple(gap))
-        if ev is not None and ev.windows and ev.windows[0].verdict == he.VERDICT_SUPPORTS:
+        w = ev.windows[0] if ev is not None and ev.windows else None
+        if (w is not None and w.verdict == he.VERDICT_SUPPORTS and w.expected
+                and w.n >= self.scorer.p.gap_lock_ratio * w.expected):
             return "hic_gap_supported"
         return ""
 
@@ -330,15 +334,13 @@ def prepare_scaffold_hic(name: str, qry: Path, args, work_dir: Path, executor=No
         except ValueError:
             pass        # an AGP of a --fasta FASTA: lifted, but no curator edits
     sh = ScaffoldHic(name, lengths)
-    agps: Dict[str, ag.Agp] = {k: ag.read_agp(getattr(inp, k))
-                               for k in ("hic_agp", "agp") if getattr(inp, k) is not None}
+    # the AGPs as the assessment reads them (same set and order: its cache key)
+    agps = mh.read_agps(inp)
 
     if inp.agp is not None and inp.baseline is not None and break_agp and pieces is None:
         logger.warning(f"{name}: {break_agp} is not a break AGP; curator edits are not used")
     elif inp.agp is not None and inp.baseline is not None:
-        lower = [agps["hic_agp"]] if "hic_agp" in agps else []
-        resolved = ag.resolve(agps["agp"], lower)
-        base = ag.resolve(ag.read_agp(inp.baseline), lower)
+        resolved, base = mh.resolved_for_edits(agps)
         edits = ag.curator_edits(resolved, base, s.agp_snap_bp)
         sh.curator_breaks, sh.curator_join_gaps = curator_layout_edits(
             edits, lengths, pieces, s.agp_snap_bp)
@@ -356,11 +358,12 @@ def prepare_scaffold_hic(name: str, qry: Path, args, work_dir: Path, executor=No
         if inp.hic_agp is None and comps <= set(refs):
             lower: Dict[str, List[ag.Part]] = {}     # the BAM's references are the input
         else:
-            key = "hic_agp" if "hic_agp" in agps else "agp" if "agp" in agps else None
+            used = mh.lift_agps(agps)
+            key = "hic_agp" if "hic_agp" in used else "agp" if "agp" in used else None
             if key is None:
                 raise ValueError("the Hi-C BAM's references are not the input sequences; "
                                  "give --hic-agp (or --assembly-agp) mapping them to the input")
-            lower = ag.resolve(agps[key], [a for k, a in agps.items() if k != key],
+            lower = ag.resolve(used[key], [a for k, a in used.items() if k != key],
                                stop=set(refs))
         resolved = ag.compose(top, lower)
         missing = sorted(o for o in lengths if o not in resolved)
@@ -368,11 +371,11 @@ def prepare_scaffold_hic(name: str, qry: Path, args, work_dir: Path, executor=No
             raise ValueError(f"{break_agp} has no object for {len(missing)} sequences "
                              f"({', '.join(missing[:3])})")
         lift = ag.Lift(refs, list(lengths), resolved)
-        sha1s = [top.sha1] + [a.sha1 for a in agps.values()]
+        sha1s = [top.sha1] + [a.sha1 for a in mh.lift_agps(agps).values()]
     else:
         results_dir = getattr(args, "results_dir", None)
         objects = assessed_order(results_dir, name, lengths) if results_dir else lengths
-        lift, sha1s = mh.make_lift(refs, objects, inp, agps)
+        lift, sha1s = mh.make_lift(refs, objects, inp, mh.lift_agps(agps))
     lens = [lengths[o] for o in lift.objects]
     fname = f"{name}.{Path(inp.bam).stem}.contacts.npz"
     own = Path(work_dir) / mh.HIC_DIR / fname

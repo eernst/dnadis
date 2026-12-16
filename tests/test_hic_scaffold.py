@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from dataclasses import dataclass
 
 import numpy as np
@@ -214,6 +215,28 @@ def test_gap_locks(asm):
     assert cur.gap_lock("X", (500, 600)) == ""
 
 
+def test_gap_lock_needs_a_near_complete_join(asm):
+    # "supports" (>= 0.3 of the controls) is reached over a gap missing a
+    # 50-100 kb fragment; only a count near the controls' median locks it
+    sh = asm[2]
+    gap = (5_000, 5_100)
+
+    def ev(n):
+        w = he.WindowEvidence(window=100_000, h=100_000, n=n, expected=100.0,
+                              verdict=he.VERDICT_SUPPORTS)
+        return {gap: he.PointEvidence(he.Point("B", 5_050, 5_050, 5_050, key=gap), [w],
+                                      verdict=he.VERDICT_SUPPORTS)}
+
+    orig = sh._gap_evidence
+    try:
+        sh._gap_evidence = lambda anchor: ev(50)
+        assert sh.gap_lock("B", gap) == ""
+        sh._gap_evidence = lambda anchor: ev(85)
+        assert sh.gap_lock("B", gap) == "hic_gap_supported"
+    finally:
+        sh._gap_evidence = orig
+
+
 def test_gap_fill_scored(asm):
     sh = asm[2]
     unplaced = {}
@@ -305,6 +328,44 @@ def test_prepare_broken_assembly(asm, records, tmp_path, monkeypatch):
     assert sj.prepare_scaffold_hic("y", fa, args, tmp_path / "work") is None
     args.no_hic = True
     assert sj.prepare_scaffold_hic("x", fa, args, tmp_path / "work") is None
+
+
+def test_prepare_curated_agp_through_baseline(asm, records, tmp_path, monkeypatch):
+    # pretext-to-asm output that keeps every YaHS name (nothing painted): the
+    # curated objects have the YaHS scaffolds as components, and only the
+    # baseline (YaHS) AGP reaches the contigs the BAM is aligned to
+    a, agp_path, _, _ = asm
+    from dnadis.misjoin import hic as mh
+
+    cur = tmp_path / "cur.agp"
+    cur.write_text("".join(f"{o}\t1\t{a.length(o)}\t1\tW\t{o}\t1\t{a.length(o)}\t+\n"
+                           for o in a.objects))
+    fa = tmp_path / "in.fa"
+    fa.write_text("".join(f">{o}\n{'A' * a.length(o)}\n" for o in a.objects))
+    bam = tmp_path / "x.bam"
+    bam.write_bytes(b"stub")
+    monkeypatch.setattr(mh, "bam_references", lambda path: dict(TRUTH))
+    orig = hc.build_index
+    built = []
+
+    def build(b, lift, lengths, params, threads=4):
+        built.append(lift)
+        return orig(None, lift, lengths, params, records=iter(records))
+
+    monkeypatch.setattr(hc, "build_index", build)
+    args = argparse.Namespace(hic=[f"x={bam}"], assembly_agp=[f"x={cur}"],
+                              assembly_agp_baseline=[f"x={agp_path}"], threads=1,
+                              misjoin_hic_min_mapq=10)
+    sh = sj.prepare_scaffold_hic("x", fa, args, tmp_path / "work")
+    assert len(built[0].kstart) > 0               # the lift reaches the contigs
+    assert not sh.curator_breaks and not sh.curator_join_gaps
+    sh.scorer.p = JP
+    assert sh.join(("AX", "-"), ("AM", "+")).verdict == hj.ACCEPT
+    # the cache key is the assessment's: same AGPs in the same order
+    inp = mh.HicInputs(bam=bam, agp=cur, baseline=agp_path)
+    _, sha1s = mh.make_lift(dict(TRUTH), a.lengths(), inp, mh.lift_agps(mh.read_agps(inp)))
+    rec = json.loads((tmp_path / "work" / "hic" / "x.x.contacts.npz.json").read_text())
+    assert rec["agps"] == sha1s
 
 
 def test_assessed_order(tmp_path):

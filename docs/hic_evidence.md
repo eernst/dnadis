@@ -238,8 +238,12 @@ inexact at bin edges.
   names the component that may be reversed.
 * **Locked gaps.** Since input sequences are the scaffolder's units, input adjacencies are never
   reordered anyway; the lock applies to gap filling. A gap is locked when it overlaps a curator
-  join, or when the crossing count supports the join at the smallest window (100 kb: nothing large
-  is missing between the sides). A gap supported only at 1 Mb stays open.
+  join, or when Hi-C supports the join at the smallest window (100 kb) with a crossing count of at
+  least `gap_lock_ratio` (0.8) of the controls' median: nothing is missing between the sides.
+  "Supports" alone (0.3 of the median) is not enough, since with contacts decaying as ~1/distance
+  a gap missing 50 kb keeps about half of the crossing pairs over 100 kb, and one missing 100 kb
+  about 0.4, so fragments of up to 100–150 kb could never be placed. A gap supported only at 1 Mb
+  stays open.
 * **Outputs.** Gap lines of accepted joins carry `align_genus;proximity_ligation`; every scored
   join and fill is a row of `<name>.scaffold_joins.tsv`; `scaffold_exclusion` gains
   `hic_other_partner`, `curator_break`, `hic_gap_supported` and `curator_join_gap`.

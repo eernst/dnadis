@@ -48,6 +48,11 @@ class JoinParams:
     best_within: float = 2.0
     veto_ratio: float = 3.0
     veto_percentile: float = 95.0
+    # an input gap is locked (no fragment goes in) only when the pairs
+    # crossing it reach this share of the controls' median: with contacts
+    # decaying as ~1/distance, a gap missing 50 kb keeps ~0.5 of them over a
+    # 100 kb window, enough for "supports" (0.3) but not for a complete join
+    gap_lock_ratio: float = 0.8
 
 
 @dataclass(frozen=True)
