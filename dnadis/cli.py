@@ -646,7 +646,8 @@ def _masked_gc_baseline_problem(
         return False
     if whole_usable:
         get_logger("cli").warning(f"{label} without satellite arrays: {reason}; the baseline "
-                                  f"with them is used for every contig")
+                                  f"with them is used instead (contigs whose GC leaves their "
+                                  f"satellites out keep that GC, so their check is looser)")
     return True
 
 
@@ -734,7 +735,8 @@ class AssemblyGc(NamedTuple):
     """GC for the assembly-baseline deviations (_gc_without_rdna_arrays())."""
     gc_ex: Dict[str, float]          # contig -> GC without its masked arrays
     sat_masked: Optional[Set[str]]   # contigs whose GC leaves satellites out (None: off)
-    mean: Optional[float]            # chromosome baseline, arrays left out
+    mean: Optional[float]            # chromosome baseline, arrays left out (whole_mean
+                                     # when that cannot judge: _masked_gc_baseline_problem())
     std: Optional[float]
     whole_mean: Optional[float]      # chromosome baseline with satellites kept,
     whole_std: Optional[float]       # for contigs compared with satellites in
@@ -773,7 +775,8 @@ def _gc_without_rdna_arrays(
     ``mean``/``std`` are taken over the chromosomes in ``sat_masked``, so a
     chromosome over the cap does not bring its satellites into it; with
     fewer than 2 of them, or an SD below MIN_GC_STD where the other has one
-    above, they are ``whole_mean``/``whole_std`` (logged).  Without satellite masking both are the same.  With
+    above, they are ``whole_mean``/``whole_std`` (logged), while the contigs
+    in ``sat_masked`` keep their satellite-free GC.  Without satellite masking both are the same.  With
     no chromosome contigs the baselines fall back to the given (reference)
     values: ``fallback_mean``/``fallback_std`` and, for ``whole_*``,
     ``fallback_whole_mean``/``fallback_whole_std`` (the reference with
