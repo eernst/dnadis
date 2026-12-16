@@ -286,6 +286,20 @@ def curator_layout_edits(edits: Sequence[ag.AgpEdit], lengths: Dict[str, int], p
     return breaks, joins
 
 
+def assessed_order(results_dir, name: str, lengths: Dict[str, int]) -> Dict[str, int]:
+    """*lengths* in the order of the assessment's ``contig_summary.tsv`` when
+    it lists the same sequences (the order the assessment's contact index
+    was built in, which its cache key includes), else as given."""
+    from dnadis.misjoin import hic as mh
+
+    path = Path(results_dir) / name / f"{name}.contig_summary.tsv"
+    try:
+        ordered = mh.input_lengths(path)
+    except (OSError, KeyError, ValueError):
+        return lengths
+    return ordered if ordered == lengths else lengths
+
+
 def prepare_scaffold_hic(name: str, qry: Path, args, work_dir: Path, executor=None,
                          cluster_config=None) -> Optional[ScaffoldHic]:
     """The ``ScaffoldHic`` of assembly *name* scaffolded from *qry*, or None
@@ -350,7 +364,9 @@ def prepare_scaffold_hic(name: str, qry: Path, args, work_dir: Path, executor=No
         lift = ag.Lift(refs, list(lengths), resolved)
         sha1s = [top.sha1] + [a.sha1 for a in agps.values()]
     else:
-        lift, sha1s = mh.make_lift(refs, lengths, inp, agps)
+        results_dir = getattr(args, "results_dir", None)
+        objects = assessed_order(results_dir, name, lengths) if results_dir else lengths
+        lift, sha1s = mh.make_lift(refs, objects, inp, agps)
     lens = [lengths[o] for o in lift.objects]
     fname = f"{name}.{Path(inp.bam).stem}.contacts.npz"
     own = Path(work_dir) / mh.HIC_DIR / fname

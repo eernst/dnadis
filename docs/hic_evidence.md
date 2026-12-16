@@ -283,3 +283,37 @@ Runs under `dnadis/hic_validation/` of the project tree (drivers `run_*.sh`, cod
   run without it. Partner ends point to chr17:L once short sequences are excluded.
 * **La2018.** The 202612.02 rerun already cuts h2tg000007l at 640 kb (b1 in A2 scaffold_2, b2 in A1
   scaffold_20), so there is no junction left to test.
+
+### Phase 3 results (2026-12-15)
+
+`dnadis scaffold` on the La9669 YaHS assessment above (three sets, each with its Hi-C BAM and
+YaHS AGP; scaffolded from the input FASTAs, 16 min with `--cluster`). Every join RagTag proposed,
+and every gap fill, is in `scaffold_joins.tsv`:
+
+| Set | Joins scored | Accept | Reference | Veto |
+|---|---|---|---|---|
+| A2h1 | 7 joins + 3 gap-fill joins | 4 + 2 | 1 | 2 + 1 |
+| A2h2 | 6 joins | 3 | 3 | 0 |
+| P2 | 1 join + 2 gap-fill joins | 0 + 2 | 1 | 0 |
+
+* **Expected joins accepted.** A2h1 chr11 s26–s14 (obs/exp 199, 99.9th percentile), chr6
+  s22L–s11R (20.1) and chr12 s44–s8; A2h2 chr13 s14L–s24R and chr2 s3R–s26R (250–263), the R ends
+  the coverage-normalized end table pointed to. Gap fills into A2h1 scaffold_13 and P2 scaffold_15
+  are accepted on both sides (obs/exp 112–375).
+* **A2h1 chr5 vetoed as expected.** RagTag laid out s31 (a 636 kb fragment), s21 and s16 against
+  s24:R. s24:R's partner is s16:L (15.5, 99.3rd percentile), which lies in the same scaffold, so
+  s31 (0 pairs) and then s21 (2.9) are left out as standing between them (`hic_other_partner`),
+  and s16L–s24R is joined with `proximity_ligation`. s31 is also refused the gap of s24 it fit
+  on the reference.
+* **Weak joins stay on the reference.** A2h1 chr20 (27th percentile), P2 chr20P s22L–s19R (85.7th),
+  A2h2 chr6 (78.6th) and A2h2 chr5 s19–s25–s23 (98.5–98.6th, just under the accept threshold;
+  neither end has a rival 3× stronger) keep `align_genus`.
+* **Orientation.** In A2h1 chr11, s14:L prefers s26:R (277) over the s26:L RagTag faces it with
+  (199). s26 is 2.1 Mb, so both of its 1 Mb ends lie near s14; the join is accepted (within 2×),
+  and the 1.4× preference for reversing s26 is reported but not acted on.
+* **Index reuse.** The run rebuilt the three indexes (3–4 min each) instead of reusing the
+  assessment's, because the scaffold run listed the sequences in FASTA order and the assessment in
+  contig_summary order, and the cache key includes the order. `assessed_order()` now takes the
+  assessment's order when the sequences are the same; the three cache keys then match.
+* **Not exercised on real data:** curator edits (no baseline AGP here) and a broken assembly's
+  composed index; both are covered by unit tests.

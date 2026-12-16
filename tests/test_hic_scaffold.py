@@ -284,6 +284,18 @@ def test_prepare_broken_assembly(asm, records, tmp_path, monkeypatch):
     assert sj.prepare_scaffold_hic("x", fa, args, tmp_path / "work") is None
 
 
+def test_assessed_order(tmp_path):
+    d = tmp_path / "x"
+    d.mkdir()
+    (d / "x.contig_summary.tsv").write_text(
+        "contig\toriginal_name\tlength\nchr1A\tb\t20\nchr2A\ta\t10\n")
+    got = sj.assessed_order(tmp_path, "x", {"a": 10, "b": 20})
+    assert list(got) == ["b", "a"]
+    # other sequences (a broken FASTA): as given
+    assert list(sj.assessed_order(tmp_path, "x", {"a": 10, "c": 5})) == ["a", "c"]
+    assert list(sj.assessed_order(tmp_path, "y", {"a": 10})) == ["a"]
+
+
 def test_write_join_rows(tmp_path):
     js = hj.JoinScore("a:R", "b:L", hj.ACCEPT, 120, 14.2, 99.5,
                       left_rival=hj.Rival("b:L", 120, 14.2, 99.5))
