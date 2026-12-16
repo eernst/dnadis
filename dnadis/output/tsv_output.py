@@ -627,6 +627,7 @@ def write_chain_summary_tsv(
                     "best_chain_qbp",
                     "best_chain_identity",
                     "collinearity",
+                    "collinearity_blocks",
                 ]
             )
             + "\n"
@@ -635,6 +636,7 @@ def write_chain_summary_tsv(
             # Support both old (15-field) and new (16-field) tuples
             q, ref_id, chrom_id, sub, ubp, msum, alnsum, ident, gcount, nch, w_topk, w_all, bw, bqbp, bident = row[:15]
             collin = row[15] if len(row) > 15 else None
+            collin_blocks = row[16] if len(row) > 16 else None
 
             ref_id_out, chrom_id_out, sub_out = _ref_fields_for_output(ref_id, ref_norm_to_orig)
             collin_str = f"{float(collin):.3f}" if collin is not None else ""
@@ -657,6 +659,7 @@ def write_chain_summary_tsv(
                         str(int(bqbp)),
                         f"{float(bident):.6f}",
                         collin_str,
+                        str(int(collin_blocks)) if collin_blocks is not None else "",
                     ]
                 )
                 + "\n"

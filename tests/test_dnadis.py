@@ -1993,20 +1993,100 @@ def test_compute_collinearity_score_inversion_kept():
     assert compute_collinearity_score(rows, "ctg1", "chr1A") == 0.0
 
 
+def _with_ivs(row, ref_ivs, strand=None):
+    """A macro row with merged reference intervals (row[19]), the query span
+    as its merged query interval (row[20]) and optionally the chain's own
+    orientation (row[21])."""
+    extra = (tuple(ref_ivs), ((row[7], row[8]),))
+    return row + extra + ((strand,) if strand else ())
+
+
 def test_compute_collinearity_score_inversion_in_chain_gap():
-    """A chain's ref_start..ref_end can span reference it never aligned; an
-    inverted block in that gap is scored (merged intervals, row[19])."""
+    """A chain's ref_start..ref_end can span reference it never aligned. An
+    inverted block in that gap, with one more block there, is scored with the
+    merged intervals (two blocks deep); the range would make it three deep
+    and drop it as an array copy."""
     from dnadis.alignment.chain_parsing import compute_collinearity_score
 
-    chain = _make_macro_row("ctg1", "chr1A", "+", 0, 2_000_000, 1_800_000, 0, 2_000_000)
-    chain = chain + (((0, 900_000), (1_100_000, 2_000_000)), ((0, 2_000_000),))
-    inv = _make_macro_row("ctg1", "chr1A", "-", 900_000, 1_100_000, 200_000, 900_000, 1_100_000)
-    inv = inv + (((900_000, 1_100_000),), ((900_000, 1_100_000),))
-    tail = _make_macro_row("ctg1", "chr1A", "+", 2_100_000, 3_000_000, 900_000, 2_100_000, 3_000_000)
-    tail = tail + (((2_100_000, 3_000_000),), ((2_100_000, 3_000_000),))
-    # Query order: chain (mid 1.0 Mb), inv (1.0 Mb, after by tie order), tail
-    score = compute_collinearity_score([chain, inv, tail], "ctg1", "chr1A")
-    assert score < 1.0
+    chain = _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 0, 1_900_000, 1_800_000, 0, 2_000_000),
+                      [(0, 900_000), (1_100_000, 2_000_000)])
+    big = _with_ivs(_make_macro_row("ctg1", "chr1A", "-", 1_950_000, 2_150_000, 200_000,
+                                    900_000, 1_100_000), [(900_000, 1_100_000)])
+    inv = _with_ivs(_make_macro_row("ctg1", "chr1A", "-", 2_200_000, 2_350_000, 150_000,
+                                    920_000, 1_070_000), [(920_000, 1_070_000)])
+    tail = _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 2_400_000, 3_300_000, 900_000,
+                                     2_100_000, 3_000_000), [(2_100_000, 3_000_000)])
+    # big and inv are two blocks on 0.9-1.1 Mb: both scored.
+    # Pairs: chain|big 200k (strand change), big|inv 150k ("-": 995k < 1000k,
+    # concordant), inv|tail 150k (strand change) -> 150/500
+    assert compute_collinearity_score([chain, big, inv, tail], "ctg1", "chr1A") == \
+        pytest.approx(0.3)
+    # Without row[19] the chain's range covers the gap: three deep and covered
+    # by the chain, so both inverted blocks are dropped and the inversion is
+    # missed
+    plain = [r[:19] for r in (chain, big, inv, tail)]
+    assert compute_collinearity_score(plain, "ctg1", "chr1A") == 1.0
+
+
+def test_drop_array_copies_needs_kept_coverage_inside_the_array():
+    """A block half duplicating a kept block outside any array and half in an
+    array no kept block covers is not an array copy: it is scored."""
+    from dnadis.alignment.chain_parsing import _collin_block, _drop_array_copies
+
+    a = _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 0, 1_000_000, 1_000_000, 0, 1_000_000),
+                  [(0, 1_000_000)])
+    x = _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 1_000_000, 1_200_000, 200_000,
+                                  0, 2_100_000), [(0, 100_000), (2_000_000, 2_100_000)])
+    b = _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 1_200_000, 1_290_000, 90_000,
+                                  2_000_000, 2_090_000), [(2_000_000, 2_090_000)])
+    c = _with_ivs(_make_macro_row("ctg1", "chr1A", "-", 1_300_000, 1_380_000, 80_000,
+                                  2_010_000, 2_090_000), [(2_010_000, 2_090_000)])
+    blocks = [_collin_block(r) for r in (a, x, b, c)]
+    kept = _drop_array_copies(blocks)
+    assert blocks[1] in kept  # x: its array half is not covered by a kept block
+    # c: its array sequence is covered by the larger x and b
+    assert blocks[3] not in kept
+
+
+def test_collinearity_uses_aligned_interval_midpoint():
+    """A chain joining hits at 1 and 9 Mb is placed by its aligned bp, not
+    the 5 Mb midpoint of its range."""
+    from dnadis.alignment.chain_parsing import _collin_block
+
+    row = _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 0, 500_000, 500_000, 1_000_000,
+                                    10_000_000),
+                    [(1_000_000, 1_400_000), (9_900_000, 10_000_000)])
+    assert _collin_block(row).ref_mid == pytest.approx((1_200_000 * 4 + 9_950_000) / 5)
+    assert _collin_block(row[:19]).ref_mid == 5_500_000
+
+
+def test_collinearity_uses_chain_orientation():
+    """With contig-level strands in row[5] (protein mode), the chain's own
+    orientation (row[21]) decides strand concordance."""
+    from dnadis.alignment.chain_parsing import compute_collinearity_score
+
+    rows = [
+        _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 0, 1_000_000, 1_000_000, 0, 1_000_000),
+                  [(0, 1_000_000)], "+"),
+        # Inverted chain, row[5] still the contig-level "+"
+        _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 1_000_000, 2_000_000, 1_000_000,
+                                  1_000_000, 2_000_000), [(1_000_000, 2_000_000)], "-"),
+        _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 2_000_000, 3_000_000, 1_000_000,
+                                  2_000_000, 3_000_000), [(2_000_000, 3_000_000)], "+"),
+    ]
+    assert compute_collinearity_score(rows, "ctg1", "chr1A") == 0.0
+    assert compute_collinearity_score([r[:21] for r in rows], "ctg1", "chr1A") == 1.0
+
+
+def test_orientation_from_coords():
+    from dnadis.alignment.chain_parsing import _orientation_from_coords
+    from types import SimpleNamespace as B
+
+    fwd = [B(qs=0, qe=100, rs=0, re=100), B(qs=1000, qe=1100, rs=5000, re=5100)]
+    rev = [B(qs=0, qe=100, rs=5000, re=5100), B(qs=1000, qe=1100, rs=0, re=100)]
+    assert _orientation_from_coords(fwd) == "+"
+    assert _orientation_from_coords(rev) == "-"
+    assert _orientation_from_coords(fwd[:1]) is None
 
 
 def test_compute_collinearity_score_duplication_kept():

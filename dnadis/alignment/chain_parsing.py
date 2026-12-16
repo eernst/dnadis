@@ -152,6 +152,8 @@ def _infer_chain_strand_from_coords(blocks: list[Block]) -> str:
         elif (q_delta > 0 and r_delta < 0) or (q_delta < 0 and r_delta > 0):
             reverse_votes += 1
 
+    if forward_votes == reverse_votes == 0:
+        return None
     return "-" if reverse_votes > forward_votes else "+"
 
 
@@ -180,9 +182,16 @@ def _infer_contig_strand_from_all_blocks(
     for key, blks in all_blocks.items():
         if key[0] == contig and key[1] == ref_id:
             blocks.extend(blks)
+    return _orientation_from_coords(blocks) or "+"
 
+
+def _orientation_from_coords(blocks) -> Optional[str]:
+    """Orientation of blocks on the reference from their coordinates: "+"
+    when consecutive blocks (by query midpoint) mostly advance on the
+    reference, "-" when they mostly go back; None with fewer than two blocks
+    or no vote."""
     if len(blocks) < 2:
-        return "+"
+        return None
 
     # Sort by query midpoint
     sorted_blocks = sorted(blocks, key=lambda b: (b.qs + b.qe) / 2)
@@ -237,18 +246,26 @@ def _collin_block(row: tuple) -> _CollinBlock:
     """A macro block row as a _CollinBlock. Rows from chain parsing carry the
     merged reference intervals of their alignments (row[19]); a chain of
     repeat copies can join hits megabases apart, so its ref_start..ref_end
-    range would cover reference it never aligned. Rows without them (19-field
-    rows, e.g. read back from macro_blocks.tsv) fall back to that range."""
+    range would cover reference it never aligned. The block's reference
+    position is the bp-weighted midpoint of those intervals, and copies are
+    judged on them. Rows without them (19-field rows, e.g. read back from
+    macro_blocks.tsv) fall back to the range. The chain's own orientation
+    (row[21], from its blocks' coordinates) is used when present: in protein
+    mode row[5] is the contig-level strand shared by every block."""
     ref_start, ref_end = int(row[17]), int(row[18])
     if len(row) >= 20 and row[19]:
         ref_ivs = tuple((int(a), int(b)) for a, b in row[19] if int(b) > int(a))
     else:
         ref_ivs = ((ref_start, ref_end),) if ref_end > ref_start else ()
+    bp = sum(e - s for s, e in ref_ivs)
+    ref_mid = (sum((s + e) / 2.0 * (e - s) for s, e in ref_ivs) / bp if bp > 0
+               else (ref_start + ref_end) / 2.0)
+    strand = row[21] if len(row) >= 22 and row[21] in ("+", "-") else row[5]
     return _CollinBlock(
         q_mid=(int(row[7]) + int(row[8])) / 2.0,
-        ref_mid=(ref_start + ref_end) / 2.0,
+        ref_mid=ref_mid,
         union_bp=int(row[10]),
-        strand=row[5],
+        strand=strand,
         ref_ivs=ref_ivs,
     )
 
@@ -286,17 +303,24 @@ def _covered_bp(ivs: tuple, tree: IntervalTree) -> int:
 def _drop_array_copies(blocks: list[_CollinBlock]) -> list[_CollinBlock]:
     """Score one copy of each repeat array.
 
-    Blocks are taken largest first (union bp). A block is an extra copy when
-    at least COLLINEARITY_REF_REDUNDANT_FRAC of its reference sequence is
-    covered by the larger blocks kept before it, and it is dropped when that
-    much of its reference also lies where COLLINEARITY_MIN_ARRAY_COPIES or
-    more blocks align: a repeat array (a knob, a centromere, rDNA). An array
+    Blocks are taken largest first (union bp). A block is dropped as an
+    extra copy when at least COLLINEARITY_REF_REDUNDANT_FRAC of its reference
+    sequence lies where COLLINEARITY_MIN_ARRAY_COPIES or more blocks align
+    (a repeat array: a knob, a centromere, rDNA) and is covered there by the
+    larger blocks kept before it. An array
     expanded in the query aligns many-to-many with the reference's array, in
     shuffled order and on both strands, and its copies say how many there
     are, not how the sequence is ordered. The largest block on the array is
     kept: often the syntenic chain running through it. Where only two blocks
     align (a duplication, a haplotig joined into a chromosome) both are
     scored, so the extra copy still breaks the order.
+
+    The rule cannot tell an array copy from a misplaced block (a
+    translocation, a chimeric join) whose reference is itself aligned three
+    or more times, e.g. by a paralog besides the syntenic chain; such a block
+    is dropped too, and collinearity can miss that order break. The number
+    of blocks scored is reported (``collinearity_blocks``) beside
+    ``n_chains_kept``, so a drop is visible.
 
     Returns the kept blocks in input order.
     """
@@ -308,8 +332,12 @@ def _drop_array_copies(blocks: list[_CollinBlock]) -> list[_CollinBlock]:
         ivs = blocks[i].ref_ivs
         length = sum(e - s for s, e in ivs)
         if length > 0:
-            need = COLLINEARITY_REF_REDUNDANT_FRAC * length
-            if _covered_bp(ivs, kept_tree) >= need and _covered_bp(ivs, deep) >= need:
+            # Only the block's array sequence that a kept block already
+            # covers counts: a half that duplicates a kept block outside any
+            # array is a duplication, and is scored.
+            in_array = [(max(s, iv.begin), min(e, iv.end))
+                        for s, e in ivs for iv in deep.overlap(s, e)]
+            if _covered_bp(tuple(in_array), kept_tree) >= COLLINEARITY_REF_REDUNDANT_FRAC * length:
                 continue
             for s, e in ivs:
                 kept_tree.addi(s, e)
@@ -957,6 +985,11 @@ def _chains_to_evidence_and_segments(
                     ref_end,
                     tuple(ref_merged),
                     tuple(merged),
+                    # The chain's own orientation, for collinearity: with
+                    # contig-level strands (protein mode) seg_strand is the
+                    # same for every chain of the pair
+                    (seg_strand if segments_strand_from_blocks
+                     else _orientation_from_coords(ch_blocks_for_ref) or seg_strand),
                 )
             )
 
@@ -1124,6 +1157,7 @@ def _chains_to_evidence_and_segments(
                 bqbp,
                 bident,
                 collin,
+                qr_collinearity_blocks.get((q, ref_id)),
             )
         )
 
