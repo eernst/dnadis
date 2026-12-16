@@ -118,6 +118,18 @@ def test_end_linked_elsewhere_vetoed(asm):
     assert js.right_rival.label == "AX:L" and js.right_rival.oe >= 3 * js.oe
 
 
+def test_neighbor_reversed_not_accepted(asm):
+    """AM laid out reversed beside AX: AX:L's rival is AM's far end (AM:L)."""
+    sh = asm[2]
+    js = sh.join(("AX", "-"), ("AM", "-"))
+    assert (js.left, js.right) == ("AX:L", "AM:R")
+    assert js.verdict == hj.REFERENCE and js.reason == "hic_orientation"
+    assert js.left_rival.label == "AM:L" and js.left_rival.oe > js.oe
+    gh = sh.group("chrA")
+    assert gh.evidence(("AX", "-"), ("AM", "-")) == sj.EVIDENCE_REFERENCE
+    assert [j.reason for j in gh.orientation_conflicts()] == ["hic_orientation"]
+
+
 def test_unlinked_ends_reference_only(asm):
     js = asm[2].join(("C", "+"), ("D", "+"))
     assert js.verdict == hj.REFERENCE
@@ -202,8 +214,12 @@ def test_gap_fill_scored(asm):
                                    sh.lengths)
     assert chain == [("AM", "+")] and not unplaced
     assert evidence == [sj.EVIDENCE_HIC, sj.EVIDENCE_HIC]
-    # reversed, its ends face the wrong flanks: the left flank's rival is AM:L
+    # reversed, its ends face the wrong flanks: placed on the reference alone
     chain, evidence = sc._hic_fill(sh, "AX", AX_GAP, [("AM", "-")], unplaced, sh.lengths)
+    assert chain == [("AM", "-")] and not unplaced
+    assert evidence == [sj.EVIDENCE_REFERENCE, sj.EVIDENCE_REFERENCE]
+    # a fragment whose end belongs elsewhere is not placed
+    chain, evidence = sc._hic_fill(sh, "B", B_GAP, [("AM", "+")], unplaced, sh.lengths)
     assert chain == [] and unplaced == {"AM": "hic_other_partner"}
 
 

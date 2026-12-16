@@ -1595,6 +1595,7 @@ def _scaffold_group(
                         confidences.pop(contig, None)
                     if gh is not None:
                         _log_hic_excluded(scaffold_name, gh)
+                        _log_orientation(scaffold_name, gh)
                         result.hic_excluded = dict(gh.excluded)
                         gh.commit()
                         for contig in gh.excluded:
@@ -1648,6 +1649,7 @@ def _scaffold_group(
         result.telomere_inward = telomere_inward
         if gh is not None:
             _log_hic_excluded(scaffold_name, gh)
+            _log_orientation(scaffold_name, gh)
             result.hic_excluded = dict(gh.excluded)
             gh.commit()
         result.scaffold_seq = scaffold_seq
@@ -1661,6 +1663,20 @@ def _log_hic_excluded(scaffold_name: str, gh) -> None:
                else "Hi-C links its end to another sequence end")
         logger.info(f"{scaffold_name}: leaving {contig} out of the scaffold: {why} "
                     f"(see scaffold_joins.tsv)")
+
+
+def _log_orientation(scaffold_name: str, gh) -> None:
+    from dnadis.hic.joins import rival_on
+
+    for js in gh.orientation_conflicts():
+        lseq, rseq = js.left.rsplit(":", 1)[0], js.right.rsplit(":", 1)[0]
+        far = (js.left_rival if js.left_rival and rival_on(js.left_rival, rseq)
+               else js.right_rival)
+        near = rseq if far is js.left_rival else lseq
+        logger.warning(
+            f"{scaffold_name}: join {js.left} - {js.right} (obs/exp {js.oe:.2f}) left on the "
+            f"reference: Hi-C links an end more strongly to the far end of {near} "
+            f"({far.text()}), so {near} may be reversed (see scaffold_joins.tsv)")
 
 
 def _log_out_of_order(

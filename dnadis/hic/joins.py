@@ -14,6 +14,11 @@ Each stretch's rival is its best partner among the ends of the other
 sequences of at least ``min_end_seq`` (its own sequence and the other
 stretch of the join left out), with at least ``partner_min_pairs`` pairs.
 
+* ``reference`` with reason ``hic_orientation``: a stretch's rival is the far
+  end of the other component of the join and scores above the join, so Hi-C
+  favors the other orientation of that component (or cannot tell the two
+  apart).  Never accepted, never vetoed for this: the reference orientation
+  stands, without a Hi-C label (the scaffolder does not reorient).
 * ``accept``: percentile >= ``accept_percentile`` and, for both stretches, the
   join scores at least 1 / ``best_within`` of the rival.
 * ``veto``: not accepted, and a rival at percentile >= ``veto_percentile``
@@ -185,6 +190,10 @@ class JoinScorer:
             return JoinScore(lx, ly, UNINFORMATIVE, pairs=pairs, oe=oe, reason="no_background")
         rx, ry = self.rival(x, y), self.rival(y, x)
         js = JoinScore(lx, ly, REFERENCE, pairs, oe, pct, rx, ry)
+        if ((rx is not None and rival_on(rx, y.seq) and rx.oe > oe)
+                or (ry is not None and rival_on(ry, x.seq) and ry.oe > oe)):
+            js.reason = "hic_orientation"
+            return js
         within = all(r is None or oe * self.p.best_within >= r.oe for r in (rx, ry))
         if pct >= self.p.accept_percentile and within:
             js.verdict = ACCEPT
@@ -194,6 +203,11 @@ class JoinScorer:
         if any(pulled):
             js.verdict, js.reason, js.pulled = VETO, "hic_other_partner", pulled
         return js
+
+
+def rival_on(r: Rival, seq: str) -> bool:
+    """Whether rival *r* (``seq:L|R``) is an end of *seq*."""
+    return r.label.rsplit(":", 1)[0] == seq
 
 
 def fmt(v: Optional[float], digits: int = 2) -> str:

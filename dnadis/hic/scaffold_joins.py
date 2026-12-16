@@ -200,6 +200,12 @@ class GroupHic:
         self.rows.append(hj.join_row(self.scaffold, "join", js, "joined"))
         return EVIDENCE_HIC if js.verdict == hj.ACCEPT else EVIDENCE_REFERENCE
 
+    def orientation_conflicts(self) -> List[hj.JoinScore]:
+        """Joins of the rows recorded as joined that Hi-C would orient otherwise."""
+        joined = {(r[2], r[3]) for r in self.rows if r[-1] == "joined"}
+        return [js for js in self._scores.values()
+                if js.reason == "hic_orientation" and (js.left, js.right) in joined]
+
     def commit(self) -> None:
         self.hic.add_rows(self.rows)
         self.rows = []
