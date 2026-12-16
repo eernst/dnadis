@@ -185,3 +185,28 @@ def test_orientation_rival_needs_a_strong_rival():
     js = hj.JoinScore("A:R", "B:L", hj.REFERENCE, 20, 10.0, 80.0, left_rival=weak,
                       right_rival=strong, reason="hic_orientation", pulled=(False, True))
     assert hj.orientation_rival(js) == (strong, "A")
+
+
+
+def test_collapsed_repeat_does_not_inflate_the_expectation(ev):
+    """A bin at 100x the median coverage factor (an array assembled as one
+    copy) at the end of a true join: the factor is capped at coverage_cap
+    times the median, so the join keeps about the expectation it had and is
+    not vetoed for lacking pairs its copy number would imply."""
+    sc = scorer(ev)
+    x, y = sc.end("L", "R"), sc.end("R", "L")
+    a, b = sc.bins(x)
+    base = sc.power(x, y)
+    tm = ev.coarse()[1]
+    med = float(np.median(tm[tm > 0]))
+    hot = np.array(tm, dtype=float)
+    hot[b - 1] = 100 * med
+    sc2 = scorer(ev)
+    sc2._cap = np.minimum(hot, sc2.p.coverage_cap * float(np.median(hot[hot > 0])))
+    assert sc2.factors()[b - 1] == pytest.approx(2 * float(np.median(hot[hot > 0])))
+    p2 = sc2.power(x, y)
+    assert p2.observed == base.observed
+    assert p2.expected < 1.3 * base.expected
+    # uncapped, the hot bin would add about 99 median bins to the stretch's factor
+    uncapped = base.expected * (float(hot[a:b].sum()) / float(np.asarray(tm[a:b]).sum()))
+    assert uncapped > 5 * base.expected
