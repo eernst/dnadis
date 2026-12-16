@@ -245,14 +245,56 @@ circle_inputs <- function(graph) {
   }, integer(1))
 }
 
+# Heterozygosity of the assembly from contig_summary's per-contig estimates
+# (heterozygosity: two-base sites per callable base; het_callable_bp: the
+# bases sampled): sites over callable bp of all contigs.  NA without them.
+assembly_heterozygosity <- function(summary_df) {
+  if (!all(c("heterozygosity", "het_callable_bp") %in% names(summary_df))) return(NA_real_)
+  h <- suppressWarnings(as.numeric(summary_df$heterozygosity))
+  bp <- suppressWarnings(as.numeric(summary_df$het_callable_bp))
+  ok <- !is.na(h) & !is.na(bp) & bp > 0
+  if (!any(ok)) return(NA_real_)
+  sum(h[ok] * bp[ok]) / sum(bp[ok])
+}
+
+# Heterozygosity as a percentage with three significant digits ("0.123%"),
+# an em dash for NA.
+fmt_heterozygosity <- function(x) {
+  ifelse(is.na(x), "—",
+         paste0(formatC(signif(x * 100, 3), format = "fg", digits = 3, flag = "#"), "%"))
+}
+
+# Writes a gt table (in a results='asis' chunk) closed under a one-line
+# "Expand table" button.  The ```{=html} fence makes the whole block one raw
+# HTML block, so pandoc still closes the tabset sections around it.
+cat_collapsed_table <- function(gt_obj, label = "Expand table") {
+  icon <- paste0(
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" ',
+    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">',
+    '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/>',
+    '<path d="M3 15h18"/><path d="M12 3v18"/></svg>')
+  cat("\n```{=html}\n")
+  cat('<details class="table-toggle"><summary>', icon,
+      '<span class="when-closed">', label, '</span>',
+      '<span class="when-open">', sub("^Expand", "Collapse", label), '</span>',
+      '</summary>\n', sep = "")
+  cat(as.character(gt::as_raw_html(gt_obj)))
+  cat("\n</details>\n```\n\n")
+}
+
 save_pdf <- function(path, plot, width = 7.2, height = 5, dpi = 300) {
   dev <- if (capabilities("cairo")) cairo_pdf else "pdf"
   invisible(ggsave(path, plot, width = width, height = height, dpi = dpi, device = dev))
 }
 
-girafe_styled <- function(ggobj, width_svg = html_plot_width_in, height_svg = 6.9) {
+# natural_size: drawn at width_svg (as a share of the content column) rather
+# than stretched to the column's width
+girafe_styled <- function(ggobj, width_svg = html_plot_width_in, height_svg = 6.9,
+                          natural_size = FALSE) {
   g <- ggiraph::girafe(ggobj = ggobj, width_svg = width_svg, height_svg = height_svg)
   ggiraph::girafe_options(g,
+    ggiraph::opts_sizing(rescale = TRUE,
+                         width = if (natural_size) min(1, width_svg / html_plot_width_in) else 1),
     ggiraph::opts_tooltip(css = paste0(
       "font-family: ", base_family, "; font-size: 9pt; ",
       "background: white; padding: 6px; border: 1px solid #666;"
@@ -537,8 +579,8 @@ chrom_state_levels <- c("T2T", "gapped", "single", "split",
                         "fragments_only", "absent")
 chrom_state_colors <- c(
   "T2T"            = "#1a7d3c",
-  "gapped"         = "#3b9a57",
-  "single"         = "#5bb56e",
+  "gapped"         = "#5bb56e",
+  "single"         = "#45b0c8",
   "split"          = "#f0a73a",
   "fragments_only" = "#d6452f",
   "absent"         = "#9aa0a6"

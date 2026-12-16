@@ -1875,6 +1875,13 @@ def _run_assembly_phases(
         from dnadis.analysis.heterozygosity import cached_heterozygosity
         heterozygosity = cached_heterozygosity(depth_dir / "heterozygosity.json",
                                                haplotypes=bool(hap_groups))
+    if heterozygosity is not None:
+        by_name = {c.original_name: c for c in classifications}
+        for name, (sites, n_bp) in heterozygosity.per_contig.items():
+            clf = by_name.get(name)
+            if clf is not None and n_bp:
+                clf.heterozygosity = sites / n_bp
+                clf.het_callable_bp = n_bp
     if heterozygosity is not None and heterozygosity.rate is not None:
         logger.done(
             f"Heterozygosity: {heterozygosity.rate * 1000:.2f} sites/kb over "

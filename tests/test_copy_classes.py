@@ -341,6 +341,7 @@ def test_heterozygosity_counts_two_allele_sites(tmp_path):
     est = estimate_heterozygosity(bam, bed, ["chr1"], baseline=21.0)
     # the adjacent windows are read as one stretch
     assert (est.het_sites, est.strand_biased, est.callable_bp, est.windows) == (1, 2, 3_000, 1)
+    assert est.per_contig == {"chr1": (1, 3_000)}
     # windows away from single-copy depth are left out
     assert estimate_heterozygosity(bam, bed, ["chr1"], baseline=60.0) is None
 
@@ -526,3 +527,30 @@ def test_unreadable_alignment_gives_no_read_evidence(tmp_path):
     hit = _hit([DiffSite(1, 1, "C", "T", False)])
     assert pair_site_support({"ctg": hit}, bam, tmp_path / "copy_sites.json") == {}
     assert not (tmp_path / "copy_sites.json").exists()
+
+
+def test_heterozygosity_record_without_per_contig_counts_is_recomputed(tmp_path):
+    """A record of the same alignment from before per-contig counts were kept
+    is recomputed while the alignment exists; once it is gone, the record's
+    assembly estimate is still served, without per-contig counts."""
+    pysam = pytest.importorskip("pysam")
+    import json
+    import random
+    from dnadis.analysis import heterozygosity as H
+    rng = random.Random(11)
+    ref = "".join(rng.choice("ACGT") for _ in range(1_000))
+    alt = _sub(ref, 300)
+    reads = [(0, sq, f, 60) for sq in (ref, alt) for f in (0, 0x10) for _ in range(5)]
+    bam = tmp_path / "r.bam"
+    _write_bam(pysam, bam, len(ref), reads)
+    bed = tmp_path / "depth.regions.bed.gz"
+    with gzip.open(bed, "wt") as fh:
+        fh.write("chr1\t0\t1000\t20\n")
+    rec = tmp_path / "heterozygosity.json"
+    old = {"key": H._cache_key(bam, ["chr1"], 20.0), "rules": H.RULES_VERSION,
+           "het_sites": 7, "callable_bp": 1_000, "windows": 1}
+    rec.write_text(json.dumps(old))
+    assert H.cached_heterozygosity(rec).per_contig == {}
+    est = H.estimate_heterozygosity_cached(bam, bed, ["chr1"], 20.0, rec)
+    assert est.het_sites == 1 and est.per_contig == {"chr1": (1, 1_000)}
+    assert H.cached_heterozygosity(rec).per_contig == {"chr1": (1, 1_000)}

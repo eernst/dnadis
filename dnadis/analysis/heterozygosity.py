@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import gzip
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -75,6 +75,8 @@ class HeterozygosityEstimate:
     callable_bp: int
     windows: int
     strand_biased: int = 0   # two-base sites left out by strand_balanced()
+    # Contig -> (heterozygous sites, callable bp) of the stretches sampled on it
+    per_contig: Dict[str, Tuple[int, int]] = field(default_factory=dict)
 
     @property
     def rate(self) -> Optional[float]:
@@ -218,12 +220,14 @@ def estimate_heterozygosity(
     chosen = sample_blocks(windows, int(target_bp * min(1.0, TARGET_DEPTH / depth)))
     min_depth = max(MIN_DEPTH, 0.5 * depth)
     het = callable_bp = strand_biased = 0
+    per_contig: Dict[str, List[int]] = {}
     kwargs = {"reference_filename": str(reference)} if reference else {}
     try:
         with pysam.AlignmentFile(str(bam_path), **kwargs) as bam:
             for contig, s, e in chosen:
                 fwd = _strand_coverage(bam, contig, s, e, reverse=False)
                 rev = _strand_coverage(bam, contig, s, e, reverse=True)
+                het0, callable0 = het, callable_bp
                 for i in range(e - s):
                     f = (fwd[0][i], fwd[1][i], fwd[2][i], fwd[3][i])
                     r = (rev[0][i], rev[1][i], rev[2][i], rev[3][i])
@@ -242,6 +246,9 @@ def estimate_heterozygosity(
                             het += 1
                         else:
                             strand_biased += 1
+                counts = per_contig.setdefault(contig, [0, 0])
+                counts[0] += het - het0
+                counts[1] += callable_bp - callable0
     except (OSError, ValueError, KeyError) as e:
         logger.warning(f"No heterozygosity estimate: cannot read {bam_path}: {e}")
         return None
@@ -250,7 +257,8 @@ def estimate_heterozygosity(
                        f"single-copy stretches has {min_depth:.0f} reads at MAPQ >= "
                        f"{MIN_MAPQ} (two copies of the sequence in the assembly, such as "
                        f"both haplotypes in one FASTA, put reads at MAPQ 0)")
-    return HeterozygosityEstimate(het, callable_bp, len(chosen), strand_biased)
+    return HeterozygosityEstimate(het, callable_bp, len(chosen), strand_biased,
+                                  {c: (h, n) for c, (h, n) in per_contig.items()})
 
 
 def _cache_key(bam_path: Path, contigs: List[str], baseline: float,
@@ -265,8 +273,10 @@ def _cache_key(bam_path: Path, contigs: List[str], baseline: float,
 
 
 def _from_record(d: dict) -> HeterozygosityEstimate:
+    # Records from before per-contig counts were kept have none
+    per_contig = {c: (int(v[0]), int(v[1])) for c, v in d.get("contigs", {}).items()}
     return HeterozygosityEstimate(d["het_sites"], d["callable_bp"], d["windows"],
-                                  d.get("strand_biased", 0))
+                                  d.get("strand_biased", 0), per_contig)
 
 
 def cached_heterozygosity(cache_path: Path,
@@ -309,14 +319,16 @@ def estimate_heterozygosity_cached(
     haplotypes: bool = False,
 ) -> Optional[HeterozygosityEstimate]:
     """:func:`estimate_heterozygosity`, reused while alignment, contigs and
-    baseline are unchanged; the record outlives the alignment.  *haplotypes*:
+    baseline are unchanged (and the record has per-contig counts, which
+    records of earlier versions lack); the record outlives the alignment.
+    *haplotypes*:
     *bam_path* is the per-haplotype alignment (recorded for
     :func:`cached_heterozygosity`)."""
     import json
     key = _cache_key(bam_path, contigs, baseline, depth_scale)
     try:
         d = json.loads(cache_path.read_text())
-        if d.get("key") == key:
+        if d.get("key") == key and "contigs" in d:
             return _from_record(d)
     except (OSError, ValueError, KeyError, TypeError):
         pass
@@ -327,6 +339,7 @@ def estimate_heterozygosity_cached(
         tmp.write_text(json.dumps({"key": key, "rules": RULES_VERSION, "haplotypes": haplotypes,
                                    "het_sites": est.het_sites, "callable_bp": est.callable_bp,
                                    "windows": est.windows,
-                                   "strand_biased": est.strand_biased}))
+                                   "strand_biased": est.strand_biased,
+                                   "contigs": {c: list(v) for c, v in est.per_contig.items()}}))
         tmp.replace(cache_path)
     return est
