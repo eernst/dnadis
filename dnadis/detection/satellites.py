@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Set, Tuple
 
@@ -147,7 +148,14 @@ def _iter_fasta(path: Path, names: Optional[Set[str]]) -> Iterator[Tuple[str, by
         yield name, b"".join(parts)
 
 
-def _cache_record(fasta: Path, window: int, k: int, max_distinct_frac: float) -> dict:
+def satellite_cache_record(
+    fasta: Path,
+    window: int = SATELLITE_WINDOW,
+    k: int = SATELLITE_K,
+    max_distinct_frac: float = SATELLITE_MAX_DISTINCT_FRAC,
+) -> dict:
+    """What cached spans of fasta depend on: the file (path, mtime, size), the
+    parameters and SATELLITE_RULES_VERSION."""
     resolved = Path(fasta).resolve()
     try:
         st = resolved.stat()
@@ -172,15 +180,20 @@ def satellite_spans(
     window: int = SATELLITE_WINDOW,
     k: int = SATELLITE_K,
     max_distinct_frac: float = SATELLITE_MAX_DISTINCT_FRAC,
+    threads: int = 1,
 ) -> Dict[str, List[Tuple[int, int]]]:
     """Satellite spans (0-based, half-open) of the sequences in names.
+
+    Up to ``threads`` sequences (at most 8) are scanned at once: numpy
+    releases the GIL in the hashing and sorting.  Memory is about one
+    sequence plus 0.5 GB per thread (5.8 GB at 8 threads for maize, 44 s).
 
     With cache_bed, spans are written there (BED) with a JSON record beside it
     (``<cache_bed>.json``: FASTA path, mtime and size, parameters,
     SATELLITE_RULES_VERSION and the sequences scanned) and reused while the
     record matches and covers every requested sequence.
     """
-    record = _cache_record(fasta, window, k, max_distinct_frac)
+    record = satellite_cache_record(fasta, window, k, max_distinct_frac)
     meta = Path(str(cache_bed) + ".json") if cache_bed else None
     if cache_bed is not None and meta is not None and cache_bed.exists() and meta.exists():
         try:
@@ -201,26 +214,53 @@ def satellite_spans(
 
     spans = {}
     scanned: Set[str] = set()
-    for name, seq in _iter_fasta(fasta, names):
-        scanned.add(name)
-        found = satellite_spans_in_sequence(seq, window, k, max_distinct_frac)
-        if found:
-            spans[name] = found
+    workers = max(1, min(int(threads or 1), 8))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending: Dict[str, Future] = {}
+
+        def _collect(block: bool) -> None:
+            done = [n for n, f in pending.items() if block or f.done()]
+            for n in done:
+                found = pending.pop(n).result()
+                if found:
+                    spans[n] = found
+
+        for name, seq in _iter_fasta(fasta, names):
+            scanned.add(name)
+            # Hold at most one queued sequence per worker in memory
+            while len(pending) >= workers:
+                wait(list(pending.values()), return_when=FIRST_COMPLETED)
+                _collect(False)
+            pending[name] = pool.submit(satellite_spans_in_sequence, seq, window, k,
+                                        max_distinct_frac)
+        _collect(True)
     if cache_bed is not None and meta is not None:
-        # Runs sharing a reference folder may write at once: own temp names
-        tmp = Path(f"{cache_bed}.{os.getpid()}.tmp")
-        tmp_meta = Path(f"{meta}.{os.getpid()}.tmp")
-        with tmp.open("w") as fh:
-            for c in sorted(spans):
-                for s, e in spans[c]:
-                    fh.write(f"{c}\t{s}\t{e}\n")
-        tmp_meta.write_text(json.dumps({**record, "scanned": sorted(scanned)}, indent=1))
-        tmp.replace(cache_bed)
-        tmp_meta.replace(meta)
+        _write_cache(cache_bed, meta, spans, {**record, "scanned": sorted(scanned)})
     total = sum(e - s for ivs in spans.values() for s, e in ivs)
     logger.info(f"Satellite arrays: {total:,} bp in {len(spans)} of {len(scanned)} sequences "
                 f"({Path(fasta).name})")
     return spans
+
+
+def _write_cache(cache_bed: Path, meta: Path, spans: Dict[str, List[Tuple[int, int]]],
+                 record: dict) -> None:
+    """Write the span cache; a failure is logged, not raised (the spans are
+    in hand, only the next run's reuse is lost)."""
+    # Runs sharing a reference folder may write at once: own temp names
+    tmp = Path(f"{cache_bed}.{os.getpid()}.tmp")
+    tmp_meta = Path(f"{meta}.{os.getpid()}.tmp")
+    try:
+        with tmp.open("w") as fh:
+            for c in sorted(spans):
+                for s, e in spans[c]:
+                    fh.write(f"{c}\t{s}\t{e}\n")
+        tmp_meta.write_text(json.dumps(record, indent=1))
+        tmp.replace(cache_bed)
+        tmp_meta.replace(meta)
+    except OSError as e:
+        logger.warning(f"Could not cache satellite arrays in {cache_bed} ({e})")
+        for t in (tmp, tmp_meta):
+            t.unlink(missing_ok=True)
 
 
 def combine_gc_mask_spans(

@@ -89,35 +89,121 @@ def test_satellite_spans_cache(tmp_path, monkeypatch):
         satellite_spans(fa, {"c1"}, bed, max_distinct_frac=0.4)
 
 
-def test_gc_mask_unions_rdna_and_satellites(tmp_path):
-    """_gc_without_rdna_arrays() leaves both kinds of array out, and caps the
-    masked share on their union."""
-    from dnadis.cli import _gc_without_rdna_arrays
+def test_chunked_scan_matches_one_chunk(monkeypatch):
+    """Windows hashed in chunks give the same spans as in one, with arrays
+    across chunk edges and a short last window."""
+    rng = random.Random(8)
+    unit = _random_seq(171, rng)
+    seq = (_random_seq(25_000, rng) + _array(unit, 200, 0.03, rng)[:31_000]
+           + _random_seq(20_000, rng) + _array(unit, 60, 0.03, rng)[:9_500]).encode()
+    whole = satellite_spans_in_sequence(seq)
+    # Windows only half array (20-30, 50-60, 70-80 kb) stay in
+    assert whole == [(30_000, 50_000), (80_000, len(seq))]
+    for chunk in (1, 2, 3):
+        monkeypatch.setattr(satellites, "_CHUNK_WINDOWS", chunk)
+        assert satellite_spans_in_sequence(seq) == whole
 
+
+def test_threaded_scan_matches_serial(tmp_path):
+    rng = random.Random(9)
+    unit = _random_seq(180, rng)
+    seqs = {f"c{i}": _random_seq(10_000 * i, rng) + _array(unit, 120, 0.03, rng)[:20_000]
+            for i in range(1, 6)}
+    fa = tmp_path / "asm.fa"
+    fa.write_text("".join(f">{n}\n{s}\n" for n, s in seqs.items()))
+    serial = satellite_spans(fa, set(seqs))
+    assert satellite_spans(fa, set(seqs), threads=3) == serial
+    assert serial == {f"c{i}": [(10_000 * i, 10_000 * i + 20_000)] for i in range(1, 6)}
+
+
+def test_cache_write_failure_is_not_fatal(tmp_path):
+    rng = random.Random(10)
+    fa = tmp_path / "asm.fa"
+    fa.write_text(">c1\n" + _random_seq(30_000, rng) + "\n")
+    bed = tmp_path / "missing_dir" / "asm.satellites.bed"
+    assert satellite_spans(fa, {"c1"}, bed) == {}
+    assert not bed.parent.exists()
+
+
+def _two_kinds_fasta(tmp_path):
     rng = random.Random(7)
     gc_rich = "GGGCCCGCGA" * 2_000  # 20 kb, 0.9 GC: an rDNA stand-in
     sat = _array("AATTTTAAAATATTTATAAAATTTA" + _random_seq(155, rng), 112, 0.02, rng)[:20_000]
-    c1 = _random_seq(40_000, rng) + gc_rich + sat + _random_seq(20_000, rng)
-    c2 = _random_seq(20_000, rng) + sat + _random_seq(20_000, rng) + gc_rich  # union 40 of 80 kb
-    c3 = gc_rich + sat + _random_seq(30_000, rng)  # union 40 of 70 kb: whole-contig GC
+    seqs = {
+        "c1": _random_seq(40_000, rng) + gc_rich + sat + _random_seq(20_000, rng),
+        "c2": _random_seq(20_000, rng) + sat + _random_seq(20_000, rng) + gc_rich,  # 40 of 80 kb
+        "c3": gc_rich + sat + _random_seq(30_000, rng),  # 40 of 70 kb, rDNA alone 20
+        "c4": sat + sat + gc_rich + _random_seq(10_000, rng),  # 60 of 70 kb, rDNA alone 20
+    }
     fa = tmp_path / "asm.fa"
-    fa.write_text("".join(f">{n}\n{s}\n" for n, s in (("c1", c1), ("c2", c2), ("c3", c3))))
-    lengths = {"c1": len(c1), "c2": len(c2), "c3": len(c3)}
-    hits = {"c1": [(40_001, 60_000)], "c2": [(60_001, 80_000)], "c3": [(1, 20_000)]}
+    fa.write_text("".join(f">{n}\n{s}\n" for n, s in seqs.items()))
+    hits = {"c1": [(40_001, 60_000)], "c2": [(60_001, 80_000)], "c3": [(1, 20_000)],
+            "c4": [(40_001, 60_000)]}
+    return fa, seqs, hits
 
-    def gc(s):
-        return sum(b in "GC" for b in s) / len(s)
 
-    gc_ex, _, _ = _gc_without_rdna_arrays(
-        fa, {n: 0.5 for n in lengths}, lengths, hits, set(lengths), set(lengths),
+def _gc(s):
+    return sum(b in "GC" for b in s) / len(s)
+
+
+def test_gc_mask_unions_rdna_and_satellites(tmp_path):
+    """_gc_without_rdna_arrays() leaves both kinds of array out; a contig
+    over the cap together keeps its rDNA mask alone, and is compared with the
+    baseline that keeps satellites."""
+    from dnadis.cli import _gc_without_rdna_arrays
+
+    fa, seqs, hits = _two_kinds_fasta(tmp_path)
+    c1, c2, c3, c4 = (seqs[n] for n in ("c1", "c2", "c3", "c4"))
+    lengths = {n: len(s) for n, s in seqs.items()}
+    qry_gc = {n: _gc(s) for n, s in seqs.items()}
+
+    res = _gc_without_rdna_arrays(
+        fa, qry_gc, lengths, hits, set(lengths), {"c1", "c2", "c3"},
         max_gap=25_000, fallback_mean=None, fallback_std=None,
         satellite_cache=tmp_path / "asm.satellites.bed")
-    assert gc_ex["c1"] == pytest.approx(gc(c1[:40_000] + c1[80_000:]), abs=1e-6)
-    assert gc_ex["c2"] == pytest.approx(gc(c2[:20_000] + c2[40_000:60_000]), abs=1e-6)
-    assert "c3" not in gc_ex
+    assert res.gc_ex["c1"] == pytest.approx(_gc(c1[:40_000] + c1[80_000:]), abs=1e-6)
+    assert res.gc_ex["c2"] == pytest.approx(_gc(c2[:20_000] + c2[40_000:60_000]), abs=1e-6)
+    # Over the cap together: rDNA alone left out (20 of 70 kb)
+    assert res.gc_ex["c3"] == pytest.approx(_gc(c3[20_000:]), abs=1e-6)
+    # c4: rDNA alone is 20 of 70 kb too, so it keeps its rDNA mask
+    assert res.gc_ex["c4"] == pytest.approx(_gc(c4[:40_000] + c4[60_000:]), abs=1e-6)
+    assert res.sat_masked == {"c1", "c2"}
+    masked = [res.gc_ex["c1"], res.gc_ex["c2"], res.gc_ex["c3"]]
+    assert res.mean == pytest.approx(sum(masked) / 3)
+    # Baseline with satellites kept: rDNA-only GC of each chromosome
+    kept = [_gc(c1[:40_000] + c1[60_000:]), _gc(c2[:60_000]), _gc(c3[20_000:])]
+    assert res.whole_mean == pytest.approx(sum(kept) / 3)
 
-    gc_rdna_only, _, _ = _gc_without_rdna_arrays(
-        fa, {n: 0.5 for n in lengths}, lengths, hits, set(lengths), set(lengths),
+    off = _gc_without_rdna_arrays(
+        fa, qry_gc, lengths, hits, set(lengths), {"c1", "c2", "c3"},
         max_gap=25_000, fallback_mean=None, fallback_std=None)
-    assert gc_rdna_only["c1"] == pytest.approx(gc(c1[:40_000] + c1[60_000:]), abs=1e-6)
-    assert "c3" in gc_rdna_only  # 20 of 70 kb rDNA alone
+    assert off.sat_masked is None
+    assert off.gc_ex["c1"] == pytest.approx(_gc(c1[:40_000] + c1[60_000:]), abs=1e-6)
+    assert (off.whole_mean, off.whole_std) == (off.mean, off.std)
+
+
+def test_reference_gc_without_satellites(tmp_path, monkeypatch):
+    from dnadis.cli import _ref_gc_without_satellites
+
+    rng = random.Random(11)
+    unit = _random_seq(180, rng)
+    seqs = {
+        "chr1": _random_seq(30_000, rng) + _array(unit, 120, 0.02, rng)[:20_000],
+        "chr2": _random_seq(40_000, rng),
+        "chr3": _random_seq(10_000, rng) + _array(unit, 170, 0.02, rng)[:30_000],  # 75%
+    }
+    ref = tmp_path / "ref.fa"
+    ref.write_text("".join(f">{n}\n{s}\n" for n, s in seqs.items()))
+    whole = {n: _gc(s) for n, s in seqs.items()}
+    prefix = tmp_path / "reference"
+    out = _ref_gc_without_satellites(ref, whole, prefix)
+    assert out["chr1"] == pytest.approx(_gc(seqs["chr1"][:30_000]), abs=1e-6)
+    assert out["chr2"] == whole["chr2"]
+    assert out["chr3"] == whole["chr3"]  # over half arrays: whole sequence
+    assert (tmp_path / "reference.ref_gc_ex_satellites.json").exists()
+
+    def _fail(*a, **k):
+        raise AssertionError("cache not used")
+
+    monkeypatch.setattr(satellites, "satellite_spans", _fail)
+    assert _ref_gc_without_satellites(ref, whole, prefix) == pytest.approx(out)

@@ -1699,6 +1699,9 @@ def classify_all_contigs(
     ref_gc_std: Optional[float] = None,
     asm_gc_mean: Optional[float] = None,
     asm_gc_std: Optional[float] = None,
+    gc_satellite_masked: Optional[Set[str]] = None,
+    asm_gc_mean_whole: Optional[float] = None,
+    asm_gc_std_whole: Optional[float] = None,
     organelle_hits: Optional[Dict[str, OrganelleHit]] = None,
     rdna_hits: Optional[Dict[str, RdnaHit]] = None,
     chrom_debris_hits: Optional[Dict[str, DebrisHit]] = None,
@@ -1753,8 +1756,10 @@ def classify_all_contigs(
     - GC deviation baselines:
       - chrom_assigned, chrom_fragment: compared to reference nuclear GC
       - other categories: compared to assembly chromosome GC
-      - both leave the contig's rDNA array spans out (query_gc_ex_rdna),
-        except for rDNA contigs, which keep whole-contig GC
+      - both leave the contig's rDNA (and satellite) array spans out
+        (query_gc_ex_rdna), except for rDNA contigs, which keep whole-contig
+        GC; a contig whose satellites stay in is compared with the assembly
+        baseline that keeps them too (asm_gc_mean_whole)
     - Coverage: Alignment coverage fraction (0.0-1.0)
     - Identity: Alignment identity (0.0-1.0)
 
@@ -1785,6 +1790,11 @@ def classify_all_contigs(
         ref_gc_std: Standard deviation of reference GC content
         asm_gc_mean: Mean GC content of assembly chromosome contigs
         asm_gc_std: Standard deviation of assembly chromosome GC content
+        gc_satellite_masked: Contigs whose deviation GC leaves satellite
+            arrays out (None: satellites not masked); they are compared with
+            asm_gc_mean/asm_gc_std, every other contig with
+            asm_gc_mean_whole/asm_gc_std_whole (the chromosome baseline with
+            satellites kept), when given
         organelle_hits: Dict of contig -> OrganelleHit with detection details
         rdna_hits: Dict of contig -> RdnaHit with detection details
         chrom_debris_hits: Dict of contig -> DebrisHit from chromosome debris detection
@@ -1819,7 +1829,12 @@ def classify_all_contigs(
     # Deviation vs ASSEMBLY chromosomes (for non-chrom classifications).
     # This is more appropriate for divergent genomes where the assembly may
     # have different GC than the reference
+    # Each contig against the baseline masked like it: satellites left out
+    # (gc_satellite_masked) or kept.
     def _gc_deviation_vs_asm(contig: str) -> Optional[float]:
+        if (gc_satellite_masked is not None and contig not in gc_satellite_masked
+                and asm_gc_std_whole is not None):
+            return gc_deviation(_gc_for_deviation(contig), asm_gc_mean_whole, asm_gc_std_whole)
         return gc_deviation(_gc_for_deviation(contig), asm_gc_mean, asm_gc_std)
 
     # Helper to get contig GC content
@@ -2062,7 +2077,9 @@ def classify_all_contigs(
         if contig not in classified_contigs:
             # Assembly chromosome GC baseline, with whole-contig GC: leaving
             # the arrays out of an rDNA contig would leave only its flank.
-            gc_dev = gc_deviation(_get_gc(contig), asm_gc_mean, asm_gc_std)
+            gc_dev = (gc_deviation(_get_gc(contig), asm_gc_mean_whole, asm_gc_std_whole)
+                      if gc_satellite_masked is not None and asm_gc_std_whole is not None
+                      else gc_deviation(_get_gc(contig), asm_gc_mean, asm_gc_std))
             hit = rdna_hits.get(contig) if rdna_hits else None
             # High confidence if coverage >= 80% and identity >= 95%
             # Medium confidence if coverage >= 50% (our threshold)

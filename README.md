@@ -573,7 +573,7 @@ The output is `<assembly>.misjoins.tsv` in each assembly's folder (columns in `d
 | `*.cobionts.tsv` | Detailed cobiont summary with taxonomic lineage (if cobionts detected) |
 | `*.rdna_annotations.tsv` | rRNA sub-feature annotations in TSV format (produced by default; skip with `--skip-rdna-consensus`) |
 | `*.rdna_arrays.tsv` | rDNA array locations per contig (produced when arrays are detected; skip with `--skip-rdna-consensus`) |
-| `*.satellites.bed` | Satellite arrays left out of the GC behind `gc_deviation`, on contigs with a reference assignment or of chromosome length; 0-based half-open, with a `.json` cache record (not written with `--no-gc-satellite-mask`) |
+| `*.satellites.bed` | Satellite arrays left out of the GC behind `gc_deviation`, on contigs with a reference assignment or of chromosome length; 0-based half-open, with a `.json` cache record (removed by a run with `--no-gc-satellite-mask`) |
 
 ### GFF3 outputs
 
