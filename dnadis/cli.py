@@ -3504,7 +3504,8 @@ def _command_arguments(p: argparse.ArgumentParser, command: str) -> None:
     if command == "assess":
         from dnadis.misjoin.breaker import DEFAULT_MIN_CONFIDENCE
         from dnadis.misjoin.cli import (
-            add_identify_parameter_arguments, add_sister_source_arguments,
+            add_hic_input_arguments, add_identify_parameter_arguments,
+            add_sister_source_arguments,
         )
         g = p.add_argument_group(
             "Misjoin calls",
@@ -3528,6 +3529,7 @@ def _command_arguments(p: argparse.ArgumentParser, command: str) -> None:
                             "'high' breaks are confirmed by reads, 'medium' adds breaks "
                             "that rest on sister assemblies alone [%(default)s]")
         add_sister_source_arguments(g, prefix="misjoin-")
+        add_hic_input_arguments(p)
         add_identify_parameter_arguments(p, prefix="misjoin-", telomere_motif=False)
     else:
         p.add_argument("results_dir", type=_validate_input_dir, metavar="RESULTS",

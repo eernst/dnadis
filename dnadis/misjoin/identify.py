@@ -119,7 +119,9 @@ contig, the same join or its reciprocal product, is kept by its own reads
 
 At a scaffold gap (flag ``scaffold_gap``) a ``break`` becomes ``review``
 unless ``break_scaffold_gaps``: the scaffolder made that join, and reads do
-not test it, so with ``break_scaffold_gaps`` it is ``medium`` at most.
+not test it, so with ``break_scaffold_gaps`` it is ``medium`` at most.  When
+Hi-C contradicts it too, ``apply_hic()`` breaks it at ``high`` with or
+without ``break_scaffold_gaps``; ``keep_scaffold_gaps`` keeps every gap.
 
 A ``break`` that reads did not confirm rests on sister assemblies alone,
 which cannot tell a misjoin from a structural variant only this assembly
@@ -144,6 +146,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from dnadis.detection.telomere import DEFAULT_TELOMERE_MOTIF, telomere_arrays
+from dnadis.misjoin import hic as mh
 from dnadis.misjoin import reads as rd
 from dnadis.misjoin import sisters as sis
 from dnadis.misjoin.junctions import (
@@ -179,7 +182,9 @@ COLUMNS = [
     "different_copy_sisters", "same_copy_sisters",
     "reads_split", "reads_split_pos", "reads_split_through", "reads_spanning",
     "reads_spanning_any_mapq", "expected_spanning", "p_no_spanning",
-    "partner_junction", "read_partner", "flags", "evidence",
+    "partner_junction", "read_partner",
+    *mh.misjoin_columns(mh.HicSettings().evidence.windows),
+    "flags", "evidence",
 ]
 
 
@@ -208,6 +213,7 @@ class IdentifyParams:
     read_partner_max_ref_dist: int = 200_000
     # precaution (see apply_read_power)
     break_scaffold_gaps: bool = False
+    keep_scaffold_gaps: bool = False
     low_mapq_hold: int = 3
     min_expected_reads: float = 3.0
     absence_max_p: float = 0.05
@@ -218,10 +224,13 @@ class IdentifyParams:
     power_anchor_bp: int = 5_000
     sisters: sis.SisterParams = field(default_factory=sis.SisterParams)
     reads: rd.ReadParams = field(default_factory=rd.ReadParams)
+    hic: mh.HicSettings = field(default_factory=mh.HicSettings)
 
 
 def check_params(p: IdentifyParams) -> None:
     """Raise ValueError for settings that cannot give sound calls."""
+    if p.break_scaffold_gaps and p.keep_scaffold_gaps:
+        raise ValueError("--break-scaffold-gaps and --keep-scaffold-gaps exclude each other")
     if p.power_windows < p.power_min_windows:
         raise ValueError(f"--power-windows ({p.power_windows}) must be at least "
                          f"{p.power_min_windows}, the control windows a read test needs")
@@ -272,6 +281,8 @@ class JunctionCall:
     any_mapq_reads: List[rd.ReadEvidence] = field(default_factory=list)
     copy_placement: Dict[str, str] = field(default_factory=dict)   # sister -> same | different
     power: List[Optional[rd.ReadPower]] = field(default_factory=list)   # per break
+    hic: List = field(default_factory=list)       # per break: hic.evidence.PointEvidence
+    agp_edit: str = ""                             # curator_join | curator_break
 
 
 # ---------------------------------------------------------------------------
@@ -838,13 +849,42 @@ def borrow_partner_reads(
 _READ_CONFIRMED = ("reads_split", "reads_one_edge")
 
 
+def _needs_power(jc: JunctionCall, hic_on: bool) -> bool:
+    """Read power is measured at a sisters' ``break`` that reads did not
+    confirm, and, with Hi-C, at a ``misjoin`` held for ``review`` that a
+    Hi-C contradiction would break (``hic.HIC_LIFTS``), so that the
+    low-MAPQ hold applies to it too.  Not at a scaffold gap: reads do not
+    cross N."""
+    if "scaffold_gap" in jc.flags or any(f in jc.flags for f in _READ_CONFIRMED):
+        return False
+    if jc.action == "break":
+        return True
+    return (hic_on and jc.action == "review" and jc.call in ("misjoin", "repeat_misjoin")
+            and any(f in jc.flags for f in mh.HIC_LIFTS))
+
+
+def mark_low_mapq_span(jc: JunctionCall, p: IdentifyParams) -> None:
+    """Flag ``reads_span_low_mapq`` when ``low_mapq_hold`` or more reads at
+    MAPQ >= 1 cross every break (*jc.power*).  Set before ``apply_hic()``,
+    which then does not lift the call to ``break``, and taken by
+    ``apply_read_power()``, which sends a ``break`` to ``review``, Hi-C
+    contradiction or not."""
+    powers = jc.power
+    if (powers and len(powers) == len(jc.breaks) and all(w is not None for w in powers)
+            and all(w.crossing_low >= p.low_mapq_hold for w in powers)
+            and "reads_span_low_mapq" not in jc.flags):
+        jc.flags.append("reads_span_low_mapq")
+
+
 def apply_read_power(jc: JunctionCall, read_evidence: bool, p: IdentifyParams) -> None:
     """Final confidence of a ``break`` that reads did not decide.
 
     A break confirmed by split reads (``reads_split``, ``reads_one_edge``)
-    keeps its confidence.  A break at a scaffold gap (only with
-    ``break_scaffold_gaps``) is not tested by reads, so it is ``medium`` at
-    most, its ``scaffold_gap`` flag saying why.  Every other break rests on
+    keeps its confidence, and so does one that Hi-C contradicts, unless
+    reads at low MAPQ span it (``reads_span_low_mapq``, below).  A break at
+    a scaffold gap on sisters alone (only with ``break_scaffold_gaps``) is
+    not tested by reads, so it is ``medium`` at most, its ``scaffold_gap``
+    flag saying why.  Every other break rests on
     sister assemblies alone, which cannot tell a misjoin from a structural
     variant private to this assembly, so it is ``medium`` at most, with a
     flag saying what the reads showed (*jc.power*, one ``ReadPower`` per
@@ -870,6 +910,14 @@ def apply_read_power(jc: JunctionCall, read_evidence: bool, p: IdentifyParams) -
     """
     if jc.action != "break" or any(f in jc.flags for f in _READ_CONFIRMED):
         return
+    mark_low_mapq_span(jc, p)
+    if "reads_span_low_mapq" in jc.flags:
+        # the joined sequence is in the reads, placed at low MAPQ: held even
+        # when Hi-C contradicts the join (Hi-C at low MAPQ is just as blind)
+        jc.action, jc.confidence = "review", "low"
+        return
+    if mh.HIC_CONFIRMED in jc.flags:
+        return
     cap = {"high": "medium"}
     if "scaffold_gap" in jc.flags:
         jc.confidence = cap.get(jc.confidence, jc.confidence)
@@ -882,10 +930,6 @@ def apply_read_power(jc: JunctionCall, read_evidence: bool, p: IdentifyParams) -
     if not powers or len(powers) != len(jc.breaks) or any(w is None for w in powers):
         jc.confidence = cap.get(jc.confidence, jc.confidence)
         jc.flags.append("reads_uninformative")
-        return
-    if all(w.crossing_low >= p.low_mapq_hold for w in powers):
-        jc.action, jc.confidence = "review", "low"
-        jc.flags.append("reads_span_low_mapq")
         return
     if any(w.expected < p.min_expected_reads or len(w.controls) < p.power_min_windows
            or not w.anchors_unique(p.anchor_min_ratio) for w in powers):
@@ -1014,6 +1058,11 @@ def _evidence_text(jc: JunctionCall) -> str:
         what = "the same join" if kind == "same" else "the reciprocal product"
         parts.append(f"reads at any MAPQ, secondary alignments included: {any_mapq}; {what} at {pid} (junction positions within "
                      f"{d:,} bp on the reference) is kept by {span} uniquely placed spanning reads")
+    hic = mh.evidence_text(jc)
+    if hic:
+        parts.append(hic)
+    if jc.agp_edit:
+        parts.append(jc.agp_edit.replace("_", " ") + " in the AGP")
     return "; ".join(parts)
 
 
@@ -1093,6 +1142,7 @@ def call_rows(jc: JunctionCall) -> List[Dict[str, str]]:
             "p_no_spanning": f"{pw.p_none:.3g}" if pw else None,
             "partner_junction": jc.partner,
             "read_partner": jc.read_partner[0] if jc.read_partner else None,
+            **mh.misjoin_values(jc, i, mh.HicSettings().evidence.windows),
             "flags": ",".join(jc.flags),
             "evidence": _evidence_text(jc),
         }
@@ -1167,6 +1217,7 @@ class IdentifyInputs:
     bams: Dict[str, Path] = field(default_factory=dict)
     cram_reference: Optional[Path] = None
     derived: Dict[str, Set[str]] = field(default_factory=dict)   # assembly -> assemblies sharing its contigs
+    hic: Dict[str, mh.HicInputs] = field(default_factory=dict)   # assembly -> Hi-C BAM and AGPs
 
 
 def discover_read_alignments(
@@ -1556,6 +1607,7 @@ def identify(
     contigs: Optional[Dict[str, Set[str]]] = None,
     executor=None,
     cluster_config=None,
+    out_dirs: Optional[Dict[str, Path]] = None,
 ) -> Dict[str, List[JunctionCall]]:
     """Call every junction of every target assembly.
 
@@ -1566,6 +1618,12 @@ def identify(
     are judged from a contig's neighbouring junctions, and a partner's
     shared segment can set two breaks.  *executor*/*cluster_config* submit
     the sister alignments as SLURM jobs (see ``_run_alignments``).
+
+    With Hi-C or AGP inputs (*inputs.hic*), the AGP joins count as scaffold
+    gaps, junctions at curator joins are kept, and Hi-C verdicts apply
+    (``hic.py``); ``<name>.hic_joins.tsv``, ``<name>.hic_ends.tsv`` and
+    ``<name>.agp_edits.tsv`` go to *out_dirs* (default: each assembly's
+    folder).
     """
     check_params(params)
     junctions: Dict[str, List[Junction]] = {}
@@ -1676,6 +1734,17 @@ def identify(
                                             by_name, seqs, work_dir, params))
 
     gaps = {name: read_gaps(inputs.targets[name].path("gaps.bed")) for name in junctions}
+    gaps_bed = {name: {c: list(g) for c, g in gs.items()} for name, gs in gaps.items()}
+    hic: Dict[str, mh.AssemblyHic] = {}
+    for name in junctions:
+        hi = inputs.hic.get(name)
+        if hi is None or (hi.bam is None and hi.agp is None):
+            continue
+        out_dir = (out_dirs or {}).get(name, inputs.targets[name].directory)
+        hic[name] = mh.prepare(name, inputs.targets[name].directory, hi, params.hic, threads,
+                               executor, cluster_config, out_dir=out_dir, work_dir=work_dir)
+        for c, gs in hic[name].join_gaps().items():
+            gaps[name].setdefault(c, []).extend(gs)
     read_params = junction_read_params(params)
     out: Dict[str, List[JunctionCall]] = {}
     for name, js in junctions.items():
@@ -1723,16 +1792,32 @@ def identify(
                         bam, jc, repeats.get((name, jc.junction.junction_id), []),
                         any_mapq, name, tiled) or [],
                     read_params, params.repeat_min_copies)
+            hic_on = name in hic and hic[name].evidence is not None
             for jc in calls:
-                if (jc.action == "break" and "scaffold_gap" not in jc.flags
-                        and not any(f in jc.flags for f in _READ_CONFIRMED)):
+                if _needs_power(jc, hic_on):
                     jc.power = break_power(
                         bam, jc, seqs.get((name, jc.junction.contig)),
                         gaps[name].get(jc.junction.contig, []),
                         _other_intervals(jc, calls), params, name)
+            for jc in calls:
+                mark_low_mapq_span(jc, params)
             _warn_low_mapq(name, calls, haplotypes=_haplotypes_in_one_alignment(bam))
             bam.close()
+        ah = hic.get(name)
+        if ah is not None and ah.evidence is not None:
+            rows = mh.test_points(calls, ah, gaps_bed[name], params.repeat_edge_tol)
+            for jc in calls:
+                mh.apply_hic(jc, params.keep_scaffold_gaps)
+            out_dir = (out_dirs or {}).get(name, inputs.targets[name].directory)
+            mh.write_joins_tsv(name, rows, ah, out_dir / f"{name}.hic_joins.tsv")
+            mh.write_ends_tsv(name, ah, out_dir / f"{name}.hic_ends.tsv")
+            n = {v: sum(r.evidence is not None and r.evidence.verdict == v for r in rows)
+                 for v in ("supports", "contradicts", "uninformative")}
+            logger.info(f"{name}: Hi-C at {len(rows)} input joins: {n['supports']} supported, "
+                        f"{n['contradicts']} contradicted, {n['uninformative']} uninformative")
         for jc in calls:
             apply_read_power(jc, with_reads, params)
+            mh.apply_curator(jc, ah, params.repeat_edge_tol)
+            mh.mark_curator_breaks(jc, ah, params.repeat_edge_tol)
         out[name] = calls
     return out

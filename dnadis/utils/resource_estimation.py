@@ -490,3 +490,24 @@ def estimate_depth_resources(
         job_name="depth",
     )
     return clamp_resources(spec, config)
+
+
+def estimate_hic_index_resources(
+    bam_path: Path,
+    genome_bp: int,
+    config: ClusterConfig,
+) -> ResourceSpec:
+    """Estimate resources for one pass over a name-sorted Hi-C BAM into the
+    contact index (``hic/contacts.py``): about 1 h per 25 GB of BAM (pysam,
+    ~0.7 M records/s), memory for the fine cis arrays (two int32 classes of
+    genome / 5 kb x 201 diagonals, plus a bincount of the same size)."""
+    try:
+        bam_gb = Path(bam_path).stat().st_size / 1e9
+    except OSError:
+        bam_gb = 10.0
+    time_min = int(math.ceil(max(30.0, bam_gb * 2.4) * _TIME_SAFETY_FACTOR))
+    cells = genome_bp / 5_000 * 201
+    mem_gb = max(8.0, cells * 4 * 5 / 1e9 + 4.0)
+    spec = ResourceSpec(cores=min(4, config.max_threads), memory_gb=mem_gb,
+                        time_minutes=time_min, job_name="hic_index")
+    return clamp_resources(spec, config)

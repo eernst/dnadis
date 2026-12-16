@@ -2749,6 +2749,48 @@ def test_apply_read_power_leaves_read_confirmed_breaks():
     assert not any(f in jc.flags for f in ("reads_uninformative", "reads_inconclusive"))
 
 
+def _contradicting_hic(jc):
+    from dnadis.hic import evidence as he
+    jc.hic = [he.PointEvidence(he.Point(jc.junction.contig, b.pos, 1, 1), [],
+                               verdict="contradicts") for b in jc.breaks]
+
+
+def test_low_mapq_hold_survives_hic_contradiction():
+    # reads at MAPQ >= 1 cross the join: Hi-C, blind at low MAPQ too, does not
+    # override the hold
+    from dnadis.misjoin import hic as mh
+    jc = _sister_break()
+    jc.power = [_power(crossing_low=3, crossing_any=3)]
+    _contradicting_hic(jc)
+    idf.mark_low_mapq_span(jc, idf.IdentifyParams())
+    mh.apply_hic(jc)
+    idf.apply_read_power(jc, True, idf.IdentifyParams())
+    assert (jc.action, jc.confidence) == ("review", "low")
+    assert {"hic_contradicts", "reads_span_low_mapq"} <= set(jc.flags)
+
+
+def test_low_mapq_span_blocks_hic_lift_of_a_held_misjoin():
+    from dnadis.misjoin import hic as mh
+    jc = _sister_break()
+    jc.action, jc.confidence = "review", "low"
+    jc.flags.append("sparse_sides")
+    assert idf._needs_power(jc, hic_on=True) and not idf._needs_power(jc, hic_on=False)
+    jc.power = [_power(crossing_low=4, crossing_any=4)]
+    _contradicting_hic(jc)
+    idf.mark_low_mapq_span(jc, idf.IdentifyParams())
+    mh.apply_hic(jc)
+    assert jc.action == "review"
+    # without low-MAPQ reads the lift happens
+    jc2 = _sister_break()
+    jc2.action, jc2.confidence = "review", "low"
+    jc2.flags.append("sparse_sides")
+    jc2.power = [_power()]
+    _contradicting_hic(jc2)
+    idf.mark_low_mapq_span(jc2, idf.IdentifyParams())
+    mh.apply_hic(jc2)
+    assert (jc2.action, jc2.confidence) == ("break", "high")
+
+
 def test_read_power_columns_in_rows():
     jc = _sister_break()
     jc.power = [_power()]

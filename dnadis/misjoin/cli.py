@@ -19,6 +19,10 @@ def _name_path_pairs(values: Optional[List[str]], what: str) -> Dict[str, Path]:
         if "=" not in v:
             raise SystemExit(f"--{what} expects NAME=PATH, got {v!r}")
         name, path = v.split("=", 1)
+        if name in out and out[name] != Path(path):
+            # one BAM or AGP per assembly: merge Hi-C BAMs before the run
+            raise SystemExit(f"--{what} gives {name} twice ({out[name]}, {path}); give one "
+                             f"file per assembly")
         out[name] = Path(path)
     return out
 
@@ -88,8 +92,60 @@ def _identify_parser(sub) -> None:
     p.add_argument("--jobs", type=int, default=1,
                    help="sister alignments run at once (threads are shared among them)")
 
+    add_hic_input_arguments(p)
     add_identify_parameter_arguments(p)
     p.add_argument("-v", "--verbose", action="store_true")
+
+
+HIC_INPUT_DESTS = ("hic", "hic_agp", "assembly_agp", "assembly_agp_baseline")
+
+
+def add_hic_input_arguments(p) -> None:
+    """``--hic``, ``--hic-agp``, ``--assembly-agp`` and
+    ``--assembly-agp-baseline`` (NAME=PATH, repeatable), in ``misjoin
+    identify`` and ``dnadis assess``."""
+    g = p.add_argument_group(
+        "Hi-C and AGP evidence",
+        "A Hi-C BAM (bwa mem -5SP, duplicates marked, sorted or grouped by read name) "
+        "tests every junction and every join of the assembly AGP; the assembly AGP "
+        "gives the joins its scaffolder made (tested like scaffold gaps), and against "
+        "a baseline AGP the curator's own joins (never broken) and breaks.")
+    g.add_argument("--hic", action="append", default=[], metavar="NAME=BAM",
+                   help="Hi-C read pairs of assembly NAME, aligned to its input sequences "
+                        "or to the components of --hic-agp / --assembly-agp")
+    g.add_argument("--hic-agp", action="append", default=[], metavar="NAME=AGP",
+                   help="AGP from the sequences the Hi-C BAM is aligned to (e.g. contigs) "
+                        "to NAME's input sequences, when --assembly-agp does not reach them")
+    g.add_argument("--assembly-agp", action="append", default=[], metavar="NAME=AGP",
+                   help="AGP of NAME's input sequences (e.g. scaffolds_final.agp of YaHS, "
+                        "or the AGP of a curated assembly); its joins are tested and may "
+                        "be broken like scaffold gaps")
+    g.add_argument("--assembly-agp-baseline", action="append", default=[], metavar="NAME=AGP",
+                   help="AGP of the scaffolds before curation; joins of --assembly-agp "
+                        "not in it are curator joins (kept), and its joins not in "
+                        "--assembly-agp curator breaks (reported)")
+
+
+def hic_inputs_from_args(args, names) -> Dict[str, "mh.HicInputs"]:
+    """Per assembly, the Hi-C BAM and AGPs given; exits on a name not among
+    *names* or a file that does not exist."""
+    from dnadis.misjoin import hic as mh
+
+    out: Dict[str, mh.HicInputs] = {}
+    for dest, field_ in zip(HIC_INPUT_DESTS, ("bam", "hic_agp", "agp", "baseline")):
+        flag = "--" + dest.replace("_", "-")
+        for name, path in _name_path_pairs(getattr(args, dest, None), flag[2:]).items():
+            if name not in names:
+                raise SystemExit(f"[error] {flag} {name}=...: no assembly {name} "
+                                 f"(assemblies: {', '.join(sorted(names))})")
+            if not path.exists():
+                raise SystemExit(f"[error] {flag} {name}={path}: no such file")
+            setattr(out.setdefault(name, mh.HicInputs()), field_, path)
+    for name, h in out.items():
+        if h.bam is None and h.agp is None:
+            raise SystemExit(f"[error] {name}: --hic-agp / --assembly-agp-baseline need "
+                             "--hic or --assembly-agp")
+    return out
 
 
 def add_sister_source_arguments(p, prefix: str = "") -> None:
@@ -218,10 +274,14 @@ def add_identify_parameter_arguments(p, prefix: str = "", telomere_motif: bool =
         "with a flag saying what the reads showed; it becomes high only when no read "
         "crosses the join where crossing reads would be expected.")
     g.add_argument(o("break-scaffold-gaps"), dest=k("break_scaffold_gaps"), action="store_true",
-                   help="call breaks at scaffold gaps (joins the scaffolder made), medium "
-                        "confidence at most since reads do not test them (misjoin break "
-                        "applies them with --min-confidence medium); by default they are "
-                        "reviewed, not broken")
+                   help="call breaks at scaffold gaps (joins the scaffolder made) on sister "
+                        "evidence alone, medium confidence at most since reads do not test "
+                        "them (misjoin break applies them with --min-confidence medium); by "
+                        "default such a gap is reviewed, and broken (high) only when Hi-C "
+                        "contradicts it too and it is not a curator join (--assembly-agp-baseline)")
+    g.add_argument(o("keep-scaffold-gaps"), dest=k("keep_scaffold_gaps"), action="store_true",
+                   help="never break at a scaffold gap, even when sisters and Hi-C both "
+                        "contradict it (those are reviewed, flag hic_contradicts)")
     g.add_argument(o("low-mapq-hold"), dest=k("low_mapq_hold"), type=int, default=d.low_mapq_hold,
                    help="reads at MAPQ >= 1 crossing a break that rests on sisters alone "
                         "that send it to review")
@@ -239,6 +299,25 @@ def add_identify_parameter_arguments(p, prefix: str = "", telomere_motif: bool =
                    help="control windows per break for the expected crossing reads")
     g.add_argument(o("power-reach"), dest=k("power_reach"), type=int, default=d.power_reach,
                    help="distance from the break within which control windows are placed")
+    h = d.hic
+    g = p.add_argument_group(t("Hi-C evidence"))
+    g.add_argument(o("hic-min-mapq"), dest=k("hic_min_mapq"), type=int, default=h.index.min_mapq,
+                   help="both mates at this MAPQ or higher make a uniquely placed pair "
+                        "(pairs below are counted apart, so that sequence placed at low "
+                        "MAPQ reads as uninformative)")
+    g.add_argument(o("hic-min-expected"), dest=k("hic_min_expected"), type=float,
+                   default=h.evidence.min_expected,
+                   help="the 5th percentile of crossing pairs at control points a window "
+                        "needs to test a join")
+    g.add_argument(o("hic-support-ratio"), dest=k("hic_support_ratio"), type=float,
+                   default=h.evidence.support_ratio,
+                   help="crossing pairs, relative to the controls' median, that support a join")
+    g.add_argument(o("hic-contradict-ratio"), dest=k("hic_contradict_ratio"), type=float,
+                   default=h.evidence.contradict_ratio,
+                   help="crossing pairs, relative to the controls' median (and below their "
+                        "5th percentile), that contradict a join")
+    g.add_argument(o("agp-snap-bp"), dest=k("agp_snap_bp"), type=int, default=h.agp_snap_bp,
+                   help="an end of a curator edit this close to a baseline join is that join")
 
 
 def _break_parser(sub) -> None:
@@ -327,7 +406,8 @@ def identify_params_from_args(args, telomere_motif: str, prefix: str = "") -> id
         min_side_density=a("min_side_density"), ref_span_gate=a("ref_span_gate"),
         read_partners=a("read_partners"),
         read_partner_max_ref_dist=a("read_partner_max_ref_dist"),
-        break_scaffold_gaps=a("break_scaffold_gaps"), low_mapq_hold=a("low_mapq_hold"),
+        break_scaffold_gaps=a("break_scaffold_gaps"),
+        keep_scaffold_gaps=a("keep_scaffold_gaps"), low_mapq_hold=a("low_mapq_hold"),
         min_expected_reads=a("min_expected_reads"), absence_max_p=a("absence_max_p"),
         anchor_min_ratio=a("anchor_min_ratio"), power_windows=a("power_windows"),
         power_reach=a("power_reach"),
@@ -344,6 +424,11 @@ def identify_params_from_args(args, telomere_motif: str, prefix: str = "") -> id
     params.reads.min_spanning = a("min_spanning")
     params.reads.min_split_share = a("min_split_share")
     params.reads.rejoin_max_gap = a("rejoin_max_gap")
+    params.hic.index.min_mapq = a("hic_min_mapq")
+    params.hic.evidence.min_expected = a("hic_min_expected")
+    params.hic.evidence.support_ratio = a("hic_support_ratio")
+    params.hic.evidence.contradict_ratio = a("hic_contradict_ratio")
+    params.hic.agp_snap_bp = a("agp_snap_bp")
     try:
         idf.check_params(params)
     except ValueError as e:
@@ -382,14 +467,15 @@ def run_identify(args) -> int:
     inputs = idf.IdentifyInputs(
         targets=targets, sisters=sisters, fastas=fastas,
         bams=bams, cram_reference=args.cram_reference,
-        derived=derived,
+        derived=derived, hic=hic_inputs_from_args(args, set(targets)),
     )
     params = identify_params_from_args(
         args, _telomere_motif(args.telomere_motif, args.results_dir))
 
     work = args.work_dir or (args.results_dir / "misjoin_work")
     calls = idf.identify(inputs, work, params, threads=args.threads, jobs=args.jobs,
-                         use_sisters=not args.no_sisters)
+                         use_sisters=not args.no_sisters,
+                         out_dirs={n: args.out_dir for n in targets} if args.out_dir else None)
     for name, jcs in calls.items():
         rows = [row for jc in jcs for row in idf.call_rows(jc)]
         out_dir = args.out_dir or targets[name].directory

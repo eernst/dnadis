@@ -27,6 +27,18 @@ PATH_DESTS = frozenset({
     "compleasm_path", "miniprot", "sister_results", "misjoin_sister_results",
 })
 GUESSED_PATH_DESTS = frozenset({"rdna_ref", "miniprot", "compleasm_path"})
+# Options whose values are NAME=PATH items.
+NAME_PATH_DESTS = frozenset({"hic", "hic_agp", "assembly_agp", "assembly_agp_baseline"})
+
+
+def absolute_name_path_value(value: Any) -> Any:
+    """NAME=PATH items (a list, or one) with the PATH made absolute."""
+    if isinstance(value, (list, tuple)):
+        return [absolute_name_path_value(v) for v in value]
+    if isinstance(value, str) and "=" in value:
+        name, path = value.split("=", 1)
+        return f"{name}={absolute_path_value(path)}"
+    return value
 
 
 def absolute_path_value(value: Any, guess: bool = False) -> Any:
@@ -65,6 +77,8 @@ def recorded_settings(args) -> Dict[str, Any]:
     for dest, value in sorted(vars(args).items()):
         if dest in PATH_DESTS:
             value = absolute_path_value(value, guess=dest in GUESSED_PATH_DESTS)
+        elif dest in NAME_PATH_DESTS:
+            value = absolute_name_path_value(value)
         out[dest] = _jsonable(value)
     return out
 

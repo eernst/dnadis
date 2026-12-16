@@ -1,0 +1,265 @@
+# Hi-C and AGP evidence (design note)
+
+Status: proposal, before implementation. Phases 1–2 first; phase 3 (scaffold) may follow as a
+second round.
+
+## Why
+
+Hybrid and triploid assemblies are scaffolded per subgenome set with YaHS and curated in
+PretextView. Their Hi-C is weak: a poor library, and pairs at MAPQ 0 wherever homeologous or
+haplotype copies are near-identical (98.6% between the two haplotypes of one subgenome in a test
+assembly). YaHS leaves chromosomes in pieces and
+makes some joins that no Hi-C supports. dnadis already calls misjoins from sister assemblies and
+long reads, and scaffolds by the reference. This adds Hi-C as a third, independent line of
+evidence, read from standard files only: a pre-aligned Hi-C BAM and AGP files. There is no sidecar
+format and no dependency on any workflow.
+
+## Inputs
+
+All options take `NAME=PATH` (repeatable, one per assembly) and are recorded in `dnadis_run.json`
+(new entries in `run_record.PATH_DESTS`, made absolute per value).
+
+| Option | Meaning |
+|---|---|
+| `--hic NAME=BAM` | Hi-C pairs aligned to the assembly's contigs: bwa-mem `-5SP`, samblaster-marked, query-name sorted (what YaHS reads). No index needed. |
+| `--hic-agp NAME=AGP` | Maps the BAM's reference names (contigs) to the input FASTA's sequences (scaffolds). Without it, the BAM's references must be the input sequences, unless `--assembly-agp` (below) already does that. |
+| `--assembly-agp NAME=AGP` | AGP of the input FASTA: explicit components and gaps (today gaps come only from N runs). |
+| `--assembly-agp-baseline NAME=AGP` | An earlier AGP of the same sequence, for example YaHS's output when the input is a PretextView curation (`pretext-to-asm`). Adjacencies new in the input are curator joins; baseline adjacencies absent from the input are curator breaks. |
+
+**Naming.** The task proposed `--agp` and `--agp-baseline`. `dnadis scaffold --agp NAME=PATH`
+already exists with another meaning (the AGP of a `--fasta` FASTA to the input contigs, for the read
+lift), and one config file serves every command, so the dest `agp` would mean two things. Hence
+`--assembly-agp` and `--assembly-agp-baseline`. The same four options go on `misjoin identify`.
+
+**Composing AGPs.** AGPs chain when one's components are another's objects. `pretext-to-asm`
+writes an AGP whose components are pieces of the YaHS scaffolds, while the Hi-C BAM is aligned to
+the contigs that YaHS scaffolded. dnadis resolves every AGP down to *leaf* components (names that
+are not an object of another given AGP), so:
+
+* **lift for Hi-C:** BAM contig → (baseline) YaHS scaffold → (assembly AGP) curated sequence. Since
+  the composition is automatic, `--hic-agp` is needed only when no given AGP links the BAM's
+  references to the input. YaHS with no curation: `--assembly-agp` is `*_scaffolds_final.agp`,
+  whose components are the BAM's contigs.
+* **adjacency comparison:** both the input and baseline AGPs are expressed as oriented leaf
+  intervals, and an adjacency is the pair of oriented leaf ends on either side of a join.
+
+Checks: the AGP's objects and lengths must match the input FASTA (else an error at startup), and
+each BAM reference must be a leaf component of the composed AGP with a matching length.
+
+### Curator edits
+
+* **Curator join:** an input adjacency whose leaf-end pair is not a baseline adjacency (within
+  `--agp-snap-bp` on each leaf coordinate).
+* **Curator break:** a baseline adjacency missing from the input, or a cut inside a baseline
+  component. PretextView cuts at map resolution, and `pretext-to-asm` moves a cut to a nearby
+  gap where it can. A cut that stays inside a component is an interval of ± `--agp-snap-bp`
+  (default 50 kb, about the pixel size of a 32k map for a 0.4–1.6 Gb assembly). It is snapped to
+  a baseline component boundary or gap inside that interval if one exists; otherwise it is
+  recorded as a cut inside a contig at the given position.
+
+Curator edits are written to `<name>/<name>.agp_edits.tsv` (kind, sequence, position or
+interval, leaf ends, snapped to) and carry top confidence everywhere below.
+
+## Phase 1: contact index
+
+`dnadis/hic/contacts.py` (new package `dnadis/hic/`: `agp.py`, `contacts.py`, `evidence.py`).
+
+**Streaming.** One pass over the BAM with pysam (`threads=` for BGZF). Records with the same name
+next to each other are one pair; from each, the primary R1 and R2 are taken (secondary and
+supplementary skipped). A pair is dropped when either mate is unmapped or marked duplicate
+(0x400). Each mate's position is its 5' end, lifted through the composed AGP to the input sequence
+(an interval lookup per contig; a mate in sequence the AGP leaves out is dropped). Pairs are
+classed `unique` (both mates MAPQ ≥ `--hic-min-mapq`, default 10) or `low` (the rest). The low
+class is kept so that a region whose pairs cannot be placed, such as homeologous or haplotype
+copies at ~99% identity, reads as **uninformative** rather than unsupported.
+
+**Index.** Kept in numpy arrays, accumulated in chunks of pairs:
+
+* `cis_fine[class]`: per input sequence, a `(n_bins, D+1)` int32 array of contacts between bins i
+  and i+d, d ≤ D. Bins are `--hic-bin` (5 kb) and D = 1 Mb / bin. This gives crossing counts for
+  any point and window up to 1 Mb by prefix sums along each diagonal.
+* `coarse[class]`: every pair, cis and trans, at 100 kb bins over one global bin axis, sparse
+  upper triangle (keys + counts, int64/int32). It holds trans contacts, long-range cis, and the
+  per-bin marginals used for normalization.
+
+Size: for a 400 Mb set, ~64 MB per fine class before compression and a few MB coarse; written as
+compressed `.npz`.
+
+**Cache.** `<work>/hic/<name>.<bam stem>.contacts.npz`, in the misjoin work folder (`misjoin_work/`
+of the results folder, or `--work-dir`), plus a `.json` record with the BAM path, size and mtime,
+the SHA-1 of every AGP used in the lift, the input sequences and lengths, `--hic-min-mapq`, the bin
+sizes and `HIC_INDEX_VERSION`. A matching record is reused; anything else rebuilds it. `cleanup`
+does not remove it (it removes only listed globs). Under `--cluster` the build is one job, submitted
+only when the cache is stale. Measured: 3–4 min and 1.5 GB for 7.5–10 GB BAMs (39–55 M
+pairs), at about 0.2 M pairs/s with pysam.
+
+## Phase 2: misjoin evidence
+
+**Points tested** on each target assembly:
+
+* every break of every junction (single breaks at `break_pos` over `[break_lo, break_hi]`;
+  segment edges at each edge);
+* every input join: every AGP component boundary (with or without a gap line), else every N run
+  from `gaps.bed`.
+
+**Windows.** For W in (100 kb, 1 Mb): the crossing count `n` is the number of unique cis pairs with
+one mate on each side of x and the two at most h apart, with h = min(W, distance from x to the
+nearest other tested point or sequence end). A junction's window is also clipped to its two side
+runs, since the window must test this join and not a neighboring one. A junction bounding a 70 kb
+insert of another chromosome shows why: its 100 kb ratio is 0.006 and its unclipped 1 Mb ratio 0.85. `n_low`
+counts low-class pairs the same way.
+
+**Expected.** Control points every `--hic-control-step` (20 kb) on the same sequence, at least h
+from its ends and from every tested point, are measured with the same h. They give `ctrl_median`,
+`ctrl_p05` and `n_ctrl`, as reads do with `expected_spanning`/`p_no_spanning`. With fewer than
+`--hic-min-controls` (10), controls are pooled from every sequence of the assembly at the same h,
+flagged `hic_genome_controls`.
+
+**Informativeness.** The unique-class marginal of each near flank, `[x−f, x)` and `[x, x+f)` with
+f = min(h, 100 kb) (crossing pairs come mostly from near the point), is compared with the median
+near-flank marginal at the controls. A flank below `--hic-anchor-min-ratio` (0.5) of it cannot test
+the join: flag `hic_low_mapq` when its all-class marginal is not low (pairs there but not placed
+uniquely), else `hic_low_coverage`. Controls are held to the same standard: those whose flanks fall
+below the threshold are dropped before the median and 5th percentile are taken. In the scaffold
+sets of two haplotypes 98.6% identical, where most pairs place at MAPQ < 10, unfiltered controls
+had a 5th percentile of 1–5 pairs at 100 kb, which left almost every join without power.
+
+**Low-MAPQ crossing.** A window that would contradict, but whose crossing pairs at any MAPQ reach
+`--hic-support-ratio` × the controls' any-MAPQ median, is flagged `hic_low_mapq` and left
+uninformative: the join may be present, with its pairs placed on the other copy. (A join in one
+such set: 0 unique crossing pairs at 1 Mb against a median of 241, but 1,261 at low MAPQ.)
+
+**Verdict per window**, with power when `ctrl_p05 ≥ --hic-min-expected` (20 pairs), the controls
+suffice and both flanks are informative:
+
+* `supports`: n ≥ `--hic-support-ratio` (0.3) × `ctrl_median`;
+* `contradicts`: n < `--hic-contradict-ratio` (0.1) × `ctrl_median` and n < `ctrl_p05`;
+* `weak` otherwise.
+
+The point's `hic_verdict` is `supports` if any powered window supports (a join with missing
+sequence between its sides is low at 100 kb but supported at 1 Mb). It is `contradicts` if every
+powered window contradicts. Otherwise it is `uninformative`, or `none` without Hi-C. Thresholds
+are calibrated on the validation sets before they are fixed; the defaults above are starting
+values.
+
+**Trans partners.** For each flank, the coarse bins within h, the strongest partner *end*: an end
+is the outer min(1 Mb, half the length) of another input sequence of at least 1 Mb (in one test assembly a 616 kb repeat-rich contig, with little unique coverage, was every flank's partner otherwise), or of the same sequence when
+farther than 1 Mb along it. The score is observed / expected. Expected is the product of the two
+ranges' factors, where a coarse bin's factor is its unique coverage × sqrt(2 × all unique trans
+pairs) / total unique coverage. Coverage, not the trans marginal, is the base: with trans marginals,
+the true partner end, which takes most of a flank's trans pairs, looked as expected as any other.
+The normalization keeps the largest chromosome from being every flank's partner, as raw counts make
+it in one test assembly. It also fixes end orientation where coverage is uneven: one scaffold's L end
+has 294 pairs with its partner's end against 128 for its R end, but per unit coverage the contacts
+rise steadily toward the R end (0.013 → 0.09–0.19 per covered pair), and the table ranks the R end
+first.
+
+**Rules** (`apply_hic()`, after reads and partner reads, before `apply_read_power()`; `Hi-C` means
+the junction's verdict at all its breaks):
+
+| Sisters / current call | Hi-C | Result |
+|---|---|---|
+| contradict (`break`) | contradicts | `break`; confidence `high`, flag `hic_contradicts`. This lifts the `medium` cap at scaffold gaps (with `--break-scaffold-gaps`) and the no-read cap. `apply_read_power()` treats it as confirmed, except that `reads_span_low_mapq` (reads at MAPQ ≥ 1 cross it) still sends it to `review`. |
+| contradict, held for `review` (`misjoin`/`repeat_misjoin` at a scaffold gap, or with `copy_unconfirmed`, `sparse_sides`, `piled_side`, `nested_runs`) | contradicts | `break`, `high`, unless reads show the joined sequence (at any MAPQ ≥ 1: read power is measured there before the Hi-C rules); at a scaffold gap not with `--keep-scaffold-gaps` |
+| contradict (`break`) | supports | `review` (`low`), flag `hic_supports`: a lineage structural variant. `keep` when reads also span it. Never `break`, even with a read split. |
+| any | uninformative / none | unchanged (flag `hic_uninformative` when Hi-C was given) |
+| `sister_supported` (`keep`) | contradicts | `review`, flag `hic_contradicts` (two lines of evidence disagree) |
+| review calls (`unresolved`, `reference_only`, `insertion`, ...) | contradicts | unchanged action; flag `hic_contradicts` (sisters are needed to break) |
+| inside a curator join | any | `keep`, `high`, flag `curator_join`; `curator_join_contradicted` and a warning when sisters contradict |
+
+Scaffold gaps (decided 2026-12-16): a gap junction that sisters contradict but that was held for
+`review` becomes a `high` `break` when Hi-C contradicts it too, by default, with or without
+`--break-scaffold-gaps`. `--keep-scaffold-gaps` opts out: no break at any scaffold gap, and such
+junctions stay `review`, flagged `hic_contradicts` (it cannot be combined with
+`--break-scaffold-gaps`). Curator joins are exempt: a manual join (from PretextView, say) that the
+`--assembly-agp-baseline` comparison finds stays `keep`, `high`, flagged `curator_join_contradicted`
+with a warning, even when sisters and Hi-C both contradict it (`apply_curator()` runs last). Without a Hi-C BAM, or where Hi-C is uninformative, nothing changes:
+`--break-scaffold-gaps` still breaks gaps on sister evidence alone at `medium` at most, and without
+it they are reviewed. Hi-C still never breaks a join by itself.
+
+**Outputs.**
+
+* `misjoins.tsv` gains, per break: `hic_verdict`, `hic_n_100kb`, `hic_n_low_100kb`,
+  `hic_expected_100kb` (control median), `hic_p05_100kb`, `hic_window_100kb` (h used), the same
+  four for 1 Mb, `hic_left_partner`, `hic_right_partner` (`seq:L|R:obs/exp`), and `agp_edit`
+  (`curator_join`/`curator_break`/empty). Columns stay empty without Hi-C or AGP.
+  `docs/output_formats.md` and the report readers are updated; a schema bump only if a template
+  reads them.
+* `<name>/<name>.hic_joins.tsv`: one row per tested point (every input join, and every junction
+  break), with the same metrics, the AGP join kind (gap type and evidence from the AGP), curator
+  status, and the misjoin call when there is one. This is the full audit of the scaffolder's
+  joins; joins that are not junctions are reported, never broken (no sister test there).
+* `<name>/<name>.hic_ends.tsv`: for every pair of sequence ends (sequences ≥ `--hic-min-end-seq`,
+  1 Mb), the unique contacts, obs/exp, the percentile of obs/exp among all end pairs of the
+  assembly, and whether each end is the other's best partner. This is a coverage-normalized
+  end-link table, and the scoring primitive phase 3 uses.
+
+## Phase 3: scaffold (second round)
+
+`dnadis scaffold` reads `--hic` and the AGPs from the run record. The index for a broken assembly
+is rebuilt with the break AGP composed after the existing lift (BAM contig → input → broken piece).
+That is one more streaming pass, cached by the same key; rebinning the index across cuts would be
+inexact at bin edges.
+
+* **Join scoring:** each join that RagTag or the built-in scaffolder proposes (two component ends
+  with orientations, or a fragment placed into a gap: two such joins) is scored from
+  `hic_ends`-style obs/exp against the background of all end pairs.
+  * **Accept**, AGP evidence `proximity_ligation`: obs/exp at or above the background's
+    `--hic-accept-percentile` (99th) and mutual best partners (or within 2× of best).
+  * **Veto**: either end's best partner is another end, with power, at ≥ 3× this join's obs/exp.
+    The component is written on its own (`scaffold_exclusion` = `hic_other_partner`), or the
+    fragment is not placed.
+  * **Reference only**, AGP evidence `align_genus`: otherwise (weak or uninformative Hi-C).
+* **Locked blocks:** curator joins and Hi-C-supported input adjacencies are never reordered or
+  reoriented, and no fragment is placed into their gaps. Curator breaks are never rejoined: a
+  proposed join of the two ends of a curator break is vetoed (`curator_break`).
+
+## Validation (SLURM, scratch in `$TMPDIR`)
+
+Three test assemblies:
+
+* **Test assembly 1**, a triploid scaffolded per set with YaHS: the two haplotypes of one subgenome
+  (hap1, hap2; 98.6% identical) and the third copy (sub2), each with its Hi-C BAM and YaHS AGP,
+  against a synthetic lineage reference.
+  * `hic_ends.tsv` should show the pieces of three chromosomes YaHS left apart as uninformative or
+    unsupported.
+  * A join a curator made in hap1 should be strongly supported (raw 707 vs end-pair median 45), with
+    two joins in hap2 as a cross-check.
+  * Signal ratio between the haplotype sets and sub2 should be about 7×.
+* **Test assembly 2**, haplotype-resolved: a junction bounding a 70 kb insert of another chromosome
+  contradicts at both clipped windows; the junction at its other end is reported.
+* **Test assembly 3**, a hybrid with a contig joining chromosomes of two subgenomes at ~640 kb in a
+  shared repeat array: contradicts at the junction, or uninformative if the array swallows the
+  windows.
+* Unit tests: AGP parsing, composition and snapping on synthetic AGPs. Pair streaming on a tiny
+  pysam-written name-sorted BAM (duplicates, secondary, supplementary, unmapped mates, MAPQ
+  classes). Crossing counts vs brute force. Window clipping. Verdicts and every rule in the table.
+  Cache reuse and invalidation. Curator-join and curator-break detection, including a cut inside a
+  contig.
+
+### Results (2026-12-15)
+
+Runs on SLURM, with code from exported commits.
+
+* **Index.** Test assembly 1 (7.5–10 GB BAMs, 39–55 M pairs): 3–4 min, 1.3–1.6 GB each. Only 11% of
+  the haplotype sets' pairs and 34% of sub2's are unique at MAPQ ≥ 10. Test assembly 2 (48 GB, 262 M
+  pairs): 19–22 min, 2.4 GB.
+* **Test assembly 1, YaHS joins** (`dnadis assess` on the three scaffold sets, sisters the run plus a
+  cohort of related assemblies, `--misjoin-break-scaffold-gaps`). Of 270/295/226 joins, 221/245/196 are
+  supported, none contradicted, the rest uninformative (mostly `hic_low_mapq`). All 33 junctions are
+  `sister_supported`, and Hi-C supports most and contradicts none, so no call changed.
+* **End pairs.** In hap1 the expected end pair ranks first (obs/exp 277, strong); in hap2 the two
+  expected pairs rank first (both strong). Raw counts favored the other end of two of these
+  scaffolds, but those ends have more coverage: per unit coverage, contacts rise toward the ends the
+  table ranks. The unjoined pieces read as expected: of three pieces of one chromosome, two ends are
+  strongly linked and the third piece is linked to neither; the two pieces of another are strongly
+  linked; a third pair sits at the 75th percentile; in sub2 one pair is mutual best but at the 86th
+  percentile only.
+* **Test assembly 2, the 70 kb insert.** The junction at its gap end contradicts: 46 pairs at the
+  65–70 kb window clipped to the insert, against a control median of 908–972. Unclipped, it would read
+  as low MAPQ, with a 1 Mb ratio of 0.70. Its call is `insertion`, so it is flagged and stays `review`.
+  The junction at the other end is `hic_low_coverage` (near flank 0.29 of controls) and stays a
+  split-read `break`. Hi-C changed no call compared with the same run without it. Partner ends point
+  to the insert's own chromosome once short sequences are excluded.
+* **Test assembly 3.** A rerun of its assembly already cuts the chimeric contig at 640 kb (one break
+  in each subgenome's scaffold), so there is no junction left to test.
