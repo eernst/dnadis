@@ -1,5 +1,6 @@
 """Satellite arrays for the GC check of confidence (detection/satellites.py)."""
 import json
+import os
 import random
 
 import pytest
@@ -147,7 +148,8 @@ def test_cache_record_is_removed_before_the_bed_is_replaced(tmp_path, monkeypatc
         return real_replace(self, target)
 
     monkeypatch.setattr(type(bed), "replace", _replace)
-    fa.touch()  # a changed FASTA: rescanned, cache rewritten
+    st = fa.stat()  # a changed FASTA (mtime set: touch() can land in the same second)
+    os.utime(fa, (st.st_atime, st.st_mtime + 10))
     satellite_spans(fa, {"c1"}, bed)
     assert not meta.exists()
 
@@ -290,3 +292,36 @@ def test_reference_gc_without_satellites(tmp_path, monkeypatch):
     cached["gc"]["chr1"] = None
     gc_json.write_text(json.dumps(cached))
     assert _ref_gc_without_satellites(ref, whole, prefix) == pytest.approx(out)
+
+
+def test_reference_gc_baselines(tmp_path):
+    """prepare_reference()'s baselines: satellites left out for confidence,
+    kept for the second pair; with every chromosome over the cap, both keep
+    them."""
+    from dnadis.cli import _ref_gc_baselines
+    from dnadis.utils.sequence_utils import calculate_gc_stats
+
+    rng = random.Random(16)
+    unit = "AATTTTAAAATATTTATAAAATTTA" + _random_seq(155, rng)  # AT-rich
+    seqs = {
+        "chr1": _random_seq(30_000, rng) + _array(unit, 120, 0.02, rng)[:20_000],
+        "chr2": _random_seq(40_000, rng),
+        "chr3": _random_seq(10_000, rng) + _array(unit, 170, 0.02, rng)[:30_000],  # 75%
+    }
+    ref = tmp_path / "ref.fa"
+    ref.write_text("".join(f">{n}\n{s}\n" for n, s in seqs.items()))
+    whole = {n: _gc(s) for n, s in seqs.items()}
+    lengths = {n: len(s) for n, s in seqs.items()}
+
+    mean, std, mean_w, std_w = _ref_gc_baselines(ref, whole, tmp_path / "r", lengths, True)
+    assert (mean_w, std_w) == pytest.approx(calculate_gc_stats(whole))
+    masked = {"chr1": _gc(seqs["chr1"][:30_000]), "chr2": whole["chr2"]}  # chr3 over the cap
+    assert (mean, std) == pytest.approx(calculate_gc_stats(masked), abs=1e-6)
+
+    mean, std, mean_w, std_w = _ref_gc_baselines(ref, whole, tmp_path / "r", lengths, False)
+    assert (mean, std) == pytest.approx(calculate_gc_stats(whole))
+    assert (mean_w, std_w) == (None, None)
+    only_capped = {"chr3": whole["chr3"]}
+    mean, std, mean_w, std_w = _ref_gc_baselines(ref, only_capped, tmp_path / "c", lengths, True)
+    assert (mean, std) == (mean_w, std_w) == calculate_gc_stats(only_capped)
+    assert _ref_gc_baselines(ref, {}, tmp_path / "e", lengths, True) == (None, None, None, None)

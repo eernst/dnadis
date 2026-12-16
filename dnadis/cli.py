@@ -298,24 +298,10 @@ def prepare_reference(args, ref_outprefix: Path) -> ReferenceContext:
         for k, v in ref_gc_all.items()
         if is_nuclear_chromosome(k)
     }
-    # The baseline for chromosome confidence leaves satellite arrays out, as
-    # the assembly side does (ref_gc_all, reported, stays whole-sequence);
-    # the whole-sequence baseline is kept for contigs whose GC keeps theirs.
-    ref_gc_mean_whole = ref_gc_std_whole = None
-    if ref_gc_nuclear and getattr(args, "gc_satellite_mask", True):
-        ref_gc_mean_whole, ref_gc_std_whole = calculate_gc_stats(ref_gc_nuclear)
-        logger.info(f"Reference nuclear GC with satellite arrays: mean={ref_gc_mean_whole:.3f}, "
-                    f"std={ref_gc_std_whole:.3f}")
-        ref_gc_nuclear = _ref_gc_without_satellites(
-            ref, ref_gc_nuclear, ref_outprefix, lengths=ref_lengths_raw,
-            threads=getattr(args, "threads", 1) or 1) or ref_gc_nuclear
-    if ref_gc_nuclear:
-        ref_gc_mean, ref_gc_std = calculate_gc_stats(ref_gc_nuclear)
-        logger.info(f"Reference nuclear GC: mean={ref_gc_mean:.3f}, std={ref_gc_std:.3f}"
-                    + (" (satellite arrays left out)" if ref_gc_mean_whole is not None else ""))
-    else:
-        ref_gc_mean, ref_gc_std = None, None
-        logger.warning("Could not compute reference GC baseline (no nuclear chromosomes found)")
+    ref_gc_mean, ref_gc_std, ref_gc_mean_whole, ref_gc_std_whole = _ref_gc_baselines(
+        ref, ref_gc_nuclear, ref_outprefix, ref_lengths_raw,
+        satellite_mask=getattr(args, "gc_satellite_mask", True),
+        threads=getattr(args, "threads", 1) or 1)
 
     # Telomere calls at reference sequence ends, for the reference pills of
     # the comparison synteny plot (same rules and motif as the contig calls)
@@ -594,6 +580,42 @@ def _rdna_blast_all_contigs(blast_query_fasta: Path, qry: Path) -> bool:
     of chromosome confidence leaves the arrays out (gc_excluding_rdna_arrays()).
     """
     return Path(blast_query_fasta) != Path(qry)
+
+
+def _ref_gc_baselines(
+    ref: Path,
+    ref_gc_nuclear: Dict[str, float],
+    ref_outprefix: Path,
+    lengths: Optional[Dict[str, int]],
+    satellite_mask: bool,
+    threads: int = 1,
+) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
+    """Reference nuclear GC baselines: (mean, std) for chromosome confidence,
+    with satellite arrays left out when ``satellite_mask`` (as the assembly
+    side does; ref_gc_all, reported, stays whole-sequence), and (mean, std)
+    with them kept, for contigs whose GC keeps theirs (None, None without
+    masking). All None without nuclear chromosomes."""
+    from dnadis.utils.logging_config import get_logger
+    logger = get_logger("cli")
+
+    if not ref_gc_nuclear:
+        logger.warning("Could not compute reference GC baseline (no nuclear chromosomes found)")
+        return None, None, None, None
+    mean_whole = std_whole = None
+    masked: Dict[str, float] = {}
+    if satellite_mask:
+        mean_whole, std_whole = calculate_gc_stats(ref_gc_nuclear)
+        logger.info(f"Reference nuclear GC with satellite arrays: mean={mean_whole:.3f}, "
+                    f"std={std_whole:.3f}")
+        masked = _ref_gc_without_satellites(ref, ref_gc_nuclear, ref_outprefix,
+                                            lengths=lengths, threads=threads)
+        if not masked:
+            logger.info("Every reference nuclear chromosome is over the satellite cap; "
+                        "the baseline keeps satellite arrays")
+    mean, std = calculate_gc_stats(masked or ref_gc_nuclear)
+    logger.info(f"Reference nuclear GC: mean={mean:.3f}, std={std:.3f}"
+                + (" (satellite arrays left out)" if masked else ""))
+    return mean, std, mean_whole, std_whole
 
 
 def _ref_gc_without_satellites(

@@ -264,9 +264,11 @@ def _write_cache(cache_bed: Path, meta: Path, spans: Dict[str, List[Tuple[int, i
                 for s, e in spans[c]:
                     fh.write(f"{c}\t{s}\t{e}\n")
         tmp_meta.write_text(json.dumps(record, indent=1))
-        # The record goes first and comes back last, so a BED is never read
-        # with another scan's record (after a crash between the two, or by a
-        # concurrent run)
+        # The record goes first and comes back last, so a crash between the
+        # two replaces never leaves a BED with another scan's record. Two runs
+        # writing at once can still pair them briefly; the assembly cache has
+        # one writer per output prefix, and runs sharing a reference folder
+        # scan the same chromosomes, so their spans are the same.
         meta.unlink(missing_ok=True)
         tmp.replace(cache_bed)
         tmp_meta.replace(meta)
