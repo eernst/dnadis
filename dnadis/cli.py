@@ -2215,10 +2215,10 @@ def _run_assembly_phases(
             macro_block_rows=ev.macro_block_rows,
             hic=scaffold_hic,
         )
+        from dnadis.hic.scaffold_joins import write_scaffold_joins
         joins_tsv = Path(str(outprefix) + ".scaffold_joins.tsv")
-        if scaffold_hic is not None:
-            from dnadis.hic.joins import write_join_rows
-            n = write_join_rows(scaffold_hic.rows, joins_tsv)
+        n = write_scaffold_joins(scaffold_hic, joins_tsv)
+        if n is not None:
             logger.done(f"Scaffold joins:    {joins_tsv} ({n} scored with Hi-C or the AGP)")
 
         if scaffolded_seqs:

@@ -148,7 +148,7 @@ def test_short_or_missing_sequence_uninformative(asm):
     sh = asm[2]
     js = sh.join(("C", "+"), ("tiny", "+"))
     assert js.verdict == hj.UNINFORMATIVE and js.reason == "short_end"
-    assert sh.scorer.end("C", "L") == hj.Stretch("C", 0, 1 * MB, "C:L")
+    assert sh.sc().end("C", "L") == hj.Stretch("C", 0, 1 * MB, "C:L")
 
 
 def test_curator_break_vetoed(asm):
@@ -175,10 +175,181 @@ def test_guard_leaves_out_component_between_linked_ends(asm):
 def test_choose_out_shorter_without_rival_in_layout():
     js = hj.JoinScore("a:R", "b:L", hj.VETO, pulled=(True, False),
                       left_rival=hj.Rival("z:L", 50, 9.0, 99.0))
-    assert sj.choose_out(js, "a", "b", {"a", "b"}, {"a": 5, "b": 3}) == "b"
-    assert sj.choose_out(js, "a", "b", {"a", "b", "z"}, {"a": 5, "b": 9}) == "b"
+    assert sj.choose_out(js, "a", "b", ["a", "b"], {"a": 5, "b": 3}) == "b"
+    assert sj.choose_out(js, "a", "b", ["a", "b", "z"], {"a": 5, "b": 9}) == "b"
     js.pulled = (True, True)
-    assert sj.choose_out(js, "a", "b", {"a", "b", "z"}, {"a": 5, "b": 9}) == "a"
+    assert sj.choose_out(js, "a", "b", ["a", "b", "z"], {"a": 5, "b": 9}) == "a"
+
+
+def test_choose_out_keeps_a_join_explained_by_orientation():
+    # a's end pulled to z.  z beyond b: b is left out.  z behind a: b is
+    # still a's odd partner, unless z-a is hic_orientation (a may be reversed)
+    js = hj.JoinScore("a:R", "b:L", hj.VETO, pulled=(True, False),
+                      left_rival=hj.Rival("z:R", 50, 9.0, 99.0))
+    lens = {"a": 5, "b": 1, "z": 9}
+    assert sj.choose_out(js, "a", "b", ["a", "b", "z"], lens) == "b"
+    assert sj.choose_out(js, "a", "b", ["z", "a", "b"], lens) == "b"
+    assert sj.choose_out(js, "a", "b", ["z", "a", "b"], lens,
+                         ("hic_orientation", "")) is None
+    assert sj.choose_out(js, "a", "b", ["z", "y", "a", "b"], lens,
+                         ("hic_orientation", "")) == "b"     # z not a's neighbor
+    # mirrored: b's end pulled to z
+    js = hj.JoinScore("a:R", "b:L", hj.VETO, pulled=(False, True),
+                      right_rival=hj.Rival("z:R", 50, 9.0, 99.0))
+    assert sj.choose_out(js, "a", "b", ["z", "a", "b"], lens) == "a"
+    assert sj.choose_out(js, "a", "b", ["a", "b", "z"], lens,
+                         ("", "hic_orientation")) is None
+
+
+class _StubHic(sj.ScaffoldHic):
+    """A ScaffoldHic whose join scores are given: (left comp, right comp) ->
+    JoinScore; others ``reference``."""
+
+    def __init__(self, lengths, scores):
+        super().__init__("x", lengths)
+        self.scores = scores
+
+    def join(self, left, right):
+        js = self.scores.get((left[0], right[0]))
+        return js if js is not None else hj.JoinScore(f"{left[0]}:R", f"{right[0]}:L",
+                                                      hj.REFERENCE)
+
+
+def test_veto_keeps_a_join_whose_rival_is_behind():
+    # Z(+) A(+) B(+) with A really reversed: A:R's best partner is Z:R.  Z-A
+    # is only hic_orientation; A-B is vetoed (A:R pulled to Z), but B is not
+    # between A and Z: nothing is left out, and A-B stays on the reference.
+    za = hj.JoinScore("Z:R", "A:L", hj.REFERENCE, 20, 5.0, 99.0,
+                      right_rival=hj.Rival("Z:L", 30, 9.0, 99.9), reason="hic_orientation")
+    ab = hj.JoinScore("A:R", "B:L", hj.VETO, 2, 0.5, 40.0, pulled=(True, False),
+                      left_rival=hj.Rival("Z:R", 60, 30.0, 99.9), reason="hic_other_partner")
+    stub = _StubHic({"Z": 9, "A": 5, "B": 1}, {("Z", "A"): za, ("A", "B"): ab})
+    gh = stub.group("chrZ")
+    layout = [("Z", "+"), ("A", "+"), ("B", "+")]
+    flip, ooo, tel = sc._guard_layout(layout, set(), {}, {}, hic=gh)
+    assert gh.excluded == {} and not flip and not ooo and not tel
+    kept = gh.join(("A", "+"), ("B", "+"))
+    assert kept.verdict == hj.REFERENCE and kept.reason == sj.REASON_RIVAL_BEHIND
+    assert gh.evidence(("A", "+"), ("B", "+")) == sj.EVIDENCE_REFERENCE
+    assert kept in gh.orientation_conflicts()
+    # beyond B, the rival makes B the one between: B is left out
+    stub.scores[("A", "B")] = ab
+    gh = stub.group("chrZ")
+    sc._guard_layout([("A", "+"), ("B", "+"), ("Z", "+")], set(), {}, {}, hic=gh)
+    assert gh.excluded == {"B": "hic_other_partner"}
+
+
+def test_gap_fill_keeps_a_join_whose_rival_is_behind():
+    # chain F1 F2 F3 in a gap: F2-F3 vetoed with F2's end pulled to F1, and
+    # F1-F2 hic_orientation (F2 may be reversed): every fragment is placed,
+    # F2-F3 on the reference
+    js_ok = hj.JoinScore("l", "r", hj.REFERENCE)
+    orient = hj.JoinScore("F1:R", "F2:L", hj.REFERENCE, reason="hic_orientation")
+    veto = hj.JoinScore("F2:R", "F3:L", hj.VETO, 1, 0.1, 10.0, pulled=(True, False),
+                        left_rival=hj.Rival("F1:L", 40, 12.0, 99.9),
+                        reason="hic_other_partner")
+
+    class Fill:
+        lengths = {"F1": 3, "F2": 2, "F3": 1}
+        rows = []
+
+        def fill(self, anchor, gap, chain):
+            names = [c for c, _ in chain]
+            out = []
+            for i in range(len(chain) + 1):
+                pair = (names[i - 1] if i else "", names[i] if i < len(names) else "")
+                out.append(veto if pair == ("F2", "F3") else orient if pair == ("F1", "F2")
+                           else js_ok)
+            return out
+
+        def add_rows(self, rows):
+            self.rows.extend(rows)
+
+    hic = Fill()
+    unplaced = {}
+    chain, evidence = sc._hic_fill(hic, "AN", (10, 20), [("F1", "+"), ("F2", "+"), ("F3", "+")],
+                                   unplaced, Fill.lengths)
+    assert [c for c, _ in chain] == ["F1", "F2", "F3"] and not unplaced
+    assert evidence == [sj.EVIDENCE_REFERENCE] * 4
+    assert [r[4] for r in hic.rows] == [hj.REFERENCE] * 4
+    assert hic.rows[2][5] == sj.REASON_RIVAL_BEHIND
+    # without the orientation conflict, F3 (F2's odd partner) is not placed
+    orient.reason = ""
+    hic.rows.clear()
+    unplaced = {}
+    chain, _ = sc._hic_fill(hic, "AN", (10, 20), [("F1", "+"), ("F2", "+"), ("F3", "+")],
+                            unplaced, Fill.lengths)
+    assert [c for c, _ in chain] == ["F1", "F2"] and unplaced == {"F3": "hic_other_partner"}
+
+
+def test_telomere_drops_recomputed_after_a_hic_veto():
+    # Y X W with X's telomere facing Y: Y (shorter than X) is left out as
+    # beyond X's telomere.  Hi-C then vetoes X-W and leaves X out (the
+    # shorter); Y is no longer beyond any telomere and stays.
+    xw = hj.JoinScore("X:R", "W:L", hj.VETO, 0, 0.0, 1.0, reason="hic_other_partner",
+                      pulled=(True, True))
+    stub = _StubHic({"Y": 1, "X": 2, "W": 5}, {("X", "W"): xw})
+    gh = stub.group("chrX")
+    layout = [("Y", "+"), ("X", "+"), ("W", "+")]
+    lengths = {"Y": 1, "X": 2, "W": 5}
+    flip, ooo, tel = sc._guard_layout(layout, set(), {}, {"X": (True, False)},
+                                      lengths=lengths, hic=gh)
+    assert gh.excluded == {"X": "hic_other_partner"}
+    assert tel == {}
+    # without Hi-C, Y stays left out beyond X's telomere
+    flip, ooo, tel = sc._guard_layout(layout, set(), {}, {"X": (True, False)}, lengths=lengths)
+    assert tel == {"Y": "X"}
+
+
+def test_scaffold_group_ragtag_path_with_hic(tmp_path, monkeypatch):
+    """The path real runs take: RagTag's AGP read by
+    ``_scaffold_from_ragtag_agp(hic=...)`` inside ``_scaffold_group``."""
+    seqs = {"P": "A" * 30, "Q": "C" * 20, "R": "G" * 25}
+    rag = tmp_path / "ragtag.scaffold.agp"
+    rag.write_text("\n".join([
+        "chr1_RagTag\t1\t30\t1\tW\tP\t1\t30\t+",
+        "chr1_RagTag\t31\t130\t2\tU\t100\tscaffold\tyes\talign_genus",
+        "chr1_RagTag\t131\t150\t3\tW\tQ\t1\t20\t+",
+        "chr1_RagTag\t151\t250\t4\tU\t100\tscaffold\tyes\talign_genus",
+        "chr1_RagTag\t251\t275\t5\tW\tR\t1\t25\t-",
+    ]) + "\n")
+    monkeypatch.setattr(sc, "_run_ragtag_scaffold", lambda *a, **k: rag)
+    pq = hj.JoinScore("P:R", "Q:L", hj.VETO, 0, 0.0, 1.0, reason="hic_other_partner",
+                      pulled=(True, False), left_rival=hj.Rival("R:R", 50, 20.0, 99.9))
+    pr = hj.JoinScore("P:R", "R:R", hj.ACCEPT, 80, 40.0, 99.9)
+    stub = _StubHic({"P": 30, "Q": 20, "R": 25}, {("P", "Q"): pq, ("P", "R"): pr})
+
+    def run(**kw):
+        return sc._scaffold_group(
+            scaffold_name="chr1", ref_id="chr1", contig_names=["P", "Q", "R"],
+            query_seqs=seqs, ref_seqs={"chr1": "A" * 100}, contig_orientations={},
+            qr_ref_ranges={("P", "chr1"): (0, 30), ("Q", "chr1"): (30, 50),
+                           ("R", "chr1"): (50, 75)},
+            ref_norm_to_orig=None, have_ragtag=True, work_dir=tmp_path / "w", threads=1,
+            gap_size=10, hic=stub, **kw)
+
+    res = run()
+    w = [ln.split("\t") for ln in res.agp_lines]
+    assert [f[5] for f in w if f[4] == "W"] == ["P", "R"]        # Q left out
+    gaps = [f for f in w if f[4] == "N"]
+    assert len(gaps) == 1 and gaps[0][8] == sj.EVIDENCE_HIC      # _annotate_gaps
+    assert res.hic_excluded == {"Q": "hic_other_partner"}
+    assert [r[-1] for r in stub.rows] == ["left_out:Q", "joined"]  # committed
+
+    # RagTag's scaffold is not used (here: forced to fail after the guard
+    # recorded its rows): those rows are not committed, only the built-in
+    # fallback's, which scores the same joins once
+    stub.rows.clear()
+    real = sc._scaffold_from_ragtag_agp
+
+    def failing(*a, **k):
+        out = real(*a, **k)
+        return (None, []) + out[2:]
+
+    monkeypatch.setattr(sc, "_scaffold_from_ragtag_agp", failing)
+    res = run()
+    assert res.scaffold_seq and res.hic_excluded == {"Q": "hic_other_partner"}
+    assert [r[-1] for r in stub.rows] == ["left_out:Q", "joined"]
 
 
 def test_builtin_scaffold_writes_linkage_evidence(asm):
@@ -320,9 +491,9 @@ def test_prepare_broken_assembly(asm, records, tmp_path, monkeypatch):
                               scaffold_break_agps={"x": brk}, threads=1,
                               misjoin_hic_min_mapq=10)
     sh = sj.prepare_scaffold_hic("x", fa, args, tmp_path / "work")
-    assert sorted(sh.scorer.ev.idx.names) == sorted(lens)
+    assert sorted(sh.sc().ev.idx.names) == sorted(lens)
     assert (tmp_path / "work" / "hic" / "x.x.contacts.npz").exists()
-    sh.scorer.p = JP
+    sh.sc().p = JP
     assert sh.join(("B_1", "+"), ("B_2", "+")).verdict == hj.ACCEPT
     # without --hic or --assembly-agp for the assembly: nothing
     assert sj.prepare_scaffold_hic("y", fa, args, tmp_path / "work") is None
@@ -357,9 +528,11 @@ def test_prepare_curated_agp_through_baseline(asm, records, tmp_path, monkeypatc
                               assembly_agp_baseline=[f"x={agp_path}"], threads=1,
                               misjoin_hic_min_mapq=10)
     sh = sj.prepare_scaffold_hic("x", fa, args, tmp_path / "work")
+    assert not built                              # built when first scored
+    sh.sc()
     assert len(built[0].kstart) > 0               # the lift reaches the contigs
     assert not sh.curator_breaks and not sh.curator_join_gaps
-    sh.scorer.p = JP
+    sh.sc().p = JP
     assert sh.join(("AX", "-"), ("AM", "+")).verdict == hj.ACCEPT
     # the cache key is the assessment's: same AGPs in the same order
     inp = mh.HicInputs(bam=bam, agp=cur, baseline=agp_path)
@@ -389,3 +562,99 @@ def test_write_join_rows(tmp_path):
     assert head.split("\t") == hj.JOIN_COLUMNS
     assert row.split("\t") == ["chr1", "join", "a:R", "b:L", "accept", "", "120", "14.20",
                                "99.5", "b:L:120:14.20", "", "joined"]
+
+
+# ---------------------------------------------------------------------------
+# Broken assemblies: the lift to the break AGP's pieces
+# ---------------------------------------------------------------------------
+def _break_agp(tmp_path):
+    p = tmp_path / "brk.agp"
+    p.write_text("c1\t1\t3000000\t1\tW\tc1\t1\t3000000\t+\n"
+                 "c2_1\t1\t2000000\t1\tW\tc2\t1\t2000000\t+\n"
+                 "c2_2\t1\t2000000\t1\tW\tc2\t2000001\t4000000\t+\n")
+    return ag.read_agp(p), {"c1": 3 * MB, "c2_1": 2 * MB, "c2_2": 2 * MB}
+
+
+def test_break_lift_identity_needs_the_contig_length(tmp_path, caplog):
+    from dnadis.misjoin import hic as mh
+
+    top, lens = _break_agp(tmp_path)
+    contigs = {"c1": 3 * MB, "c2": 4 * MB}
+    # c2 in the BAM under its own name but longer: not the same sequence
+    lift, sha1s = sj.break_lift(top, {"c1": 3 * MB, "c2": 5 * MB}, lens, mh.HicInputs(), {},
+                                contigs)
+    assert sha1s == [top.sha1]
+    obj, pos = lift.lift(np.array([0, 1]), np.array([10, 2_500_000]))
+    assert list(obj) == [0, -1]
+    assert "no Hi-C contacts" in caplog.text and "c2" in caplog.text
+    # at its length, c2's second half lifts to c2_2
+    lift, _ = sj.break_lift(top, {"c1": 3 * MB, "c2": 4 * MB}, lens, mh.HicInputs(), {},
+                            contigs)
+    obj, pos = lift.lift(np.array([1]), np.array([2_500_000]))
+    assert list(obj) == [2] and list(pos) == [500_000]
+
+
+def test_break_lift_refuses_a_contig_missing_from_the_lift_agp(tmp_path, caplog):
+    from dnadis.misjoin import hic as mh
+
+    top, lens = _break_agp(tmp_path)
+    yahs = tmp_path / "yahs.agp"
+    yahs.write_text("c1\t1\t3000000\t1\tW\tctg1\t1\t3000000\t+\n")
+    agps = {"agp": ag.read_agp(yahs)}
+    with pytest.raises(ValueError, match="no object for 1 input contigs"):
+        sj.break_lift(top, {"ctg1": 3 * MB, "ctg2": 4 * MB}, lens, mh.HicInputs(), agps,
+                      {"c1": 3 * MB, "c2": 4 * MB})
+    # every contig mapped, one leaf not in the BAM: counted without it, with a warning
+    yahs.write_text("c1\t1\t3000000\t1\tW\tctg1\t1\t3000000\t+\n"
+                    "c2\t1\t4000000\t1\tW\tctgX\t1\t4000000\t+\n")
+    agps = {"agp": ag.read_agp(yahs)}
+    lift, sha1s = sj.break_lift(top, {"ctg1": 3 * MB, "ctg2": 4 * MB}, lens, mh.HicInputs(),
+                                agps, {"c1": 3 * MB, "c2": 4 * MB})
+    assert sha1s == [top.sha1, agps["agp"].sha1]
+    assert "not references of the Hi-C BAM" in caplog.text and "ctgX" in caplog.text
+
+
+def test_input_contig_lengths(tmp_path):
+    top, _ = _break_agp(tmp_path)
+    assert sj.input_contig_lengths(top, None, "x") == {"c1": 3 * MB, "c2": 4 * MB}
+    d = tmp_path / "res" / "x"
+    d.mkdir(parents=True)
+    (d / "x.contig_summary.tsv").write_text("contig\toriginal_name\tlength\n"
+                                            "chr1\tc2\t4100000\n")
+    assert sj.input_contig_lengths(top, tmp_path / "res", "x") == {"c1": 3 * MB,
+                                                                    "c2": 4_100_000}
+
+
+def test_scorer_is_built_on_first_use_and_a_failure_leaves_the_reference(caplog):
+    calls = []
+
+    def fail():
+        calls.append(1)
+        raise OSError("cluster job failed")
+
+    sh = sj.ScaffoldHic("x", {"A": 3 * MB, "B": 3 * MB}, build=fail)
+    assert not calls                                   # nothing scored yet
+    js = sh.join(("A", "+"), ("B", "+"))
+    assert js.verdict == hj.UNINFORMATIVE and js.reason == "no_hic"
+    assert sh.gap_lock("A", (10, 20)) == ""
+    assert calls == [1] and "cluster job failed" in caplog.text
+
+
+def test_ordered_rows_by_scaffold_keep_each_scaffolds_order():
+    sh = sj.ScaffoldHic("x", {})
+    sh.add_rows([["chr10A", "join", "a", "1"], ["chr10A", "join", "b", "2"]])
+    sh.add_rows([["scaffold_3", "gap_fill", "c", "3"]])
+    sh.add_rows([["chr2A", "join", "d", "4"], ["chr2A", "join", "e", "0"]])
+    assert [r[2] for r in sh.ordered_rows()] == ["d", "e", "a", "b", "c"]
+
+
+def test_write_scaffold_joins_removes_a_stale_table(tmp_path):
+    path = tmp_path / "x.scaffold_joins.tsv"
+    sh = sj.ScaffoldHic("x", {})
+    sh.add_rows([["chr1", "join", "a:R", "b:L", "accept", "", "5", "9.00", "99.0", "", "",
+                  "joined"]])
+    assert sj.write_scaffold_joins(sh, path) == 1 and path.exists()
+    # a --no-hic rerun, or one whose Hi-C setup failed
+    assert sj.write_scaffold_joins(None, path) is None
+    assert not path.exists()
+    assert sj.write_scaffold_joins(None, path) is None

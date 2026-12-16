@@ -6,7 +6,9 @@ Hi-C or an assembly AGP in its run record, a ``ScaffoldHic``:
 * a contact index of the FASTA scaffolded: the assessment's index
   (``misjoin_work/hic/``) when that FASTA is the input, else one built with
   the break AGP composed after the lift to the input (BAM reference -> input
-  sequence -> broken piece), cached in the scaffold work folder;
+  contig -> broken piece; ``break_lift()``), cached in the scaffold work
+  folder; loaded or built only when a join or gap is first scored
+  (``ScaffoldHic.sc()``);
 * the curator edits of the assembly AGP against its baseline, in the
   coordinates of the FASTA scaffolded: the pairs of component ends a curator
   break separated, and the gap ranges of curator joins.
@@ -23,9 +25,9 @@ view the layout guard uses (one per thread), which also collects the rows of
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from dnadis.hic import agp as ag
 from dnadis.hic import contacts as hc
@@ -37,6 +39,8 @@ logger = get_logger("scaffolding")
 
 EVIDENCE_REFERENCE = "align_genus"
 EVIDENCE_HIC = "align_genus;proximity_ligation"
+# a vetoed join whose pulled end's rival lies behind the pulled component
+REASON_RIVAL_BEHIND = "hic_rival_behind"
 
 CompEnd = Tuple[str, str]       # (component, L | R)
 Layout = List[Tuple[str, str]]  # (component, + | -) in scaffold order
@@ -59,8 +63,26 @@ class ScaffoldHic:
     curator_join_gaps: Dict[str, List[Tuple[int, int]]] = field(default_factory=dict)
     gaps: Dict[str, List[Tuple[int, int]]] = field(default_factory=dict)
     rows: List[List[str]] = field(default_factory=list)
+    # makes the scorer when a join or gap is first scored (an assembly with
+    # nothing to score loads or builds no contact index); a failure leaves
+    # the joins on the reference, as when Hi-C setup fails
+    build: Optional[Callable[[], hj.JoinScorer]] = None
     _gap_ev: Dict[str, Dict[Tuple[int, int], he.PointEvidence]] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
+    _build_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def sc(self) -> Optional[hj.JoinScorer]:
+        """The join scorer (made on first use), or None without Hi-C."""
+        if self.scorer is None and self.build is not None:
+            with self._build_lock:
+                if self.scorer is None and self.build is not None:
+                    build, self.build = self.build, None
+                    try:
+                        self.scorer = build()
+                    except Exception as e:      # as a failed setup: reference only
+                        logger.warning(f"{self.name}: Hi-C contacts unavailable for "
+                                       f"scaffolding; joins rest on the reference alone: {e}")
+        return self.scorer
 
     # ---------------------------------------------------------------- joins
     def join(self, left: Tuple[str, str], right: Tuple[str, str]) -> hj.JoinScore:
@@ -68,9 +90,10 @@ class ScaffoldHic:
         labels = (f"{el[0]}:{el[1]}", f"{er[0]}:{er[1]}")
         if frozenset((el, er)) in self.curator_breaks:
             return hj.JoinScore(*labels, hj.VETO, reason="curator_break", pulled=(True, True))
-        if self.scorer is None:
+        sc = self.sc()
+        if sc is None:
             return hj.JoinScore(*labels, hj.UNINFORMATIVE, reason="no_hic")
-        return self.scorer.score(self.scorer.end(*el), self.scorer.end(*er), labels)
+        return sc.score(sc.end(*el), sc.end(*er), labels)
 
     def group(self, scaffold: str) -> "GroupHic":
         return GroupHic(self, scaffold)
@@ -78,6 +101,14 @@ class ScaffoldHic:
     def add_rows(self, rows: Sequence[List[str]]) -> None:
         with self._lock:
             self.rows.extend(rows)
+
+    def ordered_rows(self) -> List[List[str]]:
+        """The rows by scaffold (in FASTA order), each scaffold's in the order
+        recorded: groups are scaffolded in parallel, so ``rows`` is in
+        thread-completion order."""
+        from dnadis.output.fasta_output import sort_key
+
+        return sorted(self.rows, key=lambda r: sort_key(r[0]))
 
     # ----------------------------------------------------------------- gaps
     def _neighbors(self, anchor: str, gap: Tuple[int, int]) -> Tuple[int, int]:
@@ -95,7 +126,7 @@ class ScaffoldHic:
                 prev, nxt = self._neighbors(anchor, g)
                 mid = (g[0] + g[1]) // 2
                 pts.append(he.Point(anchor, mid, mid - prev, nxt - mid, key=g))
-            evs = self.scorer.ev.evaluate(pts, {anchor: gs}) if pts else []
+            evs = self.sc().ev.evaluate(pts, {anchor: gs}) if pts else []
             self._gap_ev[anchor] = {e.point.key: e for e in evs}
         return self._gap_ev[anchor]
 
@@ -107,12 +138,13 @@ class ScaffoldHic:
         for s, e in self.curator_join_gaps.get(anchor, ()):
             if s <= gap[1] and gap[0] <= e:
                 return "curator_join_gap"
-        if self.scorer is None:
+        sc = self.sc()
+        if sc is None:
             return ""
         ev = self._gap_evidence(anchor).get(tuple(gap))
         w = ev.windows[0] if ev is not None and ev.windows else None
         if (w is not None and w.verdict == he.VERDICT_SUPPORTS and w.expected
-                and w.n >= self.scorer.p.gap_lock_ratio * w.expected):
+                and w.n >= sc.p.gap_lock_ratio * w.expected):
             return "hic_gap_supported"
         return ""
 
@@ -125,7 +157,7 @@ class ScaffoldHic:
         lab_l = f"{anchor}:{prev + 1}-{gap[0]}"
         lab_r = f"{anchor}:{gap[1] + 1}-{nxt}"
         out = []
-        sc = self.scorer
+        sc = self.sc()
         lf = sc.flank(anchor, gap[0], "L", prev) if sc else None
         rf = sc.flank(anchor, gap[1], "R", nxt) if sc else None
         items: List[Tuple[Optional[hj.Stretch], str]] = [(lf, lab_l)]
@@ -148,19 +180,36 @@ def rival_seq(r: Optional[hj.Rival]) -> str:
     return r.label.rsplit(":", 1)[0] if r is not None else ""
 
 
-def choose_out(js: hj.JoinScore, left: str, right: str, comps: Set[str],
-               lengths: Dict[str, int]) -> str:
-    """Which component of a vetoed join (*left*, *right*) to leave out: when
-    exactly one end is pulled to a rival on another component in *comps*,
-    the component it was joined to (it stands between the two); otherwise
-    the shorter."""
+def choose_out(js: hj.JoinScore, left: str, right: str, order: Sequence[str],
+               lengths: Dict[str, int],
+               behind: Tuple[str, str] = ("", "")) -> Optional[str]:
+    """Which component of a vetoed join (*left*, *right*, adjacent in
+    *order*, the components of the layout or chain in order) to leave out.
+
+    When exactly one end is pulled to a rival on another component of
+    *order*, that end's present partner is the odd one: the component it was
+    joined to is left out, unless the rival is the pulled component's other
+    neighbor and their join is ``hic_orientation`` (*behind*: the reasons of
+    the joins on the far side of *left* and of *right*).  Hi-C then links
+    the pulled component's two ends the other way round: it may be reversed,
+    which the scaffolder does not do, and None keeps the join on the
+    reference.  Otherwise the shorter component."""
     pl, pr = js.pulled
     if pl != pr:
         rival = rival_seq(js.left_rival if pl else js.right_rival)
-        other = right if pl else left
-        if rival in comps and rival not in (left, right):
-            return other
+        if rival in order and rival not in (left, right):
+            pos = {c: i for i, c in enumerate(order)}
+            p, i, j = pos[rival], pos[left], pos[right]
+            if pl:
+                return None if p == i - 1 and behind[0] == "hic_orientation" else right
+            return None if p == j + 1 and behind[1] == "hic_orientation" else left
     return left if lengths.get(left, 0) < lengths.get(right, 0) else right
+
+
+def kept_on_reference(js: hj.JoinScore) -> hj.JoinScore:
+    """A vetoed join kept by ``choose_out()`` (None): verdict ``reference``,
+    reason ``hic_rival_behind`` (``pulled`` still names the pulled end)."""
+    return replace(js, verdict=hj.REFERENCE, reason=REASON_RIVAL_BEHIND)
 
 
 class GroupHic:
@@ -182,17 +231,20 @@ class GroupHic:
 
     def veto(self, layout: Layout) -> Optional[Tuple[str, str]]:
         """The first join of *layout* that is vetoed: (component to leave
-        out, reason), recorded; None when no join is.
-
-        When one end of the join is linked to an end of another component of
-        the layout, the other component of the join stands between the two
-        and is left out; otherwise the shorter of the two."""
-        comps = {c for c, _ in layout}
-        for left, right in zip(layout, layout[1:]):
+        out, reason), recorded; None when no join is.  ``choose_out()``
+        decides which component; a join it keeps is ``reference``
+        (``hic_rival_behind``) from then on."""
+        order = [c for c, _ in layout]
+        for t, (left, right) in enumerate(zip(layout, layout[1:])):
             js = self.join(left, right)
             if js.verdict != hj.VETO:
                 continue
-            out = choose_out(js, left[0], right[0], comps, self.hic.lengths)
+            behind = (self.join(layout[t - 1], left).reason if t > 0 else "",
+                      self.join(right, layout[t + 2]).reason if t + 2 < len(layout) else "")
+            out = choose_out(js, left[0], right[0], order, self.hic.lengths, behind)
+            if out is None:
+                self._scores[(left, right)] = kept_on_reference(js)
+                continue
             self.excluded[out] = js.reason
             self.rows.append(hj.join_row(self.scaffold, "join", js, f"left_out:{out}"))
             return out, js.reason
@@ -205,14 +257,31 @@ class GroupHic:
         return EVIDENCE_HIC if js.verdict == hj.ACCEPT else EVIDENCE_REFERENCE
 
     def orientation_conflicts(self) -> List[hj.JoinScore]:
-        """Joins of the rows recorded as joined that Hi-C would orient otherwise."""
+        """Joins of the rows recorded as joined that Hi-C would orient
+        otherwise (``hic_orientation``), or whose vetoing end is linked to a
+        component behind it (``hic_rival_behind``)."""
         joined = {(r[2], r[3]) for r in self.rows if r[-1] == "joined"}
         return [js for js in self._scores.values()
-                if js.reason == "hic_orientation" and (js.left, js.right) in joined]
+                if js.reason in ("hic_orientation", REASON_RIVAL_BEHIND)
+                and (js.left, js.right) in joined]
 
     def commit(self) -> None:
         self.hic.add_rows(self.rows)
         self.rows = []
+
+
+def write_scaffold_joins(sh: Optional[ScaffoldHic], path: Path) -> Optional[int]:
+    """Write ``<name>.scaffold_joins.tsv`` (rows by scaffold) and return its
+    row count; without Hi-C or AGP evidence (*sh* None: ``--no-hic``, none
+    recorded, or setup failed) remove an earlier run's table, which would
+    not describe this run's AGP, and return None."""
+    path = Path(path)
+    if sh is None:
+        if path.exists():
+            path.unlink()
+            logger.info(f"Removed {path}: joins were not scored with Hi-C or the AGP")
+        return None
+    return hj.write_join_rows(sh.ordered_rows(), path)
 
 
 # ---------------------------------------------------------------------------
@@ -310,6 +379,77 @@ def assessed_order(results_dir, name: str, lengths: Dict[str, int]) -> Dict[str,
     return ordered if ordered == lengths else lengths
 
 
+def input_contig_lengths(top: ag.Agp, results_dir, name: str) -> Dict[str, int]:
+    """Length of each input contig of break AGP *top*: from the assessment's
+    ``contig_summary.tsv`` when it lists the contig, else the end of the
+    contig's last piece (a break AGP covers each contig whole)."""
+    from dnadis.misjoin import hic as mh
+
+    out: Dict[str, int] = {}
+    for parts in top.objects.values():
+        for p in parts:
+            if isinstance(p, ag.Seg):
+                out[p.comp] = max(out.get(p.comp, 0), p.cend)
+    if results_dir:
+        try:
+            summary = mh.input_lengths(Path(results_dir) / name / f"{name}.contig_summary.tsv")
+        except (OSError, KeyError, ValueError):
+            summary = {}
+        out.update({c: summary[c] for c in out if c in summary})
+    return out
+
+
+def break_lift(top: ag.Agp, refs: Dict[str, int], lengths: Dict[str, int], inp,
+               agps: Dict[str, ag.Agp], contig_lengths: Dict[str, int]):
+    """The lift from the Hi-C BAM's references to the pieces of break AGP
+    *top* (objects: the FASTA scaffolded, *lengths*; components: the input
+    contigs, of *contig_lengths*), and the SHA-1s of the AGPs it uses.
+
+    As ``make_lift()`` does for the input: without ``--hic-agp``, BAM
+    references with the name and length of an input contig are that contig
+    (when they are at least half the contigs; the others get no contacts,
+    with a warning); otherwise the first of ``--hic-agp`` and
+    ``--assembly-agp`` (*agps*: ``lift_agps()``) is resolved through the
+    others down to the references, and every input contig must be one of its
+    objects."""
+    comps = {p.comp for parts in top.objects.values() for p in parts if isinstance(p, ag.Seg)}
+    lower: Dict[str, List[ag.Part]]
+    used: List[ag.Agp] = []
+    same = {c for c in comps if c in refs and refs[c] == contig_lengths.get(c)}
+    if inp.hic_agp is None and same and len(same) >= 0.5 * len(comps):
+        lower = {}                     # the BAM's references are the input contigs
+        left = sorted(comps - same)
+        if left:
+            logger.warning(f"{len(left)} input contigs are not references of the Hi-C BAM with "
+                           f"the same length ({', '.join(left[:3])}); they get no Hi-C contacts")
+    else:
+        key = "hic_agp" if "hic_agp" in agps else "agp" if "agp" in agps else None
+        if key is None:
+            raise ValueError("the Hi-C BAM's references are not the input sequences; "
+                             "give --hic-agp (or --assembly-agp) mapping them to the input")
+        lower = ag.resolve(agps[key], [a for k, a in agps.items() if k != key], stop=set(refs))
+        missing = sorted(comps - set(lower))
+        if missing:
+            raise ValueError(f"{agps[key].path} has no object for {len(missing)} input "
+                             f"contigs ({', '.join(missing[:3])})")
+        used = list(agps.values())
+    resolved = ag.compose(top, lower)
+    absent = sorted(o for o in lengths if o not in resolved)
+    if absent:
+        raise ValueError(f"{top.path} has no object for {len(absent)} sequences "
+                         f"({', '.join(absent[:3])})")
+    if lower:
+        unused = ag.leaves({o: resolved[o] for o in lengths}) - set(refs)
+        if unused:
+            logger.warning(f"{len(unused)} AGP components are not references of the Hi-C BAM "
+                           f"({', '.join(sorted(unused)[:3])}); pairs there are not counted")
+    else:
+        # an identity contig of another length (or not a reference) is left out
+        resolved = {o: [p for p in parts if not isinstance(p, ag.Seg) or p.comp in same]
+                    for o, parts in resolved.items()}
+    return ag.Lift(refs, list(lengths), resolved), [top.sha1] + [a.sha1 for a in used]
+
+
 def prepare_scaffold_hic(name: str, qry: Path, args, work_dir: Path, executor=None,
                          cluster_config=None) -> Optional[ScaffoldHic]:
     """The ``ScaffoldHic`` of assembly *name* scaffolded from *qry*, or None
@@ -351,49 +491,35 @@ def prepare_scaffold_hic(name: str, qry: Path, args, work_dir: Path, executor=No
     if inp.bam is None:
         return sh
     refs = mh.bam_references(inp.bam)
+    results_dir = getattr(args, "results_dir", None)
     if break_agp:
         top = ag.read_agp(Path(break_agp))
-        comps = {p.comp for parts in top.objects.values() for p in parts
-                 if isinstance(p, ag.Seg)}
-        if inp.hic_agp is None and comps <= set(refs):
-            lower: Dict[str, List[ag.Part]] = {}     # the BAM's references are the input
-        else:
-            used = mh.lift_agps(agps)
-            key = "hic_agp" if "hic_agp" in used else "agp" if "agp" in used else None
-            if key is None:
-                raise ValueError("the Hi-C BAM's references are not the input sequences; "
-                                 "give --hic-agp (or --assembly-agp) mapping them to the input")
-            lower = ag.resolve(used[key], [a for k, a in used.items() if k != key],
-                               stop=set(refs))
-        resolved = ag.compose(top, lower)
-        missing = sorted(o for o in lengths if o not in resolved)
-        if missing:
-            raise ValueError(f"{break_agp} has no object for {len(missing)} sequences "
-                             f"({', '.join(missing[:3])})")
-        lift = ag.Lift(refs, list(lengths), resolved)
-        sha1s = [top.sha1] + [a.sha1 for a in mh.lift_agps(agps).values()]
+        lift, sha1s = break_lift(top, refs, lengths, inp, mh.lift_agps(agps),
+                                 input_contig_lengths(top, results_dir, name))
     else:
-        results_dir = getattr(args, "results_dir", None)
         objects = assessed_order(results_dir, name, lengths) if results_dir else lengths
         lift, sha1s = mh.make_lift(refs, objects, inp, mh.lift_agps(agps))
     lens = [lengths[o] for o in lift.objects]
     fname = f"{name}.{Path(inp.bam).stem}.contacts.npz"
-    own = Path(work_dir) / mh.HIC_DIR / fname
-    cache = own
-    results_dir = getattr(args, "results_dir", None)
+    cache = Path(work_dir) / mh.HIC_DIR / fname
     if not break_agp and results_dir:
         assessed = Path(results_dir) / "misjoin_work" / mh.HIC_DIR / fname
         if hc.cache_current(assessed, inp.bam, lift, lens, sha1s, s.index):
             cache = assessed
     call = (cache, inp.bam, lift, lens, sha1s, s.index, getattr(args, "threads", 4), name)
-    if (executor is not None and cluster_config is not None and cluster_config.enabled
-            and not hc.cache_current(*call[:6])):
-        from dnadis.utils.resource_estimation import estimate_hic_index_resources
 
-        spec = estimate_hic_index_resources(inp.bam, sum(lengths.values()), cluster_config)
-        call = call[:6] + (spec.cores,) + call[7:]
-        index = executor.submit(hc.load_or_build, *call, resource_spec=spec).result()
-    else:
-        index = hc.load_or_build(*call)
-    sh.scorer = hj.JoinScorer(he.HicEvidence(index, s.evidence))
+    def build() -> hj.JoinScorer:
+        c = call
+        if (executor is not None and cluster_config is not None and cluster_config.enabled
+                and not hc.cache_current(*c[:6])):
+            from dnadis.utils.resource_estimation import estimate_hic_index_resources
+
+            spec = estimate_hic_index_resources(inp.bam, sum(lengths.values()), cluster_config)
+            c = c[:6] + (spec.cores,) + c[7:]
+            index = executor.submit(hc.load_or_build, *c, resource_spec=spec).result()
+        else:
+            index = hc.load_or_build(*c)
+        return hj.JoinScorer(he.HicEvidence(index, s.evidence))
+
+    sh.build = build       # the index is loaded (or built) when a join is first scored
     return sh

@@ -589,25 +589,34 @@ def _hic_fill(
     """The fragments of one gap fill that stay, and the linkage evidence of
     each of their joins (one more than fragments), after leaving out a
     fragment of each vetoed join in turn: next to a flank, the fragment;
-    between two fragments, as ``choose_out()`` decides."""
+    between two fragments, as ``choose_out()`` decides (a join it keeps stays
+    on the reference, ``hic_rival_behind``)."""
     from dnadis.hic import joins as hj
-    from dnadis.hic.scaffold_joins import EVIDENCE_HIC, EVIDENCE_REFERENCE, choose_out
+    from dnadis.hic.scaffold_joins import (EVIDENCE_HIC, EVIDENCE_REFERENCE, choose_out,
+                                          kept_on_reference)
 
     chain = list(oriented)
     rows = []
+    kept: Set[Tuple[str, str]] = set()     # vetoed joins choose_out() keeps
     while chain:
         scores = hic.fill(anchor, gap, chain)
-        k = next((i for i, js in enumerate(scores) if js.verdict == hj.VETO), None)
-        if k is None:
+        out = js = None
+        for k, s in enumerate(scores):
+            if s.verdict != hj.VETO or (s.left, s.right) in kept:
+                continue
+            if k == 0:
+                out = chain[0][0]
+            elif k == len(chain):
+                out = chain[-1][0]
+            else:
+                out = choose_out(s, chain[k - 1][0], chain[k][0], [c for c, _ in chain],
+                                 query_lengths, (scores[k - 1].reason, scores[k + 1].reason))
+            if out is not None:
+                js = s
+                break
+            kept.add((s.left, s.right))
+        if out is None:
             break
-        js = scores[k]
-        if k == 0:
-            out = chain[0][0]
-        elif k == len(chain):
-            out = chain[-1][0]
-        else:
-            out = choose_out(js, chain[k - 1][0], chain[k][0], {c for c, _ in chain},
-                             query_lengths)
         unplaced[out] = js.reason
         rows.append(hj.join_row(anchor, "gap_fill", js, f"not_placed:{out}"))
         logger.info(f"Not placing {out} into gap {anchor}:{gap[0] + 1}-{gap[1]}: Hi-C links "
@@ -618,6 +627,11 @@ def _hic_fill(
         return [], []
     evidence = []
     for js in scores:
+        if js.verdict == hj.VETO:          # kept by choose_out(): on the reference
+            js = kept_on_reference(js)
+            logger.warning(f"Gap {anchor}:{gap[0] + 1}-{gap[1]}: join {js.left} - {js.right} "
+                           f"left on the reference: Hi-C links an end to the fragment on the "
+                           f"other side of its own, which may be reversed (see scaffold_joins.tsv)")
         rows.append(hj.join_row(anchor, "gap_fill", js, "joined"))
         evidence.append(EVIDENCE_HIC if js.verdict == hj.ACCEPT else EVIDENCE_REFERENCE)
     hic.add_rows(rows)
@@ -1157,7 +1171,10 @@ def _guard_layout(
     With ``hic`` (a ``hic.scaffold_joins.GroupHic``), the joins of the
     layout left are then scored, and a component of a vetoed join (Hi-C
     links its end elsewhere, or the join rejoins a curator break) is left out
-    too, recorded in ``hic.excluded``; the checks are repeated after each.
+    too, recorded in ``hic.excluded``; after each, the checks are redone from
+    the start on the layout without the components left out for Hi-C (the
+    telomere drops are recomputed, since one may have been beyond the
+    telomere of a component Hi-C left out).
 
     Returns:
         (reversed, out_of_order, telomere_inward): components to reverse
@@ -1177,6 +1194,10 @@ def _guard_layout(
             telomere_inward |= left_out
             continue
         if hic is not None and hic.veto([(c, _FLIP[o] if c in flip else o) for c, o in kept]):
+            # the telomere checks start again on the layout without the
+            # components left out for Hi-C: a component dropped as beyond
+            # the telomere of one Hi-C left out may now stay
+            telomere_inward = {}
             continue
         return flip, out_of_order, telomere_inward
 
@@ -1669,6 +1690,15 @@ def _log_orientation(scaffold_name: str, gh) -> None:
     from dnadis.hic.joins import orientation_rival
 
     for js in gh.orientation_conflicts():
+        if js.reason == "hic_rival_behind":
+            pulled = js.left if js.pulled[0] else js.right
+            rival = js.left_rival if js.pulled[0] else js.right_rival
+            comp = pulled.rsplit(":", 1)[0]
+            logger.warning(
+                f"{scaffold_name}: join {js.left} - {js.right} (obs/exp {js.oe:.2f}) left on "
+                f"the reference: Hi-C links {pulled} to {rival.text()}, behind {comp} in the "
+                f"layout, so {comp} may be reversed (see scaffold_joins.tsv)")
+            continue
         far, near = orientation_rival(js)
         logger.warning(
             f"{scaffold_name}: join {js.left} - {js.right} (obs/exp {js.oe:.2f}) left on the "
@@ -2108,6 +2138,8 @@ def scaffold_chromosomes(
 
     # ---- Second pass: scaffold multi-contig groups (possibly in parallel) ----
     if work_list:
+        if hic is not None:
+            hic.sc()    # load or build the contact index here, not in a worker
         n_jobs = len(work_list)
         if n_jobs == 1:
             # Single job: run directly with all threads, no executor overhead
