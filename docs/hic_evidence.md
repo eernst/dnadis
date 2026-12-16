@@ -206,8 +206,8 @@ inexact at bin edges.
   `hic_ends`-style obs/exp against the background of all end pairs.
   * **Accept**, AGP evidence `proximity_ligation`: obs/exp at or above the background's
     `--hic-accept-percentile` (99th) and mutual best partners (or within 2× of best).
-  * **Veto**: either end's best partner is another end, with power, at ≥ 3× this join's obs/exp.
-    The component is written on its own (`scaffold_exclusion` = `hic_other_partner`), or the
+  * **Veto**: far fewer pairs than a real join of these stretch sizes would have, with power
+    (below). The component is written on its own (`scaffold_exclusion` = `hic_absent`), or the
     fragment is not placed.
   * **Reference only**, AGP evidence `align_genus`: otherwise (weak or uninformative Hi-C).
 * **Locked blocks:** curator joins and Hi-C-supported input adjacencies are never reordered or
@@ -224,11 +224,37 @@ inexact at bin edges.
 * **Stretches.** A component end is the outer min(1 Mb, half the length) of the sequence; ends of
   sequences shorter than two coarse bins (200 kb) are uninformative. A gap flank is up to 1 Mb of
   the anchor beside the gap, stopping at the next gap, and at least one coarse bin.
-* **Rivals** are taken among the ends of sequences of at least `min_end_seq` (1 Mb) on other
-  sequences, with at least `partner_min_pairs`, as for the partner columns; the join's other
-  stretch is left out. "With power" for a veto is a rival at the 95th percentile or above of the
-  background. The thresholds (99th percentile, 2×, 3×, 95th) are constants of `JoinParams`, not
-  options; `dnadis scaffold --no-hic` turns the scoring off.
+* **Matched size.** Obs/exp of adjacent stretches scales as about 1/size (contacts decay as about
+  1/distance), so a join is scored with both stretches clipped to the smaller, in whole coarse
+  bins at the join (`bins`), against a background of all pairs of ends of that many bins of
+  sequences of at least `min_end_seq` (1 Mb). One background is built per size and cached; with
+  100 kb bins and 1 Mb ends there are at most 10.
+* **Rivals** are ends of the same size on other sequences of at least `rival_min_seq` (200 kb),
+  with at least `partner_min_pairs`, plus the two ends of the other sequence of the join (so the
+  far end of a short component is always a candidate: its other orientation); the join's other
+  stretch is left out. An end of a sequence too short for ends of the join's size is scored at its
+  own size (obs/exp with the stretch clipped to it, percentile among ends of that size) and
+  divided by the controls' median adjacent obs/exp at that size over the join's size before it is
+  set against the join (adjacent stretches score higher the smaller they are). A rival "pulls" its stretch when it is at the 95th percentile or above and
+  scores above the join. Rivals decide acceptance (within 2× of both) and orientation, and which
+  component a veto leaves out; they no longer decide whether a veto happens.
+* **Power veto.** The controls are pairs of adjacent stretches of the join's two sizes inside
+  sequences, every max(size) along each sequence, never spanning an input gap, with both stretches
+  at least half the median coverage of such stretches. Each control's pairs divided by its
+  coverage-factor product, times the join's, is what the join would show if real. Missing
+  sequence at a join lowers that (measured on the triploid test assemblies, 1 Mb stretches keep 0.85 of
+  their pairs across 100 kb, 0.42 across 1 Mb, 0.26 across 2 Mb, 0.10 across 5 Mb and 0.035
+  across 10 Mb; 200 kb stretches keep 0.16 across 1 Mb and 0.03 across 5 Mb), so the test is
+  against `absent_ratio` (0.1) of the controls: their counts times 0.1, Poisson or, when they
+  vary more, negative binomial (method of moments), with the mean lowered by 1.645 standard
+  errors, as for reads at a misjoin (`misjoin.reads.p_no_reads()`). The join is vetoed
+  (`hic_absent`) when P(X ≤ observed) ≤ `max_p` (0.001). The test runs only with at least
+  `min_controls` (20) controls and a lowered mean of at least `min_expected` (10) pairs; otherwise
+  the join is `reference` with reason `hic_low_power`. A weak join that is present (more than
+  about 0.1 of an adjacent join's pairs) is never vetoed, nor one whose stretches have too
+  little unique coverage to tell.
+* The thresholds (99th percentile, 2×, 95th, 0.1, 0.001, 10 pairs) are constants of
+  `JoinParams`, not options; `dnadis scaffold --no-hic` turns the scoring off.
 * **Which component a veto leaves out.** When one end is pulled to a rival on another component
   of the same layout (or gap-fill chain), the component it was joined to is its odd partner and
   is left out. The exception is a rival on the pulled component's other neighbor whose join with
@@ -240,7 +266,9 @@ inexact at bin edges.
   left out as beyond the telomere of one Hi-C then left out stays). Hi-C never reverses a
   component.
 * **Orientation.** A join where a stretch's rival is the far end of the other component of the
-  join, scoring above the join, is `reference` with reason `hic_orientation`: never accepted (no
+  join, scoring above the join at the 95th percentile or above (a weaker one is noise between
+  unlinked stretches and must not shield them from a veto), is `reference` with reason
+  `hic_orientation`: never accepted (no
   `proximity_ligation` on an orientation Hi-C does not back) and never vetoed for this; the log
   names the component that may be reversed.
 * **Locked gaps.** Since input sequences are the scaffolder's units, input adjacencies are never
@@ -253,7 +281,7 @@ inexact at bin edges.
   stays open.
 * **Outputs.** Gap lines of accepted joins carry `align_genus;proximity_ligation`; every scored
   join and fill is a row of `<name>.scaffold_joins.tsv`; `scaffold_exclusion` gains
-  `hic_other_partner`, `curator_break`, `hic_gap_supported` and `curator_join_gap`.
+  `hic_absent`, `curator_break`, `hic_gap_supported` and `curator_join_gap`.
 
 ## Validation (SLURM, scratch in `$TMPDIR`)
 
@@ -354,5 +382,4 @@ proposed, and every gap fill, is in `scaffold_joins.tsv`:
   join of the three sets stays at the 99.7th percentile or above, so no accept changes. One veto
   would be lost: at 300 kb the rival of the 1 Mb end beside the 636 kb fragment falls below
   `partner_min_pairs` (10), and the fragment (0 pairs) would be placed on the reference alone.
-  Scoring is unchanged for now; a size-matched comparison needs a rival threshold that scales
-  with the stretch (open).
+  This led to the matched-size accept and the power veto above.

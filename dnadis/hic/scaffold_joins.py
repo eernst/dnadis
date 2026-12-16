@@ -78,7 +78,9 @@ class ScaffoldHic:
                 if self.scorer is None and self.build is not None:
                     build, self.build = self.build, None
                     try:
-                        self.scorer = build()
+                        scorer = build()
+                        scorer.set_gaps(self.gaps)          # no control spans one
+                        self.scorer = scorer                # last: others use it unlocked
                     except Exception as e:      # as a failed setup: reference only
                         logger.warning(f"{self.name}: Hi-C contacts unavailable for "
                                        f"scaffolding; joins rest on the reference alone: {e}")
