@@ -154,16 +154,18 @@ def test_cache_record_is_removed_before_the_bed_is_replaced(tmp_path, monkeypatc
     assert not meta.exists()
 
 
-def test_satellite_only_chromosome_over_cap(tmp_path):
+def test_satellite_only_chromosome_over_cap(tmp_path, monkeypatch):
     """A chromosome more than half satellite, without rDNA, keeps whole GC: in
     the baseline with satellites kept, not in the one without."""
     from dnadis.cli import _gc_without_rdna_arrays
 
+    _no_sd_floor(monkeypatch)
     rng = random.Random(14)
     unit = _random_seq(180, rng)
     seqs = {
         "c1": _random_seq(20_000, rng) + _array(unit, 200, 0.02, rng)[:30_000],  # 60% array
         "c2": _random_seq(30_000, rng) + _array(unit, 60, 0.02, rng)[:10_000],
+        "c3": "AT" * 2_000 + _random_seq(36_000, rng),
     }
     fa = tmp_path / "asm.fa"
     fa.write_text("".join(f">{n}\n{s}\n" for n, s in seqs.items()))
@@ -173,9 +175,31 @@ def test_satellite_only_chromosome_over_cap(tmp_path):
         fa, qry_gc, lengths, {}, set(lengths), set(lengths), max_gap=25_000,
         fallback_mean=None, fallback_std=None, satellite_cache=tmp_path / "asm.satellites.bed")
     assert "c1" not in res.gc_ex
+    assert res.sat_masked == {"c2", "c3"}
+    assert res.mean == pytest.approx((_gc(seqs["c2"][:30_000]) + qry_gc["c3"]) / 2, abs=1e-6)
+    assert res.whole_mean == pytest.approx(sum(qry_gc.values()) / 3)
+
+    # One chromosome left without satellites: the baseline with them for all
+    two = {n: seqs[n] for n in ("c1", "c2")}
+    res = _gc_without_rdna_arrays(
+        fa, qry_gc, lengths, {}, set(two), set(two), max_gap=25_000,
+        fallback_mean=None, fallback_std=None, satellite_cache=tmp_path / "asm2.satellites.bed")
     assert res.sat_masked == {"c2"}
-    assert res.mean == pytest.approx(_gc(seqs["c2"][:30_000]), abs=1e-6)
+    assert (res.mean, res.std) == (res.whole_mean, res.whole_std)
     assert res.whole_mean == pytest.approx((qry_gc["c1"] + qry_gc["c2"]) / 2)
+
+
+def test_masked_gc_baseline_problem():
+    from dnadis.cli import _masked_gc_baseline_problem
+
+    whole = {"a": 0.44, "b": 0.45, "c": 0.46}
+    assert not _masked_gc_baseline_problem({"a": 0.44, "b": 0.45}, 0.007, whole, 0.01, "x")
+    assert _masked_gc_baseline_problem({"a": 0.44}, 0.0, whole, 0.01, "x")  # n < 2
+    assert _masked_gc_baseline_problem({}, 0.0, {"a": 0.44}, 0.0, "x")  # nothing to judge by
+    # SD under the floor, the baseline with satellites above it
+    assert _masked_gc_baseline_problem({"a": 0.4500, "b": 0.4505}, 0.0004, whole, 0.01, "x")
+    # Both under the floor: neither is judged by, keep the masked one
+    assert not _masked_gc_baseline_problem({"a": 0.4500, "b": 0.4505}, 0.0004, whole, 0.0005, "x")
 
 
 def test_no_chromosomes_falls_back_to_both_reference_baselines(tmp_path):
@@ -220,12 +244,19 @@ def _gc(s):
     return sum(b in "GC" for b in s) / len(s)
 
 
-def test_gc_mask_unions_rdna_and_satellites(tmp_path):
+def _no_sd_floor(monkeypatch):
+    """Random test sequences all have GC ~0.5, an SD under MIN_GC_STD."""
+    from dnadis.classification import classifier
+    monkeypatch.setattr(classifier, "MIN_GC_STD", 0.0)
+
+
+def test_gc_mask_unions_rdna_and_satellites(tmp_path, monkeypatch):
     """_gc_without_rdna_arrays() leaves both kinds of array out; a contig
     over the cap together keeps its rDNA mask alone, and is compared with the
     baseline that keeps satellites."""
     from dnadis.cli import _gc_without_rdna_arrays
 
+    _no_sd_floor(monkeypatch)
     fa, seqs, hits = _two_kinds_fasta(tmp_path)
     c1, c2, c3, c4 = (seqs[n] for n in ("c1", "c2", "c3", "c4"))
     lengths = {n: len(s) for n, s in seqs.items()}
@@ -294,13 +325,14 @@ def test_reference_gc_without_satellites(tmp_path, monkeypatch):
     assert _ref_gc_without_satellites(ref, whole, prefix) == pytest.approx(out)
 
 
-def test_reference_gc_baselines(tmp_path):
+def test_reference_gc_baselines(tmp_path, monkeypatch):
     """prepare_reference()'s baselines: satellites left out for confidence,
     kept for the second pair; with every chromosome over the cap, both keep
     them."""
     from dnadis.cli import _ref_gc_baselines
     from dnadis.utils.sequence_utils import calculate_gc_stats
 
+    _no_sd_floor(monkeypatch)
     rng = random.Random(16)
     unit = "AATTTTAAAATATTTATAAAATTTA" + _random_seq(155, rng)  # AT-rich
     seqs = {

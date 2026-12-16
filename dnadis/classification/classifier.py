@@ -1667,11 +1667,15 @@ def fragment_debris_min_identity_for(
     return float(value)
 
 
+# Smallest baseline SD gc_deviation() judges by
+MIN_GC_STD = 0.001
+
+
 def gc_deviation(gc: Optional[float], mean: Optional[float],
                  std: Optional[float]) -> Optional[float]:
     """|gc - mean| in units of ``std``; None when an input is missing or
-    ``std`` is below 0.001 (a meaningless baseline)."""
-    if gc is None or mean is None or std is None or std < 0.001:
+    ``std`` is below MIN_GC_STD (a meaningless baseline)."""
+    if gc is None or mean is None or std is None or std < MIN_GC_STD:
         return None
     return abs(gc - mean) / std
 
