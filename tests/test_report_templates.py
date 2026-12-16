@@ -940,3 +940,30 @@ def test_sparse_heterozygosity_columns_are_read_as_numbers(tmp_path):
     proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip().splitlines()[-1] == "numeric 0.00125"
+
+
+def test_assembly_heterozygosity_reaches_the_report(tmp_path, monkeypatch):
+    """The run's heterozygosity fills the report's param; refreshing a report
+    generated before the param existed leaves it empty."""
+    import refresh_reports
+    from dnadis.output import plotting
+
+    monkeypatch.setattr(plotting, "_check_r_dependencies", lambda: True)
+    monkeypatch.setattr(plotting, "_render_rmd", lambda *a, **k: True)
+    prefix = tmp_path / "asm"
+    tsvs = [tmp_path / f"{n}.tsv" for n in ("s", "r", "g", "e", "m")]
+    for t in tsvs:
+        t.write_text("")
+    assert plotting.run_assembly_report(*tsvs, prefix, 1_000_000, "x", "nucleotide",
+                                        heterozygosity=0.000512)
+    generated = Path(str(prefix) + ".assembly_report.Rmd").read_text()
+    assert 'heterozygosity: "0.000512"' in generated
+
+    template = (REPORTS_DIR / "assembly_report.tmpl.Rmd").read_text()
+    values = refresh_reports.build_placeholder_values(
+        "assembly_report", prefix, template, generated, REPORTS_DIR)
+    assert values["__HET__"] == "0.000512"
+    older = generated.replace('  heterozygosity: "0.000512"\n', "")
+    values = refresh_reports.build_placeholder_values(
+        "assembly_report", prefix, template, older, REPORTS_DIR)
+    assert values["__HET__"] == ""

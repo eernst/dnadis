@@ -1472,7 +1472,7 @@ if (has_subgenomes) {
 } else {
   ref_label <- stringr::str_wrap(
     paste0("Reference: ", if (nzchar(params$reference_name)) params$reference_name else "\u2014"),
-    width = 28)
+    width = 40)
   df_id_assigned <- df_plot %>%
     filter(!is.na(best_identity), assigned_ref_id != "NA") %>%
     mutate(assigned_bin = factor(ref_label, levels = ref_label))
@@ -1550,6 +1550,8 @@ cat('\n## Per-Chromosome Summary\n')
 ```
 
 ```{r chr_assignment_table, eval=nrow(chr_df)>0}
+# Per-chromosome heterozygosity is shown from this many sampled bases up
+het_min_callable_bp <- 2e5
 chr_tbl <- chr_df %>%
   mutate(
     length_mb = length / 1e6,
@@ -1563,7 +1565,12 @@ chr_tbl <- chr_df %>%
     tel_3p = if (has_telomeres) has_3p_telomere else NA_character_,
     full_len = if (has_chromosome_scale) is_chromosome_scale else NA_character_,
     gaps = n_gaps,
-    het = if ("heterozygosity" %in% names(.)) suppressWarnings(as.numeric(heterozygosity)) else NA_real_,
+    # Left empty where fewer than het_min_callable_bp were sampled: the
+    # estimate takes stretches of up to 100 kb spread over all chromosomes,
+    # so a short chromosome can rest on one stretch and a few sites
+    het = if (all(c("heterozygosity", "het_callable_bp") %in% names(.)))
+      if_else(coalesce(as.numeric(het_callable_bp), 0) >= het_min_callable_bp,
+              as.numeric(heterozygosity), NA_real_) else NA_real_,
     subgenome_col = if (has_subgenomes) assigned_subgenome else NA_character_
   )
 
