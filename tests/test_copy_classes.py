@@ -373,6 +373,61 @@ def test_heterozygosity_in_processes_matches_one(tmp_path, monkeypatch):
     assert H.estimate_heterozygosity(bam, bed, ["chr1"], baseline=21.0, threads=3) == one
 
 
+def test_heterozygosity_worker_error_gives_no_estimate(tmp_path, monkeypatch):
+    """An alignment the worker processes cannot read gives no estimate, and
+    the processes take contiguous runs of the stretches."""
+    pysam = pytest.importorskip("pysam")
+    from dnadis.analysis import heterozygosity as H
+    bam, bed = _two_allele_bam(pysam, tmp_path)
+    cut = H.sample_blocks
+    monkeypatch.setattr(H, "sample_blocks", lambda w, t: cut(w, t, block_bp=400))
+    assert H.estimate_heterozygosity(tmp_path / "missing.bam", bed, ["chr1"],
+                                     baseline=21.0, threads=2) is None
+
+    seen = []
+
+    def record(bam_path, reference, blocks, min_depth):
+        seen.append(list(blocks))
+        return H._count_blocks(bam_path, reference, blocks, min_depth)
+
+    class Pool:
+        def __init__(self, max_workers, mp_context):
+            pass
+
+        def submit(self, fn, *a):
+            from concurrent.futures import Future
+            f = Future()
+            f.set_result(record(*a))
+            return f
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            pass
+
+    import concurrent.futures
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", Pool)
+    one = H.estimate_heterozygosity(bam, bed, ["chr1"], baseline=21.0)
+    assert H.estimate_heterozygosity(bam, bed, ["chr1"], baseline=21.0, threads=2) == one
+    # 8 stretches, 2 processes x CHUNKS_PER_WORKER runs, in genome order
+    assert [len(c) for c in seen] == [1] * 8
+    assert [c[0][1] for c in seen] == sorted(c[0][1] for c in seen)
+    seen.clear()
+    monkeypatch.setattr(H, "CHUNKS_PER_WORKER", 2)
+    H.estimate_heterozygosity(bam, bed, ["chr1"], baseline=21.0, threads=3)
+    assert [len(c) for c in seen] == [2, 2, 1, 1, 1, 1]
+    assert [b for c in seen for b in c] == cut(H.single_copy_windows(bed, ["chr1"], 21.0),
+                                               H.TARGET_BP, block_bp=400)
+
+
+def test_heterozygosity_job_threads():
+    from dnadis.cli import heterozygosity_job
+    from dnadis.utils.distributed import ClusterConfig
+    assert heterozygosity_job(False, None, 12) == (None, 12)
+    spec, threads = heterozygosity_job(True, ClusterConfig(enabled=True), 12)
+    assert spec.cores == threads == 8 and spec.job_name == "heterozygosity"
+    spec, threads = heterozygosity_job(True, ClusterConfig(enabled=True, max_threads=4), 12)
+    assert spec.cores == threads == 4
+
+
 def test_strand_balance_and_fisher_exact():
     from dnadis.analysis.heterozygosity import fisher_exact, strand_balanced
     assert fisher_exact(3, 1, 1, 3) == pytest.approx(0.4857, abs=1e-4)
@@ -403,6 +458,22 @@ def test_old_heterozygosity_record_is_not_reused(tmp_path):
     assert (est.het_sites, est.strand_biased) == (4, 13)
 
 
+def test_heterozygosity_record_of_another_sample_size_is_noted(tmp_path, monkeypatch):
+    import json
+    from dnadis.analysis import heterozygosity as H
+    notes = []
+    monkeypatch.setattr(H.logger, "info", notes.append)
+    rec = tmp_path / "heterozygosity.json"
+    base = {"key": "k", "rules": H.RULES_VERSION, "het_sites": 4, "callable_bp": 8_000_000,
+            "windows": 260}
+    rec.write_text(json.dumps(base))
+    assert H.cached_heterozygosity(rec).het_sites == 4
+    assert len(notes) == 1 and "sample of 10 Mb (now 50 Mb)" in notes[0]
+    rec.write_text(json.dumps({**base, "target_bp": H.TARGET_BP}))
+    assert H.cached_heterozygosity(rec).het_sites == 4
+    assert len(notes) == 1
+
+
 def test_heterozygosity_record_from_older_rules_is_recomputed(tmp_path):
     pysam = pytest.importorskip("pysam")
     import json
@@ -425,6 +496,7 @@ def test_heterozygosity_record_from_older_rules_is_recomputed(tmp_path):
     assert (est.het_sites, est.callable_bp) == (1, 1_000)
     d = json.loads(rec.read_text())
     assert d["rules"] == H.RULES_VERSION and d["het_sites"] == 1
+    assert d["target_bp"] == H.TARGET_BP
     assert H.cached_heterozygosity(rec).het_sites == 1
 
 
