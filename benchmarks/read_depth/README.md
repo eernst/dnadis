@@ -1,4 +1,4 @@
-# Read-depth phase: speed benchmark (maize L53)
+# Read-depth phase: speed benchmark (a maize assembly)
 
 What the read-depth phase (phase 2; phase 13 when benchmarked) costs, piece by piece, and which changes speed it up
 without changing what dnadis reports beyond sampling noise.
@@ -19,8 +19,8 @@ read evidence for the misjoin check.
 
 ## Setup
 
-- Assembly: `l53-cshl-1.0.polished.fa.gz` (maize L53, 2.43 Gb, 99 contigs:
-  10 chromosomes, 89 unplaced scaffolds).
+- Assembly: a polished maize assembly (2.43 Gb, 99 contigs: 10 chromosomes,
+  89 unplaced scaffolds).
 - Reads: ONT R10.4.1 SUP v5.2.0, ULK libraries from 4 runs, reads ≥ 5 kb,
   merged into one BGZF FASTQ in run order: 116.4 Gb, 3.93 M reads (46× by
   mapped bases), 82 GB compressed.

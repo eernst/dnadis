@@ -235,7 +235,7 @@ class TestContigEnds:
         assert _call(tmp_path, rows, {"open1l": L}, max_end_gap=5_000).chrC_contig == "open1l"
 
     def test_unclosed_minus_strand_contig(self, tmp_path):
-        """sc566-like: the contig reads the reference backwards from 82 kb
+        """The contig reads the reference backwards from 82 kb
         through the IRa, the SSC and part of the IRb, missing ref 82-88 kb."""
         L = CHRC - 6_000
         rows = [_hsp("rev1l", "chrC", 1, LSC_END, LSC_END, 1),
@@ -298,7 +298,7 @@ class TestContigEnds:
         assert calls.hits["pad1l"].unit.ref_coverage == pytest.approx(1.0)
 
     def test_end_piece_aligning_elsewhere_is_not_an_overlap(self, tmp_path):
-        """la0077-like: an unclosed contig (ref 7001-140000) whose first 2 kb
+        """An unclosed contig (ref 7001-140000) whose first 2 kb
         align 50 kb away.  The ends look 48 kb overlapped, but no one-copy
         unit fits."""
         L = 2_000 + CHRC - 7_000

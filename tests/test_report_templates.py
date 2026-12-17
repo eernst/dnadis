@@ -396,11 +396,11 @@ def test_read_reference_compleasm(tmp_path):
             summary_path=tmp_path / "summary.txt")
 
     tsv = tmp_path / "ref.tsv"
-    write_reference_compleasm_tsv(tsv, "BTx623 v5.1", res(8), None)
+    write_reference_compleasm_tsv(tsv, "sorghum reference v1", res(8), None)
     script = f"""
 suppressMessages({{library(dplyr); source("{REPORTS_DIR / 'common.R'}")}})
 r <- read_reference_compleasm("{tsv}")
-stopifnot(r$reference == "BTx623 v5.1", r$lineage == "poales_odb10",
+stopifnot(r$reference == "sorghum reference v1", r$lineage == "poales_odb10",
           r$chrs_S == 80, r$chrs_N == 10, is.na(r$non_S))
 stopifnot(is.null(read_reference_compleasm("")),
           is.null(read_reference_compleasm("{tmp_path / 'missing.tsv'}")))

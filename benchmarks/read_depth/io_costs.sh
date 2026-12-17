@@ -3,7 +3,7 @@
 set -uo pipefail
 out=$1; reads=$2; gsize=$3
 repo=${DNADIS_REPO:?set DNADIS_REPO to the dnadis checkout}
-env_bin=${DNADIS_ENV_BIN:-/grid/martienssen/home/eernst/miniconda3/envs/dnadis/bin}
+env_bin=${DNADIS_ENV_BIN:-${CONDA_PREFIX:?set DNADIS_ENV_BIN or activate the dnadis env}/bin}
 export PATH=$env_bin:$PATH PYTHONPATH=$repo
 mkdir -p "$out"; cd "$out"
 rs="python -m dnadis.analysis.read_stream"

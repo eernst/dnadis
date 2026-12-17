@@ -76,8 +76,8 @@ def _macro_row(
 # Off-target gate tests
 # ---------------------------------------------------------------------------
 
-def test_lm7210_marginal_evidence_no_translocation():
-    """The lm7210 chr12→chr1 case: 2 chains, 1+1 genes, ~771 bp matches,
+def test_marginal_evidence_no_translocation():
+    """A chr12→chr1 case: 2 chains, 1+1 genes, ~771 bp matches,
     52 kb genomic span. Should NOT produce any translocation call after
     union_bp/gene/segment gates are applied.
     """

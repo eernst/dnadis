@@ -711,9 +711,9 @@ def test_build_outgroup_only_leaves_pools_when_no_subgenome_suffix(tmp_path):
         ("g2", "Complete", "ctg000002", 1, 100, "+", 90.0, 99),
         ("g3", "Duplicated", "ctg000003", 1, 100, "+", 90.0, 99),
     ])
-    leaves = build_outgroup_only_leaves("la6002", _mk_compleasm(ft, n_total=10))
+    leaves = build_outgroup_only_leaves("outgroup1", _mk_compleasm(ft, n_total=10))
     assert len(leaves) == 1
-    assert leaves[0].leaf.label == "la6002"  # bare name, no suffix
+    assert leaves[0].leaf.label == "outgroup1"  # bare name, no suffix
     assert leaves[0].leaf.ref_subgenome is None
     assert leaves[0].leaf.query_subgenome is None
     assert leaves[0].single_copy_genes() == {"g1", "g2", "g3"}

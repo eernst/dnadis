@@ -3,9 +3,9 @@
 A satellite array (a maize knob of 180 bp knob180 units, a centromeric CentC
 array, a subtelomeric array) is AT- or GC-rich and can be tens of megabases
 long, so it moves a chromosome's GC by several standard deviations without
-saying anything about whether the chromosome is assigned correctly. In L53
-maize, 61 Mb of arrays on chr8 (most of it an expanded chr8L knob) put chr8
-2.3 SD from the reference baseline; without them, 0.6.
+saying anything about whether the chromosome is assigned correctly. In one
+maize assembly, 61 Mb of arrays on one chromosome (most of it an expanded
+knob) put it 2.3 SD from the reference baseline; without them, 0.6.
 
 Arrays are found from the sequence alone, with no repeat library: in each
 window, a tandem array repeats its k-mers once per unit, so few of the
