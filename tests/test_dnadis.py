@@ -1958,6 +1958,188 @@ def test_compute_collinearity_score_mixed_strands():
     assert abs(score - 0.5) < 0.01
 
 
+def test_compute_collinearity_score_expanded_repeat_array():
+    """An array expanded in the query re-aligns the reference's array many
+    times, out of order and on both strands; those blocks are left out."""
+    from dnadis.alignment.chain_parsing import compute_collinearity_score
+
+    rows = [
+        _make_macro_row("ctg1", "chr1A", "+", 0, 1_000_000, 900_000, 0, 1_000_000),
+        # Reference array at 1.0-1.5 Mb, aligned once by its largest block
+        _make_macro_row("ctg1", "chr1A", "+", 1_000_000, 1_500_000, 400_000, 1_000_000, 1_500_000),
+        _make_macro_row("ctg1", "chr1A", "+", 4_000_000, 5_000_000, 900_000, 1_500_000, 2_500_000),
+    ]
+    # 2.5 Mb of extra array copies between them in the query, shuffled
+    starts = [1_300_000, 1_050_000, 1_400_000, 1_100_000, 1_250_000, 1_150_000, 1_350_000, 1_200_000]
+    for i, rs in enumerate(starts):
+        q = 1_500_000 + i * 300_000
+        strand = "-" if i % 2 else "+"
+        rows.append(_make_macro_row("ctg1", "chr1A", strand, q, q + 100_000, 90_000, rs, rs + 100_000))
+    assert compute_collinearity_score(rows, "ctg1", "chr1A") == 1.0
+
+
+def test_compute_collinearity_score_inversion_kept():
+    """An inverted block on reference sequence no other block covers still
+    counts as discordant; one overlapping a larger block by under half too."""
+    from dnadis.alignment.chain_parsing import compute_collinearity_score
+
+    rows = [
+        _make_macro_row("ctg1", "chr1A", "+", 0, 100000, 100000, 0, 100000),
+        # Inverted, overlapping the first block's reference by 40%
+        _make_macro_row("ctg1", "chr1A", "-", 100000, 200000, 50000, 60000, 160000),
+        _make_macro_row("ctg1", "chr1A", "+", 200000, 300000, 100000, 200000, 300000),
+    ]
+    # Both pairs cross the inversion: weight 50k each, both discordant
+    assert compute_collinearity_score(rows, "ctg1", "chr1A") == 0.0
+
+
+def _with_ivs(row, ref_ivs):
+    """A macro row with merged reference intervals (row[19]) and the query
+    span as its merged query interval (row[20])."""
+    return row + (tuple(ref_ivs), ((row[7], row[8]),))
+
+
+def test_compute_collinearity_score_inversion_in_chain_gap():
+    """A chain's ref_start..ref_end can span reference it never aligned. An
+    inverted block in that gap, with one more block there, is scored with the
+    merged intervals (two blocks deep); the range would make it three deep
+    and drop it as an array copy."""
+    from dnadis.alignment.chain_parsing import compute_collinearity_score
+
+    chain = _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 0, 1_900_000, 1_800_000, 0, 2_000_000),
+                      [(0, 900_000), (1_100_000, 2_000_000)])
+    big = _with_ivs(_make_macro_row("ctg1", "chr1A", "-", 1_950_000, 2_150_000, 200_000,
+                                    900_000, 1_100_000), [(900_000, 1_100_000)])
+    inv = _with_ivs(_make_macro_row("ctg1", "chr1A", "-", 2_200_000, 2_350_000, 150_000,
+                                    920_000, 1_070_000), [(920_000, 1_070_000)])
+    tail = _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 2_400_000, 3_300_000, 900_000,
+                                     2_100_000, 3_000_000), [(2_100_000, 3_000_000)])
+    # big and inv are two blocks on 0.9-1.1 Mb: both scored.
+    # Pairs: chain|big 200k (strand change), big|inv 150k ("-": 995k < 1000k,
+    # concordant), inv|tail 150k (strand change) -> 150/500
+    assert compute_collinearity_score([chain, big, inv, tail], "ctg1", "chr1A") == \
+        pytest.approx(0.3)
+    # Without row[19] the chain's range covers the gap: three deep and covered
+    # by the chain, so both inverted blocks are dropped and the inversion is
+    # missed
+    plain = [r[:19] for r in (chain, big, inv, tail)]
+    assert compute_collinearity_score(plain, "ctg1", "chr1A") == 1.0
+
+
+def test_drop_array_copies_needs_kept_coverage_inside_the_array():
+    """A block half duplicating a kept block outside any array and half in an
+    array no kept block covers is not an array copy: it is scored."""
+    from dnadis.alignment.chain_parsing import _collin_block, _drop_array_copies
+
+    a = _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 0, 1_000_000, 1_000_000, 0, 1_000_000),
+                  [(0, 1_000_000)])
+    x = _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 1_000_000, 1_200_000, 200_000,
+                                  0, 2_100_000), [(0, 100_000), (2_000_000, 2_100_000)])
+    b = _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 1_200_000, 1_290_000, 90_000,
+                                  2_000_000, 2_090_000), [(2_000_000, 2_090_000)])
+    c = _with_ivs(_make_macro_row("ctg1", "chr1A", "-", 1_300_000, 1_380_000, 80_000,
+                                  2_010_000, 2_090_000), [(2_010_000, 2_090_000)])
+    blocks = [_collin_block(r) for r in (a, x, b, c)]
+    kept = _drop_array_copies(blocks)
+    assert blocks[1] in kept  # x: its array half is not covered by a kept block
+    # c: its array sequence is covered by the larger x and b
+    assert blocks[3] not in kept
+
+
+def test_collinearity_uses_aligned_interval_midpoint():
+    """A chain joining hits at 1 and 9 Mb is placed by its aligned bp, not
+    the 5 Mb midpoint of its range."""
+    from dnadis.alignment.chain_parsing import _collin_block
+
+    row = _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 0, 500_000, 500_000, 1_000_000,
+                                    10_000_000),
+                    [(1_000_000, 1_400_000), (9_900_000, 10_000_000)])
+    assert _collin_block(row).ref_mid == pytest.approx((1_200_000 * 4 + 9_950_000) / 5)
+    assert _collin_block(row[:19]).ref_mid == 5_500_000
+
+
+def test_protein_collinearity_uses_contig_strand():
+    """In protein mode every chain of a pair carries the contig-level strand
+    (row[5]), and collinearity scores with it: a reverse contig whose short
+    chains would vote either way by gene order stays collinear."""
+    from dnadis.alignment.chain_parsing import (
+        _chains_to_evidence_and_segments, collinearity_from_rows,
+    )
+    from dnadis.models import Block
+
+    def blk(qs, rs, gene):
+        return Block(qs=qs, qe=qs + 3000, rs=rs, re=rs + 3000, matches=2700,
+                     aln_len=3000, mapq=60, strand="+", gene_id=gene)
+
+    # reverse contig: the query advances while the reference goes back; one
+    # chain of two genes at one query position gives no vote of its own
+    blks = [blk(i * 100_000, 9_000_000 - i * 100_000, f"g{i}") for i in range(10)]
+    blks += [blk(3_000_000, 5_000_000, "h1"), blk(3_000_050, 5_100_000, "h2")]
+    ev = _chains_to_evidence_and_segments(
+        {("ctg1", "chr1", "+"): blks}, {"ctg1": 4_000_000}, {}, 200_000, 400_000,
+        150_000, 0.0, 3, "matches", 0, "all", segments_strand_from_blocks=False,
+        infer_strand_from_coords=True)
+    rows = ev.macro_block_rows
+    assert {r[5] for r in rows} == {"-"} and {len(r) for r in rows} == {21}
+    assert collinearity_from_rows(rows)[0] == 1.0
+
+
+def test_collinearity_confidence():
+    from types import SimpleNamespace
+    from dnadis.classification.classifier import (
+        collinearity_block_count, collinearity_confidence,
+    )
+    # lift medium to high, not when the GC deviation lowered it
+    assert collinearity_confidence("medium", 0.95, 5) == "high"
+    assert collinearity_confidence("medium", 0.95, 5, gc_demoted=True) == "medium"
+    assert collinearity_confidence("medium", 0.95, 4) == "medium"
+    assert collinearity_confidence("low", 0.95, 9) == "low"
+    # lower
+    assert collinearity_confidence("high", 0.4, 5) == "medium"
+    assert collinearity_confidence("medium", 0.4, 5) == "low"
+    assert collinearity_confidence("high", 0.2, 10) == "low"
+    assert collinearity_confidence("high", 0.2, 9) == "medium"
+    assert collinearity_confidence("high", 0.2, 2) == "high"
+    assert collinearity_confidence("high", None, 20) == "high"
+    # the gate counts the blocks scored, else all kept chains
+    ev = SimpleNamespace(qr_collinearity_blocks={("c", "r"): 4},
+                         qr_nchains_kept={("c", "r"): 12})
+    assert collinearity_block_count(ev, "c", "r") == 4
+    assert collinearity_block_count(ev, "c", "x") == 0
+    ev.qr_collinearity_blocks = None
+    assert collinearity_block_count(ev, "c", "r") == 12
+
+
+def test_compute_collinearity_score_duplication_kept():
+    """Two copies of one reference stretch (a duplication, a haplotig joined
+    into a chromosome) are both scored: the extra copy breaks the order."""
+    from dnadis.alignment.chain_parsing import compute_collinearity_score
+
+    rows = [
+        _make_macro_row("ctg1", "chr1A", "+", 0, 1_000_000, 1_000_000, 0, 1_000_000),
+        _make_macro_row("ctg1", "chr1A", "+", 1_000_000, 2_000_000, 1_000_000, 1_000_000, 2_000_000),
+        # Second copy of 0.2-0.7 Mb after the second block
+        _make_macro_row("ctg1", "chr1A", "+", 2_000_000, 2_500_000, 500_000, 200_000, 700_000),
+        _make_macro_row("ctg1", "chr1A", "+", 2_500_000, 3_500_000, 1_000_000, 2_000_000, 3_000_000),
+    ]
+    # Pairs: 1 Mb in order, 0.5 Mb out of order (the copy), 0.5 Mb in order
+    assert compute_collinearity_score(rows, "ctg1", "chr1A") == pytest.approx(0.75)
+
+
+def test_collinearity_from_rows_counts_kept_blocks():
+    """The block count returned with the score leaves out array copies, so
+    the confidence lift (>= 5 blocks) cannot rest on one block."""
+    from dnadis.alignment.chain_parsing import collinearity_from_rows
+
+    rows = [_make_macro_row("ctg1", "chr1A", "+", 0, 500_000, 500_000, 0, 500_000)]
+    for i in range(7):
+        q = 600_000 + i * 200_000
+        rows.append(_make_macro_row("ctg1", "chr1A", "-" if i % 2 else "+", q, q + 100_000,
+                                    100_000, 100_000 + i * 30_000, 200_000 + i * 30_000))
+    score, n_blocks = collinearity_from_rows(rows)
+    assert (score, n_blocks) == (1.0, 1)
+
+
 def test_macro_block_rows_ref_coords():
     """Test that macro_block_rows from PAF parsing include ref_start/ref_end."""
     ev = dnadis.parse_paf_chain_evidence_and_segments(
