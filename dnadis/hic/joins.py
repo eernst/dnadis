@@ -52,10 +52,16 @@ low-MAPQ sequence) the join cannot be tested.
 * ``accept``: percentile >= ``accept_percentile`` and, for both stretches, the
   join scores at least 1 / ``best_within`` of the rival.
 * ``veto`` with reason ``hic_absent``: not accepted, and fewer pairs than a
-  real join would have, with power (above).  Which component a veto leaves
-  out is the scaffolder's choice (``scaffold_joins.choose_out()``), from the
-  stretches ``pulled`` by a strong rival (percentile >= ``veto_percentile``,
-  above the join).
+  real join would have, with power (above).
+* ``veto`` with reason ``hic_other_partner``: not accepted, the power test
+  can test the join (``rival_needs_power``), and a stretch's rival is strong
+  (percentile >= ``veto_percentile``) and scores at least
+  ``rival_veto_ratio`` times the join, both at the join's matched size: a
+  misplaced component next to its true neighbor's neighbor still has many
+  pairs, too many for the power veto, but fewer than its true neighbor.
+  Which component either veto leaves out is the scaffolder's choice
+  (``scaffold_joins.choose_out()``), from the stretches ``pulled`` by a
+  strong rival (percentile >= ``veto_percentile``, above the join).
 * ``reference``: otherwise (Hi-C neither confirms nor refutes the join);
   reason ``hic_low_power`` when the veto test had no power.
 * ``uninformative``: a stretch shorter than one coarse bin (a sequence
@@ -78,6 +84,18 @@ REFERENCE = "reference"
 UNINFORMATIVE = "uninformative"
 REASON_ABSENT = "hic_absent"
 REASON_LOW_POWER = "hic_low_power"
+REASON_OTHER_PARTNER = "hic_other_partner"
+
+# why a vetoed join leaves a component out, for log lines
+VETO_WHY = {
+    "curator_break": "it would rejoin a curator break",
+    REASON_ABSENT: "Hi-C has far fewer pairs across the join than adjacent sequence has",
+    REASON_OTHER_PARTNER: "Hi-C links its end to another sequence end several times more",
+}
+
+
+def veto_why(reason: str) -> str:
+    return VETO_WHY.get(reason, f"Hi-C vetoes the join ({reason})")
 
 
 @dataclass
@@ -91,6 +109,12 @@ class JoinParams:
     # a rival at this percentile or above, scoring above the join, "pulls"
     # its stretch (which component a veto leaves out)
     veto_percentile: float = 95.0
+    # rival veto: a strong rival (as above) scoring at least this many times
+    # the join at the join's matched size; only for a join the power test
+    # can test (``rival_needs_power``), so a stretch with too few unique
+    # pairs to score anything is not vetoed for scoring low against a rival
+    rival_veto_ratio: float = 3.0
+    rival_needs_power: bool = True
     # power veto: a join keeping at most ``absent_ratio`` of an adjacent
     # join's pairs (missing sequence of ~5 Mb between 1 Mb stretches, or
     # ~1.5 Mb between 200 kb ones, keeps about 0.1) with chance at most
@@ -531,10 +555,15 @@ class JoinScorer:
             js.verdict = ACCEPT
             return js
         js.power = self.power(x, y)
-        if not js.power.testable(self.p):
-            js.reason = REASON_LOW_POWER
-        elif js.power.p <= self.p.max_p:
+        testable = js.power.testable(self.p)
+        if testable and js.power.p <= self.p.max_p:
             js.verdict, js.reason = VETO, REASON_ABSENT
+        elif (testable or not self.p.rival_needs_power) and any(
+                strong and r.ratio(oe) >= self.p.rival_veto_ratio
+                for r, strong in zip((rx, ry), js.pulled)):
+            js.verdict, js.reason = VETO, REASON_OTHER_PARTNER
+        elif not testable:
+            js.reason = REASON_LOW_POWER
         return js
 
 

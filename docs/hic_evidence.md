@@ -207,8 +207,9 @@ inexact at bin edges.
   * **Accept**, AGP evidence `proximity_ligation`: obs/exp at or above the background's
     `--hic-accept-percentile` (99th) and mutual best partners (or within 2× of best).
   * **Veto**: far fewer pairs than a real join of these stretch sizes would have, with power
-    (below). The component is written on its own (`scaffold_exclusion` = `hic_absent`), or the
-    fragment is not placed.
+    (`hic_absent`), or a strong rival scoring at least 3× the join at the same size
+    (`hic_other_partner`; below). The component is written on its own (`scaffold_exclusion` =
+    the reason), or the fragment is not placed.
   * **Reference only**, AGP evidence `align_genus`: otherwise (weak or uninformative Hi-C).
 * **Locked blocks:** curator joins and Hi-C-supported input adjacencies are never reordered or
   reoriented, and no fragment is placed into their gaps. Curator breaks are never rejoined: a
@@ -237,7 +238,8 @@ inexact at bin edges.
   divided by the controls' median adjacent obs/exp at that size over the join's size before it is
   set against the join (adjacent stretches score higher the smaller they are). A rival "pulls" its stretch when it is at the 95th percentile or above and
   scores above the join. Rivals decide acceptance (within 2× of both) and orientation, and which
-  component a veto leaves out; they no longer decide whether a veto happens.
+  component a veto leaves out, and a strong one well above the join vetoes it (rival veto,
+  below).
 * **Power veto.** The controls are pairs of adjacent stretches of the join's two sizes inside
   sequences, every max(size) along each sequence, never spanning an input gap, with both stretches
   at 0.5–2× the median coverage of such stretches. Each control's pairs divided by its
@@ -257,7 +259,17 @@ inexact at bin edges.
   the join is `reference` with reason `hic_low_power`. A weak join that is present (more than
   about 0.1 of an adjacent join's pairs) is never vetoed, nor one whose stretches have too
   little unique coverage to tell.
-* The thresholds (99th percentile, 2×, 95th, 0.1, 0.001, 10 pairs, coverage cap 2×) are constants of
+* **Rival veto.** A join that is not accepted, whose power test can test it (as above), and where
+  a stretch's rival pulls it (95th percentile or above) and scores at least `rival_veto_ratio`
+  (3) times the join, both at the join's matched size (a shorter rival end at its own size,
+  through the size factor), is vetoed too (`hic_other_partner`). A component placed next to its
+  true neighbor's neighbor keeps many pairs, too many for the power veto (about 0.4 of an
+  adjacent join's across 1 Mb), but its true neighbor scores several times more. Matched size
+  removes the bias that made the earlier rival veto unreliable, a 1 Mb rival set against a short
+  join stretch. A join the power test cannot test is not rival-vetoed: a stretch with too few
+  unique pairs scores low against any rival (without this, 29% of repeat-dense true joins of
+  2 Mb pieces were vetoed in the maize line with the fewest unique pairs).
+* The thresholds (99th percentile, 2×, 95th, 3×, 0.1, 0.001, 10 pairs, coverage cap 2×) are constants of
   `JoinParams`, not options; `dnadis scaffold --no-hic` turns the scoring off.
 * **Which component a veto leaves out.** When one end is pulled to a rival on another component
   of the same layout (or gap-fill chain), the component it was joined to is its odd partner and
@@ -285,7 +297,7 @@ inexact at bin edges.
   stays open.
 * **Outputs.** Gap lines of accepted joins carry `align_genus;proximity_ligation`; every scored
   join and fill is a row of `<name>.scaffold_joins.tsv`; `scaffold_exclusion` gains
-  `hic_absent`, `curator_break`, `hic_gap_supported` and `curator_join_gap`.
+  `hic_absent`, `hic_other_partner`, `curator_break`, `hic_gap_supported` and `curator_join_gap`.
 
 ## Validation (SLURM, scratch in `$TMPDIR`)
 
@@ -451,3 +463,39 @@ per Mb), maize 1 122 M (7%, 50 k per Mb) and maize 2 294 M (18%, 132 k per Mb).
     left out.
   * Two gap-fill joins go from accept to `hic_orientation`: the fragment's far end scores above
     its near end against the flank. The fragment is still placed.
+
+### Rival veto (2026-12-17)
+
+The matched-size scoring above, with the power veto alone, kept near-but-wrong joins of 1–2 Mb
+pieces on the reference instead of vetoing them (their pairs are present, if fewer), and the
+share of all wrong joins vetoed fell from 56–64% to 28–35%. The rival veto (above) brings them
+back. Truth set as above, pieces of 200 kb to 2 Mb, vetoes of skips of 1/2/5 pieces:
+
+| | Sorghum | Maize 1 | Maize 2 |
+|---|---|---|---|
+| 1 Mb: previous scoring | 85/99/100% | 87/91/93% | 96/100/100% |
+| 1 Mb: power veto alone | 0/0/0% | 0/0/10% | 0/1/17% |
+| 1 Mb: with rival veto | 84/98/100% | 83/86/85% | 95/97/97% |
+| 2 Mb: previous scoring | 64/92/100% | 94/95/96% | 98/99/99% |
+| 2 Mb: power veto alone | 0/0/0% | 0/1/4% | 0/1/5% |
+| 2 Mb: with rival veto | 63/91/100% | 89/89/87% | 98/99/99% |
+| 200–500 kb: with rival veto | 67–80/94–96/98–99% | 68–74/83–85/84–87% | 73–82/94–95/95–98% |
+| Wrong joins vetoed, all | 56 → 34 → 90% | 62 → 28 → 80% | 64 → 35 → 93% |
+| True joins vetoed | 2 → 0 → 0 | 22 → 0 → 0 | 4 → 0 → 1 |
+
+The accept, orientation and untestable rates do not change. Short near-but-wrong joins, accepted
+under the previous scoring, are now vetoed rather than kept on the reference. In maize 1 the
+missing 11–17% are untestable (no unique pairs). Of 11,385 true joins, those with a long neighbor included, two are vetoed by
+the rival: one in maize 2 and one in maize 1 beside a long neighbor, both in stretches 91–99% low-MAPQ with the rival 3.7× the
+join. A ratio of 4 clears both but drops skip-1 vetoes of 1 Mb pieces from 84% to 34% in sorghum;
+keeping stretches of 90% low-MAPQ or more out of the rival veto clears both but loses 4–28% of
+the correct rival vetoes. The ratio stays 3. Replayed ratios, true/repeat-dense true joins vetoed:
+2× vetoes up to 6% of repeat-dense true joins of 1 Mb pieces in maize 2, 3× up to 3% (one join), 4× and 5× none.
+
+* **Real joins.** Sorghum's and maize 1's release joins: unchanged (none vetoed). In maize 2 the
+  two curator joins around the 850 kb segment the curator moved are vetoed again, as under the
+  previous scoring: Hi-C links the segment to another contig end at obs/exp 448, against 59 and
+  25 for its curated neighbors (rivals 7.6× and 17.8×, 100th percentile), and the two contigs the
+  segment was put between link directly at 260 (accepted). Hi-C disagrees with that move.
+* **Test assembly 1:** no change from the power veto alone; the rival veto vetoes none of its
+  joins. The 636 kb fragment stays untestable (no unique pairs) and is placed.
