@@ -78,6 +78,7 @@ CONFIG_SCHEMA: Dict[str, Dict[str, str]] = {
     "pipeline_toggles": {
         "skip_organelles": "skip_organelles",
         "skip_rdna": "skip_rdna",
+        "gc_satellite_mask": "gc_satellite_mask",
         "skip_cobionts": "skip_cobionts",
     },
     "external_tools": {

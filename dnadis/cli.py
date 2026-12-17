@@ -29,13 +29,15 @@ See README.md for full documentation and examples.
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
 import time
 import traceback
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
 
 class _TeeWriter:
@@ -119,7 +121,7 @@ def _nonneg_int(value: str) -> int:
     return ivalue
 
 from dnadis.utils.haplotypes import DEFAULT_HAPLOTYPE_PATTERN, compile_haplotype_pattern
-from dnadis.utils.io_utils import file_exists_and_valid, output_is_current, replace_if_changed
+from dnadis.utils.io_utils import file_exists_and_valid, merge_intervals, output_is_current, replace_if_changed
 from dnadis.utils.sequence_utils import (
     calculate_gc_content_fasta,
     calculate_gc_stats,
@@ -296,12 +298,10 @@ def prepare_reference(args, ref_outprefix: Path) -> ReferenceContext:
         for k, v in ref_gc_all.items()
         if is_nuclear_chromosome(k)
     }
-    if ref_gc_nuclear:
-        ref_gc_mean, ref_gc_std = calculate_gc_stats(ref_gc_nuclear)
-        logger.info(f"Reference nuclear GC: mean={ref_gc_mean:.3f}, std={ref_gc_std:.3f}")
-    else:
-        ref_gc_mean, ref_gc_std = None, None
-        logger.warning("Could not compute reference GC baseline (no nuclear chromosomes found)")
+    ref_gc_mean, ref_gc_std, ref_gc_mean_whole, ref_gc_std_whole = _ref_gc_baselines(
+        ref, ref_gc_nuclear, ref_outprefix, ref_lengths_raw,
+        satellite_mask=getattr(args, "gc_satellite_mask", True),
+        threads=getattr(args, "threads", 1) or 1)
 
     # Telomere calls at reference sequence ends, for the reference pills of
     # the comparison synteny plot (same rules and motif as the contig calls)
@@ -441,6 +441,8 @@ def prepare_reference(args, ref_outprefix: Path) -> ReferenceContext:
         ref_lengths_tsv=ref_lengths_tsv,
         telomere_motif=telomere_motif,
         telomere_caller=telomere_caller,
+        ref_gc_mean_whole=ref_gc_mean_whole,
+        ref_gc_std_whole=ref_gc_std_whole,
     )
 
 
@@ -580,6 +582,166 @@ def _rdna_blast_all_contigs(blast_query_fasta: Path, qry: Path) -> bool:
     return Path(blast_query_fasta) != Path(qry)
 
 
+def _ref_gc_baselines(
+    ref: Path,
+    ref_gc_nuclear: Dict[str, float],
+    ref_outprefix: Path,
+    lengths: Optional[Dict[str, int]],
+    satellite_mask: bool,
+    threads: int = 1,
+) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
+    """Reference nuclear GC baselines: (mean, std) for chromosome confidence,
+    with satellite arrays left out when ``satellite_mask`` (as the assembly
+    side does; ref_gc_all, reported, stays whole-sequence), and (mean, std)
+    with them kept, for contigs whose GC keeps theirs (None, None without
+    masking). All None without nuclear chromosomes."""
+    from dnadis.utils.logging_config import get_logger
+    logger = get_logger("cli")
+
+    if not ref_gc_nuclear:
+        logger.warning("Could not compute reference GC baseline (no nuclear chromosomes found)")
+        return None, None, None, None
+    mean_whole = std_whole = None
+    if not satellite_mask:
+        mean, std = calculate_gc_stats(ref_gc_nuclear)
+        logger.info(f"Reference nuclear GC: mean={mean:.3f}, std={std:.3f}")
+        _warn_unusable_gc_baseline("Reference nuclear GC", ref_gc_nuclear, std)
+        return mean, std, None, None
+    mean_whole, std_whole = calculate_gc_stats(ref_gc_nuclear)
+    logger.info(f"Reference nuclear GC with satellite arrays: mean={mean_whole:.3f}, "
+                f"std={std_whole:.3f}")
+    _warn_unusable_gc_baseline("Reference nuclear GC", ref_gc_nuclear, std_whole)
+    masked = _ref_gc_without_satellites(ref, ref_gc_nuclear, ref_outprefix,
+                                        lengths=lengths, threads=threads)
+    mean, std = calculate_gc_stats(masked)
+    if _masked_gc_baseline_problem(masked, std, ref_gc_nuclear, std_whole,
+                                   "Reference nuclear GC"):
+        return mean_whole, std_whole, mean_whole, std_whole
+    logger.info(f"Reference nuclear GC: mean={mean:.3f}, std={std:.3f} "
+                f"(satellite arrays left out, n={len(masked)})")
+    return mean, std, mean_whole, std_whole
+
+
+def _masked_gc_baseline_problem(
+    masked: Dict[str, float],
+    std: float,
+    whole: Dict[str, float],
+    std_whole: float,
+    label: str,
+) -> bool:
+    """Whether a GC baseline with satellite arrays left out (``masked``, its
+    SD ``std``) cannot replace the one with them kept (``whole``, SD
+    ``std_whole``): fewer than 2 chromosomes left, or an SD below MIN_GC_STD
+    (which gc_deviation() does not judge by) where the baseline with them
+    has one it does. Logged when the baseline with them is usable."""
+    from dnadis.classification.classifier import MIN_GC_STD
+    from dnadis.utils.logging_config import get_logger
+
+    whole_usable = len(whole) >= 2 and std_whole >= MIN_GC_STD
+    if len(masked) < 2:
+        reason = f"{len(masked)} chromosome(s) left after those over the cap"
+    elif std < MIN_GC_STD and whole_usable:
+        reason = f"std {std:.4f} is below {MIN_GC_STD}"
+    else:
+        return False
+    if whole_usable:
+        get_logger("cli").warning(f"{label} without satellite arrays: {reason}; the baseline "
+                                  f"with them is used instead (contigs whose GC leaves their "
+                                  f"satellites out keep that GC, so their check is looser)")
+    return True
+
+
+def _warn_unusable_gc_baseline(label: str, gc: Dict[str, float], std: float) -> None:
+    """Warn that GC deviations against a baseline are not computed (fewer than
+    2 chromosomes, or an SD below MIN_GC_STD)."""
+    from dnadis.classification.classifier import MIN_GC_STD
+    from dnadis.utils.logging_config import get_logger
+
+    if len(gc) < 2 or std < MIN_GC_STD:
+        get_logger("cli").warning(
+            f"{label}: std {std:.4f} from {len(gc)} chromosome(s) is below {MIN_GC_STD}; "
+            f"GC deviations against it are not computed")
+
+
+def _ref_gc_without_satellites(
+    ref: Path,
+    ref_gc_nuclear: Dict[str, float],
+    ref_outprefix: Path,
+    lengths: Optional[Dict[str, int]] = None,
+    threads: int = 1,
+) -> Dict[str, float]:
+    """GC of the reference nuclear chromosomes with satellite arrays left out,
+    for the baseline of contigs compared with their satellites masked.
+
+    Chromosomes with more than MAX_GC_MASKED_FRAC in arrays are left out of
+    the result (their GC keeps the arrays, so it does not belong in this
+    baseline); chromosomes without arrays keep their whole-sequence GC. The
+    spans are cached in ``<ref_outprefix>.ref_satellites.bed``, the result in
+    ``<ref_outprefix>.ref_gc_ex_satellites.json``, both reused while the
+    reference and the detection are unchanged. ``lengths``: the reference
+    sequence lengths, read from ``ref`` when not given."""
+    from dnadis.detection.rdna_consensus import MAX_GC_MASKED_FRAC
+    from dnadis.detection.satellites import (
+        combine_gc_mask_spans,
+        satellite_cache_record,
+        satellite_spans,
+    )
+    from dnadis.utils.logging_config import get_logger
+    from dnadis.utils.sequence_utils import calculate_gc_content_excluding, read_fasta_lengths
+    logger = get_logger("cli")
+
+    names = set(ref_gc_nuclear)
+    gc_cache = Path(str(ref_outprefix) + ".ref_gc_ex_satellites.json")
+    # format 2: chromosomes over the cap are listed apart ("capped")
+    record = {**satellite_cache_record(ref), "names": sorted(names),
+              "max_masked_frac": MAX_GC_MASKED_FRAC, "format": 2}
+    try:
+        cached = json.loads(gc_cache.read_text())
+        if (isinstance(cached, dict) and cached.get("record") == record
+                and set(cached["gc"]) | set(cached["capped"]) == names):
+            gc = {c: float(g) for c, g in cached["gc"].items()}
+            logger.info(f"Reusing cached reference GC without satellite arrays: {gc_cache}")
+            return gc
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass  # missing or damaged: recomputed
+
+    sat = satellite_spans(ref, names, Path(str(ref_outprefix) + ".ref_satellites.bed"),
+                          threads=threads)
+    if lengths is None:
+        lengths = read_fasta_lengths(ref)
+    spans = combine_gc_mask_spans(sat, lengths=lengths, max_masked_frac=MAX_GC_MASKED_FRAC)
+    capped = sorted(set(sat) - set(spans))
+    for name in capped:
+        bp = merge_intervals(sat[name])[1]
+        logger.info(f"Reference {name}: {bp:,} of {lengths.get(name, 0):,} bp in satellite "
+                    f"arrays, over {MAX_GC_MASKED_FRAC:.0%}; left out of the baseline "
+                    f"without satellites")
+    masked = calculate_gc_content_excluding(ref, spans) if spans else {}
+    for name in sorted(masked):
+        bp = sum(e - s for s, e in spans[name])
+        logger.info(f"Reference {name} GC without {bp:,} bp of satellite arrays: "
+                    f"{masked[name]:.4f} (whole {ref_gc_nuclear[name]:.4f})")
+    out = {c: masked.get(c, g) for c, g in ref_gc_nuclear.items() if c not in capped}
+    try:
+        tmp = Path(f"{gc_cache}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"record": record, "gc": out, "capped": capped}, indent=1))
+        tmp.replace(gc_cache)
+    except OSError as e:
+        logger.warning(f"Could not cache reference GC without satellite arrays ({e})")
+    return out
+
+
+class AssemblyGc(NamedTuple):
+    """GC for the assembly-baseline deviations (_gc_without_rdna_arrays())."""
+    gc_ex: Dict[str, float]          # contig -> GC without its masked arrays
+    sat_masked: Optional[Set[str]]   # contigs whose GC leaves satellites out (None: off)
+    mean: Optional[float]            # chromosome baseline, arrays left out (whole_mean
+                                     # when that cannot judge: _masked_gc_baseline_problem())
+    std: Optional[float]
+    whole_mean: Optional[float]      # chromosome baseline with satellites kept,
+    whole_std: Optional[float]       # for contigs compared with satellites in
+
+
 def _gc_without_rdna_arrays(
     qry: Path,
     qry_gc: Dict[str, float],
@@ -590,36 +752,109 @@ def _gc_without_rdna_arrays(
     max_gap: int,
     fallback_mean: Optional[float],
     fallback_std: Optional[float],
-) -> Tuple[Dict[str, float], Optional[float], Optional[float]]:
-    """GC of ``contigs`` outside their rDNA arrays, and the assembly baseline.
+    satellite_cache: Optional[Path] = None,
+    threads: int = 1,
+    fallback_whole_mean: Optional[float] = None,
+    fallback_whole_std: Optional[float] = None,
+) -> AssemblyGc:
+    """GC of ``contigs`` outside their rDNA and satellite arrays, and the
+    assembly baselines.
 
-    A large 45S array (GC ~0.55) can move a chromosome's GC several SDs from
-    the mean.  Returns (contig -> GC without its arrays, for the contigs that
-    have any; assembly chromosome GC mean; its SD), the baseline taken over
-    ``chromosome_contigs`` with their arrays left out.  With no chromosome
-    contigs the baseline falls back to the given (reference) values.
+    A large 45S array (GC ~0.55) or satellite array (a maize knob, AT-rich)
+    can move a chromosome's GC several SDs from the mean.  Satellite arrays
+    are found (detection/satellites.py) only with ``satellite_cache`` set
+    (their spans are cached there).  A contig more than MAX_GC_MASKED_FRAC in rDNA and satellite
+    arrays together keeps only its rDNA arrays out, or whole-contig GC if
+    those alone are over it.
+
+    Two chromosome baselines (over ``chromosome_contigs``) are returned, so
+    each contig is compared with like: ``mean``/``std`` leave both kinds of
+    array out, for the contigs in ``sat_masked``; ``whole_mean``/
+    ``whole_std`` leave only rDNA arrays out (the baseline before satellites
+    were masked), for every other contig, whose GC keeps its satellites.
+    ``mean``/``std`` are taken over the chromosomes in ``sat_masked``, so a
+    chromosome over the cap does not bring its satellites into it; with
+    fewer than 2 of them, or an SD below MIN_GC_STD where the other has one
+    above, they are ``whole_mean``/``whole_std`` (logged), while the contigs
+    in ``sat_masked`` keep their satellite-free GC.  Without satellite masking both are the same.  With
+    no chromosome contigs the baselines fall back to the given (reference)
+    values: ``fallback_mean``/``fallback_std`` and, for ``whole_*``,
+    ``fallback_whole_mean``/``fallback_whole_std`` (the reference with
+    satellites kept; the former when not given).
     """
-    from dnadis.detection.rdna_consensus import gc_excluding_rdna_arrays, rdna_gc_mask_spans
+    from dnadis.detection.rdna_consensus import (
+        MAX_GC_MASKED_FRAC,
+        gc_excluding_rdna_arrays,
+        rdna_gc_mask_spans,
+    )
+    from dnadis.detection.satellites import combine_gc_mask_spans, satellite_spans
     from dnadis.utils.logging_config import get_logger
     logger = get_logger("cli")
 
-    spans = rdna_gc_mask_spans(rdna_hit_intervals, contigs, qry_lengths, max_gap)
+    rdna = rdna_gc_mask_spans(rdna_hit_intervals, contigs, qry_lengths, max_gap,
+                              max_masked_frac=1.0)
+    rdna_only = combine_gc_mask_spans(rdna, lengths=qry_lengths,
+                                      max_masked_frac=MAX_GC_MASKED_FRAC)
+    sat = (satellite_spans(qry, contigs, satellite_cache, threads=threads)
+           if satellite_cache is not None else {})
+    both = combine_gc_mask_spans(rdna, sat, lengths=qry_lengths,
+                                 max_masked_frac=MAX_GC_MASKED_FRAC)
+    # Over the cap together: keep the rDNA mask the contig had on its own
+    spans = {**rdna_only, **both}
+    sat_masked: Optional[Set[str]] = None
+    if satellite_cache is not None:
+        sat_masked = {c for c in contigs if c in both or not sat.get(c)}
+        for c in sorted(c for c in sat if c in contigs and c not in both):
+            n_rdna = merge_intervals(rdna.get(c, []))[1]
+            n_sat = merge_intervals(sat[c])[1]
+            kept = "only rDNA arrays left out" if c in rdna_only else "whole-contig GC kept"
+            logger.info(f"{c}: {n_rdna:,} bp of rDNA and {n_sat:,} bp of satellite arrays "
+                        f"in {qry_lengths.get(c, 0):,} bp, over {MAX_GC_MASKED_FRAC:.0%}; "
+                        f"{kept}")
     gc_ex = gc_excluding_rdna_arrays(qry, spans)
     for contig in sorted(gc_ex):
-        masked = sum(e - s for s, e in spans[contig])
+        n_rdna = merge_intervals(rdna.get(contig, []))[1]
+        n_sat = merge_intervals(sat.get(contig, []))[1] if contig in both else 0
         logger.info(
-            f"GC of {contig} without {masked:,} bp of rDNA arrays: {gc_ex[contig]:.4f} "
-            f"(whole contig {qry_gc.get(contig, float('nan')):.4f})"
+            f"GC of {contig} without {n_rdna:,} bp of rDNA and {n_sat:,} bp of satellite "
+            f"arrays: {gc_ex[contig]:.4f} (whole contig {qry_gc.get(contig, float('nan')):.4f})"
         )
 
     asm_gc_nuclear = {c: gc_ex.get(c, g) for c, g in qry_gc.items() if c in chromosome_contigs}
-    if asm_gc_nuclear:
+    if not asm_gc_nuclear:
+        logger.warning("No chromosome contigs for assembly GC baseline, using reference GC")
+        if fallback_whole_std is None:
+            fallback_whole_mean, fallback_whole_std = fallback_mean, fallback_std
+        return AssemblyGc(gc_ex, sat_masked, fallback_mean, fallback_std,
+                          fallback_whole_mean, fallback_whole_std)
+    if satellite_cache is None:
         mean, std = calculate_gc_stats(asm_gc_nuclear)
         logger.info(f"Assembly chromosome GC (rDNA arrays left out): mean={mean:.3f}, "
                     f"std={std:.3f} (n={len(asm_gc_nuclear)})")
-        return gc_ex, mean, std
-    logger.warning("No chromosome contigs for assembly GC baseline, using reference GC")
-    return gc_ex, fallback_mean, fallback_std
+        _warn_unusable_gc_baseline("Assembly chromosome GC", asm_gc_nuclear, std)
+        return AssemblyGc(gc_ex, None, mean, std, mean, std)
+    # Chromosomes over the cap keep their satellites: not in this baseline
+    masked_nuclear = {c: g for c, g in asm_gc_nuclear.items() if c in (sat_masked or ())}
+    mean, std = calculate_gc_stats(masked_nuclear)
+    # The baseline for contigs compared with their satellites in: rDNA arrays
+    # left out only (a second pass, only for chromosomes with both kinds)
+    redo = {c: rdna_only[c] for c in chromosome_contigs
+            if c in rdna_only and spans.get(c) != rdna_only[c]}
+    gc_rdna = gc_excluding_rdna_arrays(qry, redo) if redo else {}
+    whole_nuclear = {
+        c: gc_rdna.get(c, gc_ex.get(c, g) if spans.get(c) == rdna_only.get(c) else g)
+        for c, g in qry_gc.items() if c in chromosome_contigs
+    }
+    whole_mean, whole_std = calculate_gc_stats(whole_nuclear)
+    logger.info(f"Assembly chromosome GC (rDNA arrays left out, satellites kept): "
+                f"mean={whole_mean:.3f}, std={whole_std:.3f}")
+    _warn_unusable_gc_baseline("Assembly chromosome GC", whole_nuclear, whole_std)
+    if _masked_gc_baseline_problem(masked_nuclear, std, whole_nuclear, whole_std,
+                                   "Assembly chromosome GC"):
+        return AssemblyGc(gc_ex, sat_masked, whole_mean, whole_std, whole_mean, whole_std)
+    logger.info(f"Assembly chromosome GC (rDNA and satellite arrays left out): "
+                f"mean={mean:.3f}, std={std:.3f} (n={len(masked_nuclear)})")
+    return AssemblyGc(gc_ex, sat_masked, mean, std, whole_mean, whole_std)
 
 
 # ---------------------------------------------------------------------------
@@ -870,6 +1105,8 @@ def _run_assembly_phases(
     ref_gc_all = ref_ctx.ref_gc_all
     ref_gc_mean = ref_ctx.ref_gc_mean
     ref_gc_std = ref_ctx.ref_gc_std
+    ref_gc_mean_whole = getattr(ref_ctx, "ref_gc_mean_whole", None)
+    ref_gc_std_whole = getattr(ref_ctx, "ref_gc_std_whole", None)
     ref_gff3 = ref_ctx.ref_gff3
     tx2loc = ref_ctx.tx2loc
     tx2gene = ref_ctx.tx2gene
@@ -1605,7 +1842,8 @@ def _run_assembly_phases(
         if depth_stats:
             logger.done(f"Depth analysis complete for {len(depth_stats)} contigs")
 
-    # GC for deviations (and the assembly baseline) leaves rDNA arrays out.
+    # GC for deviations (and the assembly baseline) leaves rDNA and satellite
+    # arrays out.
     # The unit range is read only with hits: with --skip-rdna it was never
     # validated (rdna_setup_error()).
     from dnadis.detection.rdna import rdna_period_bounds
@@ -1613,7 +1851,12 @@ def _run_assembly_phases(
         rdna_period_bounds(ref_ctx.rdna_ref, getattr(args, "rdna_unit_range", None))[1]
         if rdna_hit_intervals else 0
     )
-    qry_gc_ex_rdna, asm_gc_mean, asm_gc_std = _gc_without_rdna_arrays(
+    satellite_bed = Path(str(outprefix) + ".satellites.bed")
+    if not getattr(args, "gc_satellite_mask", True):
+        # An earlier run's spans would read as this run's
+        for stale in (satellite_bed, Path(str(satellite_bed) + ".json")):
+            stale.unlink(missing_ok=True)
+    asm_gc = _gc_without_rdna_arrays(
         qry=qry,
         qry_gc=qry_gc,
         qry_lengths=qry_lengths,
@@ -1626,7 +1869,12 @@ def _run_assembly_phases(
         max_gap=rdna_max_gap,
         fallback_mean=ref_gc_mean,
         fallback_std=ref_gc_std,
+        satellite_cache=satellite_bed if getattr(args, "gc_satellite_mask", True) else None,
+        threads=args.threads,
+        fallback_whole_mean=ref_gc_mean_whole,
+        fallback_whole_std=ref_gc_std_whole,
     )
+    qry_gc_ex_rdna, asm_gc_mean, asm_gc_std = asm_gc.gc_ex, asm_gc.mean, asm_gc.std
 
     # cobionts_filtered (coverage >= threshold) was computed before the debris
     # phase so low-coverage hits could be debris-screened; reuse it here.
@@ -1652,8 +1900,13 @@ def _run_assembly_phases(
         query_gc_ex_rdna=qry_gc_ex_rdna,
         ref_gc_mean=ref_gc_mean,
         ref_gc_std=ref_gc_std,
+        ref_gc_mean_whole=ref_gc_mean_whole,
+        ref_gc_std_whole=ref_gc_std_whole,
         asm_gc_mean=asm_gc_mean,
         asm_gc_std=asm_gc_std,
+        gc_satellite_masked=asm_gc.sat_masked,
+        asm_gc_mean_whole=asm_gc.whole_mean,
+        asm_gc_std_whole=asm_gc.whole_std,
         organelle_hits=organelle_calls.hits,
         rdna_hits=rdna_hits,
         chrom_debris_hits=chrom_debris_hits,
@@ -1958,7 +2211,7 @@ def _run_assembly_phases(
     # as chromosome fragments).  Its seed spans may cover under half of it and
     # be masked in qry_gc_ex_rdna, which would leave only its flank.
     def _rdna_gc_deviation(contig: str) -> Optional[float]:
-        return gc_deviation(qry_gc.get(contig), asm_gc_mean, asm_gc_std)
+        return gc_deviation(qry_gc.get(contig), asm_gc.whole_mean, asm_gc.whole_std)
 
     rdna_consensus_obj = None
     rdna_loci = []
@@ -2923,6 +3176,13 @@ def build_pipeline_parser(command: str = "dnadis") -> argparse.ArgumentParser:
     toggles = p.add_argument_group("Pipeline phase toggles")
     toggles.add_argument("--skip-organelles", action="store_true", help="Skip organelle detection.")
     toggles.add_argument("--skip-rdna", action="store_true", help="Skip rDNA detection.")
+    toggles.add_argument(
+        "--gc-satellite-mask", action=argparse.BooleanOptionalAction, default=True,
+        help="Leave satellite arrays (tandem repeats such as maize knobs and centromeric "
+             "arrays, found from 15-mer repetition in 10 kb windows) out of the GC behind "
+             "gc_deviation and the GC baselines, as rDNA arrays are; gc_content stays "
+             "whole-contig [on]",
+    )
     toggles.add_argument("--skip-cobionts", action="store_true", help="Skip cobiont detection.")
 
     # =========================================================================

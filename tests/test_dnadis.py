@@ -3994,6 +3994,68 @@ def test_rdna_array_does_not_lower_chromosome_confidence(tmp_path):
     assert masked.classification_confidence == "high"
 
 
+def test_assembly_baseline_matches_contig_masking(tmp_path):
+    """A contig whose satellites stay in its GC is compared with the assembly
+    and reference baselines that keep them (asm_gc_*_whole, ref_gc_*_whole);
+    one in gc_satellite_masked with the baselines that leave them out."""
+    from dnadis.classification.classifier import classify_all_contigs
+
+    fa = tmp_path / "asm.fa"
+    fa.write_text(">chr1\n" + "ACGT" * 50_000 + "\n>u1\n" + "ACGT" * 25_000 + "\n")
+    ev = _minimal_chain_evidence(
+        [_make_macro_row("chr1", "chr1A", "+", 0, 200_000, 190_000, 0, 200_000)],
+        {("chr1", "chr1A"): 0.997},
+        {("chr1", "chr1A"): 200_000},
+    )
+
+    def classify(masked_set, name="u1"):
+        clfs = classify_all_contigs(
+            query_fasta=fa,
+            query_lengths={"chr1": 200_000, "u1": 100_000},
+            best_ref={"chr1": "chr1A"},
+            chr_like_minlen=50_000,
+            ev=ev,
+            ref_gene_counts={},
+            chrC_contig=None,
+            chrM_contig=None,
+            organelle_debris=set(),
+            rdna_contigs=set(),
+            cobionts={},
+            chromosome_debris=set(),
+            other_debris=set(),
+            add_subgenome_suffix=None,
+            query_gc={"chr1": 0.467, "u1": 0.456},
+            query_gc_ex_rdna={},
+            ref_gc_mean=0.467,
+            ref_gc_std=0.003,
+            asm_gc_mean=0.467,
+            asm_gc_std=0.003,
+            gc_satellite_masked=masked_set,
+            asm_gc_mean_whole=0.465,
+            asm_gc_std_whole=0.005,
+            ref_gc_mean_whole=0.461,
+            ref_gc_std_whole=0.004,
+            ref_lengths={"chr1A": 200_000},
+            synteny_mode="nucleotide",
+        )
+        (clf,) = [c for c in clfs if c.original_name == name]
+        return clf
+
+    kept = classify({"chr1"})  # u1's satellites stay in: baseline that keeps them
+    assert kept.classification == "chrom_unassigned"
+    assert kept.gc_deviation == pytest.approx(1.8)
+    assert kept.classification_confidence == "medium"
+    masked = classify({"chr1", "u1"})
+    assert masked.gc_deviation == pytest.approx(11 / 3)
+    assert masked.classification_confidence == "low"
+    assert classify(None).gc_deviation == pytest.approx(11 / 3)  # masking off: one baseline
+    # The reference baseline likewise: chr1 with its satellites kept against
+    # the reference GC that keeps them
+    assert classify({"chr1"}, "chr1").gc_deviation == pytest.approx(0.0)
+    assert classify({"u1"}, "chr1").gc_deviation == pytest.approx(1.5)
+    assert classify(None, "chr1").gc_deviation == pytest.approx(0.0)
+
+
 def test_blast_cache_keyed_on_options(tmp_path, monkeypatch):
     """A cached BLAST output is rerun when max_hsps changes (the rDNA seed
     search once kept 100 hits per contig and must not reuse those)."""
@@ -4050,7 +4112,7 @@ def test_gc_without_rdna_arrays_masks_baseline_too(tmp_path):
     fa = tmp_path / "asm.fa"
     fa.write_text("".join(f">{n}\n{s}\n" for n, s in seqs.items()))
     qry_gc = {"chr1": 0.452, "chr2": 0.44, "frag": 0.44}
-    gc_ex, mean, std = _gc_without_rdna_arrays(
+    gc_ex, _, mean, std, _, _ = _gc_without_rdna_arrays(
         qry=fa,
         qry_gc=qry_gc,
         qry_lengths={n: len(s) for n, s in seqs.items()},
@@ -4066,7 +4128,7 @@ def test_gc_without_rdna_arrays_masks_baseline_too(tmp_path):
     assert std == pytest.approx(0.0, abs=1e-9)
 
     # No chromosome contigs: the reference baseline is used
-    _, mean, std = _gc_without_rdna_arrays(
+    _, _, mean, std, _, _ = _gc_without_rdna_arrays(
         qry=fa, qry_gc=qry_gc, qry_lengths={"chr1": 200_000}, rdna_hit_intervals={},
         contigs=set(), chromosome_contigs=set(), max_gap=25_000,
         fallback_mean=0.43, fallback_std=0.002,
