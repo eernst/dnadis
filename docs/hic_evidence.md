@@ -268,7 +268,12 @@ inexact at bin edges.
   removes the bias that made the earlier rival veto unreliable, a 1 Mb rival set against a short
   join stretch. A join the power test cannot test is not rival-vetoed: a stretch with too few
   unique pairs scores low against any rival (without this, 29% of repeat-dense true joins of
-  2 Mb pieces were vetoed in the maize line with the fewest unique pairs).
+  2 Mb pieces were vetoed in the maize line with the fewest unique pairs). The test also needs
+  20 controls, so in an assembly with few sequences of at least twice the stretch size (fewer
+  than 20 places for an adjacent pair of 1 Mb stretches) neither veto runs for long joins, and
+  they stay on the reference (`hic_low_power`). The absence test scales the controls' variance
+  by 0.1² and leaves out the binomial-thinning term; for overdispersed controls its P is
+  slightly low, which matters only near `max_p` (true joins' lowest P is 0.9).
 * The thresholds (99th percentile, 2×, 95th, 3×, 0.1, 0.001, 10 pairs, coverage cap 2×) are constants of
   `JoinParams`, not options; `dnadis scaffold --no-hic` turns the scoring off.
 * **Which component a veto leaves out.** When one end is pulled to a rival on another component
@@ -398,7 +403,11 @@ proposed, and every gap fill, is in `scaffold_joins.tsv`:
   join of the three sets stays at the 99.7th percentile or above, so no accept changes. One veto
   would be lost: at 300 kb the rival of the 1 Mb end beside the 636 kb fragment falls below
   `partner_min_pairs` (10), and the fragment (0 pairs) would be placed on the reference alone.
-  This led to the matched-size accept and the power veto above.
+  This led to the matched-size accept, the power veto and the size-matched rival veto above
+  (both stretches clipped to the smaller, the background and the rivals at that size, a rival
+  of a shorter sequence at its own size through the size factor). Under these rules that veto
+  does not come back: the fragment has 0 unique pairs at the join (0.1–0.6 expected), so it is
+  untestable and neither veto applies.
 
 ### Matched-size accept and power veto (2026-12-16)
 

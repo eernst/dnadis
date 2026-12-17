@@ -238,3 +238,22 @@ def test_veto_reasons_have_log_text():
     for r in ("curator_break", hj.REASON_ABSENT, hj.REASON_OTHER_PARTNER):
         assert "Hi-C vetoes" not in hj.veto_why(r)
     assert "hic_x" in hj.veto_why("hic_x")
+
+
+def test_gap_flank_is_no_sequence_end(ev):
+    """A flank reaching its sequence's start or end faces the gap, away from
+    that end: it is not a component end (its anchor cannot be reversed)."""
+    sc = scorer(ev)
+    assert sc.is_end(sc.end("L", "L")) and sc.is_end(sc.end("L", "R"))
+    left = sc.flank("L", 600 * KB, "L", 0)           # [0, 600 kb), facing the gap
+    right = sc.flank("L", 2_500 * KB, "R", 3 * MB)    # [2.5, 3 Mb), facing the gap
+    assert left.start == 0 and right.end == sc.length("L")
+    assert not sc.is_end(left) and not sc.is_end(right)
+
+
+def test_rival_rows_of_shorter_clips_are_not_cached(ev):
+    sc = scorer(ev)
+    n = len(sc._rows)
+    js = join(sc, "L", "R", "P1", "L")
+    assert js.bins == 2 and len(sc._rows) - n <= 2     # the two clipped join stretches
+    assert sc.size_factor(1, 2) == sc._sf[(1, 2)]

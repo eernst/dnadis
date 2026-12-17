@@ -221,6 +221,23 @@ class _StubHic(sj.ScaffoldHic):
                                                       hj.REFERENCE)
 
 
+def test_guard_leaves_out_the_partner_of_a_rival_veto(caplog):
+    # A B C laid out, B really belongs elsewhere: A:R is linked to C:L,
+    # several times more than to B:L (a rival veto), so B is left out with
+    # that reason and the log says why.
+    ab = hj.JoinScore("A:R", "B:L", hj.VETO, 400, 60.0, 98.0, pulled=(True, False),
+                      left_rival=hj.Rival("C:L", 900, 240.0, 99.9, rel=4.0),
+                      reason=hj.REASON_OTHER_PARTNER)
+    stub = _StubHic({"A": 9, "B": 5, "C": 7}, {("A", "B"): ab})
+    gh = stub.group("chrA")
+    with caplog.at_level("INFO"):
+        sc._guard_layout([("A", "+"), ("B", "+"), ("C", "+")], set(), {}, {}, hic=gh)
+        sc._log_hic_excluded("chrA", gh)
+    assert gh.excluded == {"B": hj.REASON_OTHER_PARTNER}
+    assert gh.rows[0][-1] == "left_out:B"
+    assert "several times more" in caplog.text
+
+
 def test_veto_keeps_a_join_whose_rival_is_behind():
     # Z(+) A(+) B(+) with A really reversed: A:R's best partner is Z:R.  Z-A
     # is only hic_orientation; A-B is vetoed (A:R pulled to Z), but B is not

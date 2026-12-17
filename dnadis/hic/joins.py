@@ -241,6 +241,7 @@ class JoinScorer:
         self._diag: List[np.ndarray] = []
         self._gap_bin: Optional[np.ndarray] = None
         self._cap: Optional[np.ndarray] = None
+        self._sf: Dict[Tuple[int, int], float] = {}
         # scaffold groups are scored in threads: caches are filled under it
         self._lock = threading.RLock()
 
@@ -283,8 +284,12 @@ class JoinScorer:
         return Stretch(seq, a, b, f"{seq}:{a + 1}-{b}", "R" if side == "L" else "L")
 
     def is_end(self, s: Stretch) -> bool:
-        """Whether *s* is an end of its sequence (not a gap flank)."""
-        return s.start == 0 or s.end == self._lengths.get(s.seq)
+        """Whether *s* is the end of its sequence that it faces (a component
+        end, not a gap flank: a flank reaching the sequence's start faces
+        the gap, away from that end)."""
+        if s.facing == "L":
+            return s.start == 0
+        return s.end == self._lengths.get(s.seq)
 
     def bins(self, s: Stretch) -> Tuple[int, int]:
         """Global coarse bin range [a, b) of *s*."""
@@ -310,6 +315,7 @@ class JoinScorer:
         with self._lock:
             self._gap_bin = mask
             self._ctrl.clear()
+            self._sf.clear()
 
     # -------------------------------------------------------------- matrix
     def _row(self, a: int, b: int) -> Tuple[np.ndarray, float]:
@@ -398,11 +404,15 @@ class JoinScorer:
         controls."""
         if e == k:
             return 1.0
-        ce, ck = self.control_ratios(e, e), self.control_ratios(k, k)
-        if not len(ce) or not len(ck):
-            return 1.0
-        me, mk = float(np.median(ce)), float(np.median(ck))
-        return me / mk if me > 0 and mk > 0 else 1.0
+        with self._lock:
+            if (e, k) not in self._sf:
+                ce, ck = self.control_ratios(e, e), self.control_ratios(k, k)
+                f = 1.0
+                if len(ce) and len(ck):
+                    me, mk = float(np.median(ce)), float(np.median(ck))
+                    f = me / mk if me > 0 and mk > 0 else 1.0
+                self._sf[(e, k)] = f
+            return self._sf[(e, k)]
 
     def rival(self, x: Stretch, y: Stretch, k: int, oe: float) -> Optional[Rival]:
         """Best partner of *x* (clipped to *k* bins at the join with *y*,
@@ -421,11 +431,22 @@ class JoinScorer:
         if self._lengths.get(y.seq, 0) < rm:
             cands = cands + self._seq_ends(y.seq, k)
         best = None
+        m = None
+        rows: Dict[Tuple[int, int], Tuple[np.ndarray, float]] = {}     # x clipped shorter
         for label, s, a, b in cands:
             if s == x.seq or (a < ob and oa < b):
                 continue
             e = b - a
-            row, fx = self._row(*self.clip(x, e))
+            xe = self.clip(x, e)
+            if e >= k:
+                row, fx = self._row(*xe)
+            else:
+                if xe not in rows:
+                    if m is None:
+                        m, _ = self.ev.coarse()
+                    rows[xe] = (np.asarray(m[xe[0]:xe[1]].sum(axis=0)).ravel(),
+                                float(tm[xe[0]:xe[1]].sum()))
+                row, fx = rows[xe]
             obs = float(row[a:b].sum())
             if fx <= 0 or obs < self.ev.p.partner_min_pairs:
                 continue
