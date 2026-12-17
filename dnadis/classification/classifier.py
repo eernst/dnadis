@@ -1667,6 +1667,32 @@ def fragment_debris_min_identity_for(
     return float(value)
 
 
+def collinearity_block_count(ev: ChainEvidenceResult, contig: str, ref_id: str) -> int:
+    """Blocks the collinearity score of (contig, ref_id) rests on: the extra
+    copies of a repeat array are left out of the score, so they do not count
+    toward its gates (all kept chains for evidence without that count)."""
+    if ev.qr_collinearity_blocks:
+        return ev.qr_collinearity_blocks.get((contig, ref_id), 0)
+    return (ev.qr_nchains_kept or {}).get((contig, ref_id), 0)
+
+
+def collinearity_confidence(confidence: str, score: Optional[float], n_blocks: int,
+                            gc_demoted: bool = False) -> str:
+    """*confidence* adjusted by the collinearity *score* over *n_blocks*
+    blocks: lifted from medium to high at >= 0.9 over >= 5 blocks, lowered
+    below 0.5 (to low below 0.3 over >= 10). No lift when the GC deviation
+    lowered it (*gc_demoted*): order says nothing about GC."""
+    if score is None or n_blocks < 3:
+        return confidence
+    if score >= 0.9 and n_blocks >= 5:
+        return "high" if confidence == "medium" and not gc_demoted else confidence
+    if score < 0.3 and n_blocks >= 10:
+        return "low"
+    if score < 0.5 and n_blocks >= 5:
+        return {"high": "medium", "medium": "low"}.get(confidence, confidence)
+    return confidence
+
+
 # Smallest baseline SD gc_deviation() judges by
 MIN_GC_STD = 0.001
 
@@ -1945,26 +1971,12 @@ def classify_all_contigs(
         elif gc_dev is not None and gc_dev > 2.0 and confidence == "high":
             confidence = "medium"
 
-        # Collinearity-based confidence adjustment
         collin_score = None
         if ev.qr_collinearity:
             collin_score = ev.qr_collinearity.get((contig, ref_id))
-        # Gate on the blocks the score rests on, not all chains: the extra
-        # copies of a repeat array are left out of the score.
-        if ev.qr_collinearity_blocks:
-            n_chains = ev.qr_collinearity_blocks.get((contig, ref_id), 0)
-        else:
-            n_chains = ev.qr_nchains_kept.get((contig, ref_id), 0)
-        if collin_score is not None and n_chains >= 3:
-            if collin_score >= 0.9 and n_chains >= 5 and confidence == "medium":
-                confidence = "high"
-            elif collin_score < 0.3 and n_chains >= 10:
-                confidence = "low"
-            elif collin_score < 0.5 and n_chains >= 5:
-                if confidence == "high":
-                    confidence = "medium"
-                elif confidence == "medium":
-                    confidence = "low"
+        confidence = collinearity_confidence(
+            confidence, collin_score, collinearity_block_count(ev, contig, ref_id),
+            gc_demoted=gc_dev is not None and gc_dev > 2.0)
 
         # Detect potential rearrangements (largest off-target cluster ≥ threshold)
         rearrangement_candidates = detect_rearrangement_candidates(

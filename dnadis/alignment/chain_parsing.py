@@ -152,8 +152,6 @@ def _infer_chain_strand_from_coords(blocks: list[Block]) -> str:
         elif (q_delta > 0 and r_delta < 0) or (q_delta < 0 and r_delta > 0):
             reverse_votes += 1
 
-    if forward_votes == reverse_votes == 0:
-        return None
     return "-" if reverse_votes > forward_votes else "+"
 
 
@@ -182,16 +180,9 @@ def _infer_contig_strand_from_all_blocks(
     for key, blks in all_blocks.items():
         if key[0] == contig and key[1] == ref_id:
             blocks.extend(blks)
-    return _orientation_from_coords(blocks) or "+"
 
-
-def _orientation_from_coords(blocks) -> Optional[str]:
-    """Orientation of blocks on the reference from their coordinates: "+"
-    when consecutive blocks (by query midpoint) mostly advance on the
-    reference, "-" when they mostly go back; None with fewer than two blocks
-    or no vote."""
     if len(blocks) < 2:
-        return None
+        return "+"
 
     # Sort by query midpoint
     sorted_blocks = sorted(blocks, key=lambda b: (b.qs + b.qe) / 2)
@@ -249,9 +240,11 @@ def _collin_block(row: tuple) -> _CollinBlock:
     range would cover reference it never aligned. The block's reference
     position is the bp-weighted midpoint of those intervals, and copies are
     judged on them. Rows without them (19-field rows, e.g. read back from
-    macro_blocks.tsv) fall back to the range. The chain's own orientation
-    (row[21], from its blocks' coordinates) is used when present: in protein
-    mode row[5] is the contig-level strand shared by every block."""
+    macro_blocks.tsv) fall back to the range. Strand is row[5]: in protein
+    mode the contig-level strand, shared by every chain of the pair (each
+    chain's own orientation from its gene order, tried instead, put the
+    collinearity of most cross-species chromosomes near 0.5, since short
+    chains vote at random)."""
     ref_start, ref_end = int(row[17]), int(row[18])
     if len(row) >= 20 and row[19]:
         ref_ivs = tuple((int(a), int(b)) for a, b in row[19] if int(b) > int(a))
@@ -260,7 +253,7 @@ def _collin_block(row: tuple) -> _CollinBlock:
     bp = sum(e - s for s, e in ref_ivs)
     ref_mid = (sum((s + e) / 2.0 * (e - s) for s, e in ref_ivs) / bp if bp > 0
                else (ref_start + ref_end) / 2.0)
-    strand = row[21] if len(row) >= 22 and row[21] in ("+", "-") else row[5]
+    strand = row[5]
     return _CollinBlock(
         q_mid=(int(row[7]) + int(row[8])) / 2.0,
         ref_mid=ref_mid,
@@ -311,7 +304,9 @@ def _drop_array_copies(blocks: list[_CollinBlock]) -> list[_CollinBlock]:
     expanded in the query aligns many-to-many with the reference's array, in
     shuffled order and on both strands, and its copies say how many there
     are, not how the sequence is ordered. The largest block on the array is
-    kept: often the syntenic chain running through it. Where only two blocks
+    kept: often the syntenic chain running through it, but where a shuffled
+    copy is larger, that copy is scored and the syntenic one dropped, so the
+    array can still cost some concordance. Where only two blocks
     align (a duplication, a haplotig joined into a chromosome) both are
     scored, so the extra copy still breaks the order.
 
@@ -985,11 +980,6 @@ def _chains_to_evidence_and_segments(
                     ref_end,
                     tuple(ref_merged),
                     tuple(merged),
-                    # The chain's own orientation, for collinearity: with
-                    # contig-level strands (protein mode) seg_strand is the
-                    # same for every chain of the pair
-                    (seg_strand if segments_strand_from_blocks
-                     else _orientation_from_coords(ch_blocks_for_ref) or seg_strand),
                 )
             )
 

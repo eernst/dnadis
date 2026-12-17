@@ -1993,12 +1993,10 @@ def test_compute_collinearity_score_inversion_kept():
     assert compute_collinearity_score(rows, "ctg1", "chr1A") == 0.0
 
 
-def _with_ivs(row, ref_ivs, strand=None):
-    """A macro row with merged reference intervals (row[19]), the query span
-    as its merged query interval (row[20]) and optionally the chain's own
-    orientation (row[21])."""
-    extra = (tuple(ref_ivs), ((row[7], row[8]),))
-    return row + extra + ((strand,) if strand else ())
+def _with_ivs(row, ref_ivs):
+    """A macro row with merged reference intervals (row[19]) and the query
+    span as its merged query interval (row[20])."""
+    return row + (tuple(ref_ivs), ((row[7], row[8]),))
 
 
 def test_compute_collinearity_score_inversion_in_chain_gap():
@@ -2060,33 +2058,56 @@ def test_collinearity_uses_aligned_interval_midpoint():
     assert _collin_block(row[:19]).ref_mid == 5_500_000
 
 
-def test_collinearity_uses_chain_orientation():
-    """With contig-level strands in row[5] (protein mode), the chain's own
-    orientation (row[21]) decides strand concordance."""
-    from dnadis.alignment.chain_parsing import compute_collinearity_score
+def test_protein_collinearity_uses_contig_strand():
+    """In protein mode every chain of a pair carries the contig-level strand
+    (row[5]), and collinearity scores with it: a reverse contig whose short
+    chains would vote either way by gene order stays collinear."""
+    from dnadis.alignment.chain_parsing import (
+        _chains_to_evidence_and_segments, collinearity_from_rows,
+    )
+    from dnadis.models import Block
 
-    rows = [
-        _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 0, 1_000_000, 1_000_000, 0, 1_000_000),
-                  [(0, 1_000_000)], "+"),
-        # Inverted chain, row[5] still the contig-level "+"
-        _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 1_000_000, 2_000_000, 1_000_000,
-                                  1_000_000, 2_000_000), [(1_000_000, 2_000_000)], "-"),
-        _with_ivs(_make_macro_row("ctg1", "chr1A", "+", 2_000_000, 3_000_000, 1_000_000,
-                                  2_000_000, 3_000_000), [(2_000_000, 3_000_000)], "+"),
-    ]
-    assert compute_collinearity_score(rows, "ctg1", "chr1A") == 0.0
-    assert compute_collinearity_score([r[:21] for r in rows], "ctg1", "chr1A") == 1.0
+    def blk(qs, rs, gene):
+        return Block(qs=qs, qe=qs + 3000, rs=rs, re=rs + 3000, matches=2700,
+                     aln_len=3000, mapq=60, strand="+", gene_id=gene)
+
+    # reverse contig: the query advances while the reference goes back; one
+    # chain of two genes at one query position gives no vote of its own
+    blks = [blk(i * 100_000, 9_000_000 - i * 100_000, f"g{i}") for i in range(10)]
+    blks += [blk(3_000_000, 5_000_000, "h1"), blk(3_000_050, 5_100_000, "h2")]
+    ev = _chains_to_evidence_and_segments(
+        {("ctg1", "chr1", "+"): blks}, {"ctg1": 4_000_000}, {}, 200_000, 400_000,
+        150_000, 0.0, 3, "matches", 0, "all", segments_strand_from_blocks=False,
+        infer_strand_from_coords=True)
+    rows = ev.macro_block_rows
+    assert {r[5] for r in rows} == {"-"} and {len(r) for r in rows} == {21}
+    assert collinearity_from_rows(rows)[0] == 1.0
 
 
-def test_orientation_from_coords():
-    from dnadis.alignment.chain_parsing import _orientation_from_coords
-    from types import SimpleNamespace as B
-
-    fwd = [B(qs=0, qe=100, rs=0, re=100), B(qs=1000, qe=1100, rs=5000, re=5100)]
-    rev = [B(qs=0, qe=100, rs=5000, re=5100), B(qs=1000, qe=1100, rs=0, re=100)]
-    assert _orientation_from_coords(fwd) == "+"
-    assert _orientation_from_coords(rev) == "-"
-    assert _orientation_from_coords(fwd[:1]) is None
+def test_collinearity_confidence():
+    from types import SimpleNamespace
+    from dnadis.classification.classifier import (
+        collinearity_block_count, collinearity_confidence,
+    )
+    # lift medium to high, not when the GC deviation lowered it
+    assert collinearity_confidence("medium", 0.95, 5) == "high"
+    assert collinearity_confidence("medium", 0.95, 5, gc_demoted=True) == "medium"
+    assert collinearity_confidence("medium", 0.95, 4) == "medium"
+    assert collinearity_confidence("low", 0.95, 9) == "low"
+    # lower
+    assert collinearity_confidence("high", 0.4, 5) == "medium"
+    assert collinearity_confidence("medium", 0.4, 5) == "low"
+    assert collinearity_confidence("high", 0.2, 10) == "low"
+    assert collinearity_confidence("high", 0.2, 9) == "medium"
+    assert collinearity_confidence("high", 0.2, 2) == "high"
+    assert collinearity_confidence("high", None, 20) == "high"
+    # the gate counts the blocks scored, else all kept chains
+    ev = SimpleNamespace(qr_collinearity_blocks={("c", "r"): 4},
+                         qr_nchains_kept={("c", "r"): 12})
+    assert collinearity_block_count(ev, "c", "r") == 4
+    assert collinearity_block_count(ev, "c", "x") == 0
+    ev.qr_collinearity_blocks = None
+    assert collinearity_block_count(ev, "c", "r") == 12
 
 
 def test_compute_collinearity_score_duplication_kept():
