@@ -12,9 +12,9 @@ Two passes:
      make low-depth nodes optional, cap visits by copy number, and write the
      shortest circle plus read-spanned junction counts.
 
-SC566 (dev/docs/organelle-master-circle.md):
-  supported_circle.py --fasta ptg000019l.unpolished.fa mito_utg.fa --ref chrM.fa \\
-      --reads-paf reads_vs_nodes.paf --minimap2 minimap2 -o sc566_unpol
+Example (dev/docs/organelle-master-circle.md):
+  supported_circle.py --fasta chrM_contig.unpolished.fa mito_utg.fa --ref chrM.fa \\
+      --reads-paf reads_vs_nodes.paf --minimap2 minimap2 -o circle_unpol
 """
 from __future__ import annotations
 

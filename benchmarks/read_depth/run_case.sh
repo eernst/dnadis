@@ -12,7 +12,7 @@ set -uo pipefail
 case_name=$1; outroot=$2; asm=$3; reads=$4
 # sbatch runs a spooled copy of this script, so the repo comes from the env.
 repo=${DNADIS_REPO:?set DNADIS_REPO to the dnadis checkout}
-env_bin=${DNADIS_ENV_BIN:-/grid/martienssen/home/eernst/miniconda3/envs/dnadis/bin}
+env_bin=${DNADIS_ENV_BIN:-${CONDA_PREFIX:?set DNADIS_ENV_BIN or activate the dnadis env}/bin}
 export PATH=$env_bin:$PATH PYTHONPATH=$repo
 threads=${THREADS:-32}
 out=$outroot/$case_name

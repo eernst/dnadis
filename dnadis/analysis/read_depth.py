@@ -21,7 +21,7 @@ The depth analysis pipeline:
    read evidence for the misjoin check.
 4. Parse results into DepthStats per contig (mean, median, std, breadth)
 
-On maize L53 (2.4 Gb, 82 GB ONT ultra-long FASTQ, 46x), mapping all reads
+On a 2.4 Gb maize assembly (82 GB ONT ultra-long FASTQ, 46x), mapping all reads
 with lr:hqae took 3 h 18 min with sort and mosdepth;
 ``benchmarks/read_depth/README.md`` has the timings and agreement of the
 alternatives, including chaining-only PAF depth (rejected: off by tens of

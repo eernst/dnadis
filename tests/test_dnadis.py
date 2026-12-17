@@ -3928,9 +3928,9 @@ def test_calculate_gc_content_excluding_matches_brute_force(tmp_path):
 
 def test_rdna_array_does_not_lower_chromosome_confidence(tmp_path):
     """A GC-rich 45S array inside an otherwise ideal chromosome must not push
-    it to low confidence: the array is left out of the GC deviation (the
-    SC566 Chr01 case, where a 2.4 Mb NOR array moved GC from 1.95 to 3.9
-    reference SDs)."""
+    it to low confidence: the array is left out of the GC deviation (in one
+    sorghum assembly a 2.4 Mb NOR array moved a chromosome's GC from 1.95 to
+    3.9 reference SDs)."""
     from dnadis.classification.classifier import classify_all_contigs
     from dnadis.detection.rdna_consensus import gc_excluding_rdna_arrays, rdna_gc_mask_spans
 

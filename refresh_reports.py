@@ -75,8 +75,8 @@ def find_generated_scripts(run_dir: Path) -> list[tuple[str, Path]]:
 def detect_prefix(run_dir: Path, scripts: list[tuple[str, Path]]) -> Path:
     """Detect the output prefix from a generated R script filename.
 
-    E.g. if the script is 'la8230_vs_diploids.chromosome_overview.R'
-    the prefix is run_dir / 'la8230_vs_diploids'.
+    E.g. if the script is 'asm1_vs_ref.chromosome_overview.R'
+    the prefix is run_dir / 'asm1_vs_ref'.
     """
     for suffix, script_path in scripts:
         stem = script_path.name
@@ -479,7 +479,7 @@ def main():
         metavar="LABEL",
         default=None,
         help="Override the phylogeny outgroup label used to root the ggtree plot. "
-             "Accepts a single leaf label (e.g. 'la6002') or a comma-separated "
+             "Accepts a single leaf label (e.g. 'asm1') or a comma-separated "
              "clade (e.g. 'reference_A,reference_P,reference_T').  Useful when "
              "re-rendering a comparison report whose Rmd was generated before "
              "the outgroup placeholder existed, or to try alternative rootings "

@@ -23,16 +23,16 @@ that holds every supported base of the mitochondrial sequence once, passing
 repeats as often as the topology needs**, and report the alternatives. Never
 drop sequence because it is missing from the reference.
 
-### Test case: SC566 sorghum (hifiasm ONT + UL, polished with dorado)
+### Test case: a sorghum assembly (hifiasm ONT + UL, polished with dorado)
 
-* chrM is `scaffold_13` = hifiasm `ptg000019l`. It is 866,743 bp, linear, and
-  `organelle_complete` with len_ratio 1.85 against BTx623 `NC_008360.1`
+* chrM is one scaffold (`scaffold_M`) = one hifiasm contig (`ptg_M`). It is 866,743 bp, linear, and
+  `organelle_complete` with len_ratio 1.85 against the sorghum reference
   (468,628 bp).
 * The hifiasm `p_utg` mito subgraph has 8 unitigs (95, 105, 127, 180, 236,
   256, 271, 300): 1,174,803 bp of segment sequence, joined by 35-78 kb
   overlaps. `utg000236l` is a dead-end tip.
-* **dorado polish rewrote ~70 kb of `scaffold_13`.** The unpolished
-  `ptg000019l` matches the unitigs and BTx623 throughout; the polished
+* **dorado polish rewrote ~70 kb of `scaffold_M`.** The unpolished
+  `ptg_M` matches the unitigs and the sorghum reference throughout; the polished
   scaffold does not. See "Polished input" below. Unless stated otherwise,
   results here use the unpolished sequence.
 
@@ -41,8 +41,8 @@ drop sequence because it is missing from the reference.
 | Tool | Reads | How it chooses a path | Relevance |
 |---|---|---|---|
 | GetOrganelle (Jin et al. 2020, Genome Biol) | Illumina WGS | Labels graph contigs with a seed database. Estimates each contig's multiplicity from coverage under graph constraints. Enumerates every circular configuration consistent with it. `get_organelle_from_assembly.py` takes an external (SPAdes-style) graph | The multiplicity and "all configurations" approach is what the circulation step below does. Not usable as a tool here: no WGS short reads, and its graph model assumes fixed k overlaps |
-| Oatk (Zhou et al. 2025, Genome Biol) | HiFi (`syncasm`). `pathfinder` also accepts external GFAs | Annotates nodes as mito, plastid or nuclear with HMM gene profiles (OatkDB). Estimates copy numbers from coverage. Searches for the best-supported path | Closest to this design. Covers mito and plastid, not plastid only. Run on SC566 below |
-| PMAT2 (2025, iMeta) | ONT/HiFi/CLR | Extends from high-confidence seed contigs; BFS path resolution | Assembler built for ONT. Run on SC566 below |
+| Oatk (Zhou et al. 2025, Genome Biol) | HiFi (`syncasm`). `pathfinder` also accepts external GFAs | Annotates nodes as mito, plastid or nuclear with HMM gene profiles (OatkDB). Estimates copy numbers from coverage. Searches for the best-supported path | Closest to this design. Covers mito and plastid, not plastid only. Run on the sorghum assembly below |
+| PMAT2 (2025, iMeta) | ONT/HiFi/CLR | Extends from high-confidence seed contigs; BFS path resolution | Assembler built for ONT. Run on the sorghum assembly below |
 | MitoHiFi | HiFi | Picks the hifiasm contig closest to a reference and circularizes it by self-overlap | Same as option 1 below. Designed for animal mitogenomes |
 
 (Scoring details for Oatk and PMAT2 come from their abstracts and READMEs.
@@ -52,7 +52,7 @@ Read the methods or code before citing them.)
 
 ### 1. Choose among input contigs
 
-No general rule helps, because every SC566 assembly walks the graph
+No general rule helps, because every assembly of this sorghum genome walks the graph
 differently:
 
 | Assembly | chrM contigs |
@@ -64,7 +64,7 @@ differently:
 | this assembly | 866 kb |
 
 None of them is one copy. The read data below show that none can be, because
-SC566's mitochondrial DNA is a mix of two arrangements.
+The sorghum assembly's mitochondrial DNA is a mix of two arrangements.
 
 Choosing among contigs only works when the assembler already wrote a master
 circle. dnadis already handles that case: whole circles rank first, then the
@@ -98,7 +98,7 @@ Findings:
   that covers every unitig therefore repeats that sequence, so a
   segment-level walk on an overlap graph cannot give one copy.
 * **Oatk `pathfinder` on the same subgraph hits the same limit.** It was run
-  with hifiasm's `rd:i` depth, and again with depth from SC566 reads mapped
+  with hifiasm's `rd:i` depth, and again with depth from the sorghum reads mapped
   to the segments. It returns linear unitig-level paths of 866 + 177 kb
   (1.04 Mb), or 626 + 218 + 177 kb. These pieces contain every base of the
   601 kb circle below, so nothing is missing from the circle. Oatk's author
@@ -121,7 +121,7 @@ types:
 
 The assembler's graph would still need the same path choice. Its GFA can be
 passed as `--assembly-gfa` like any other assembly graph. PMAT2 and Oatk
-(from reads) were run on SC566 for comparison; see "Comparison with
+(from reads) were run on the sorghum assembly for comparison; see "Comparison with
 organelle assemblers".
 
 ## Polished input
@@ -129,16 +129,16 @@ organelle assemblers".
 Post-assembly polishers can rewrite repeat copies in organelle contigs. They
 can do the same in other high-copy sequence such as rDNA.
 
-On SC566 (dorado polish of the curated assembly, ONT SUP reads), the polish
-VCF has 6,846 edits on `scaffold_13`. That is 79 per 10 kb, against 0.37 per
+On the sorghum assembly (dorado polish of the curated assembly, ONT SUP reads), the polish
+VCF has 6,846 edits on `scaffold_M`. That is 79 per 10 kb, against 0.37 per
 10 kb genome-wide.
 
 Comparing 5 kb windows of the polished scaffold with the unpolished
-`ptg000019l`:
+`ptg_M`:
 
 * 14 windows (~70 kb, at 145-155, 195-205, 215-225 and 525-545 kb) are only
   79-93% identical to any part of the unpolished contig, to the hifiasm
-  unitigs, and to BTx623.
+  unitigs, and to the sorghum reference.
 * Every window of the unpolished contig matches the unitigs at ≥ 99.9%.
 
 So the "divergent copies" of an earlier version of this document were made by
@@ -155,26 +155,26 @@ Reads confirm this:
   original copy better (median 52 fewer differences).
 
 The likely mechanism: dorado polish drops reads below MAPQ 1, and the copies
-of a repeat in a ~300x organelle contig get MAPQ 0. This was diagnosed in the
-al-tolerance polish-fix work, not here.
+of a repeat in a ~300x organelle contig get MAPQ 0. This was diagnosed in
+separate polishing work, not here.
 
 The same check on the other polished assemblies:
 
 | Assembly | chrM | chrC-assigned scaffolds |
 |---|---|---|
-| L53 | ~15 kb altered (`scaffold_17` 425-440 kb) | 15-35 kb altered on 3 scaffolds |
-| Cateto | unaltered | 30 kb altered on 1 scaffold |
+| maize A | ~15 kb altered (`scaffold_A1` 425-440 kb) | 15-35 kb altered on 3 scaffolds |
+| maize B | unaltered | 30 kb altered on 1 scaffold |
 
 Consequences for dnadis:
 
 1. **Prefer unpolished organelle sequence.** The assembler's GFA has it, and
-   so does the assembly before polishing. For SC566 the hifiasm unitigs alone
+   so does the assembly before polishing. For the sorghum assembly the hifiasm unitigs alone
    give exactly the same 6-node graph as unpolished contig + unitigs. Hence
    the optional `--assembly-gfa` (below): when given, its organelle subgraph
    is the primary input.
 2. **Use reads to flag polishing damage when only a polished contig is
    available.** Read support already removes most of it. From polished
-   `scaffold_13` + unitigs, the read-supported circle differed from the
+   `scaffold_M` + unitigs, the read-supported circle differed from the
    correct one by only 85 bp: the u15 copy. Three signals should mark the
    chrM call as `suspect_polish` and log a warning naming the nodes:
    * nodes removed or left out for low depth;
@@ -218,8 +218,8 @@ lacks.
    * Trim dead-end tips at an input end whose sequence matches the other
      branch out of the same node.
 
-   Clean unpolished input needs no merging: 0 edits on SC566. Polished
-   contigs need many (bubbles: 18 on polished `scaffold_13`). Every merge
+   Clean unpolished input needs no merging: 0 edits on the sorghum assembly. Polished
+   contigs need many (bubbles: 18 on polished `scaffold_M`). Every merge
    is logged and counts toward the `suspect_polish` check.
 3. **Read support (with `--reads`).** Map the reads already aligned to the
    chrM contig(s) to the node sequences (dnadis keeps the read BAM for
@@ -267,35 +267,35 @@ population of arrangements that no single circle holds. Read paths across
 nodes (consecutive split alignments) tell which: a missing junction shows up
 as reads joining two node ends that the graph does not link.
 
-## Prototype results on SC566
+## Prototype results on the sorghum assembly
 
 Settings: k = 1001, max_div 1%.
 
-Reads: all SC566 ONT reads ≥ 5 kb (21 GB FASTQ), mapped with minimap2
-`map-ont` against the node sequences, with BTx623 chrC as a decoy.
+Reads: all the sorghum ONT reads ≥ 5 kb (21 GB FASTQ), mapped with minimap2
+`map-ont` against the node sequences, with the sorghum reference chrC as a decoy.
 Alignments ≥ 1 kb at ≥ 95% identity are counted.
 
-Reference containment: BTx623 cut into 2 kb windows, each aligned to the
+Reference containment: the sorghum reference cut into 2 kb windows, each aligned to the
 candidate (asm20), counting windows ≥ 90% aligned at the given identity.
 (The previous version reported 0.9307 "reference coverage" from primary
 alignments only. That undercounted: the windowed figure is 0.983 for every
-candidate. The ~8 kb not contained appears to be absent from SC566.)
+candidate. The ~8 kb not contained appears to be absent from the sorghum assembly.)
 
-| Input | Nodes | Shortest circle | BTx623 windows at ≥ 99.5% | Notes |
+| Input | Nodes | Shortest circle | Reference windows at ≥ 99.5% | Notes |
 |---|---|---|---|---|
 | p_utg, segment walk (2a) | 8 segments | 998,667 bp | | repeats inside unitigs counted once per unitig |
-| polished scaffold_13 | 77 → 21 (18 bubbles, 1 end tip) | 860,135 bp | | polishing-altered copies force a second pass |
-| polished scaffold_13 + unitigs | 134 → 27 | 1,118,690 bp | | every altered branch forks the repeats |
-| polished scaffold_13 + unitigs, read support | 27; 4 removed, 5 left out | 601,017 bp, 2 configurations | 0.966 | 85 bp differ from the clean circle (u15) |
-| **p_utg unitigs, or unpolished `ptg000019l` + unitigs, read support** | **6, 0 merges** | **601,016 bp, 2 configurations** | **0.983** | identical graphs; 0 removed, 0 left out |
+| polished scaffold_M | 77 → 21 (18 bubbles, 1 end tip) | 860,135 bp | | polishing-altered copies force a second pass |
+| polished scaffold_M + unitigs | 134 → 27 | 1,118,690 bp | | every altered branch forks the repeats |
+| polished scaffold_M + unitigs, read support | 27; 4 removed, 5 left out | 601,017 bp, 2 configurations | 0.966 | 85 bp differ from the clean circle (u15) |
+| **p_utg unitigs, or unpolished `ptg_M` + unitigs, read support** | **6, 0 merges** | **601,016 bp, 2 configurations** | **0.983** | identical graphs; 0 removed, 0 left out |
 
 **Final circle (601,016 bp), from unpolished input:**
 
-* Holds all 8 p_utg mito unitigs (100%) and 99.99% of `ptg000019l`.
-* Contains 98.3% of BTx623 in 2 kb windows at ≥ 99.5% identity, the same as
+* Holds all 8 p_utg mito unitigs (100%) and 99.99% of `ptg_M`.
+* Contains 98.3% of the sorghum reference in 2 kb windows at ≥ 99.5% identity, the same as
   the unitigs themselves.
-* Collinear with BTx623 except for one extra pass through reference
-  ~32-138 kb (`sc566_circle_vs_btx623.png`, drawn from the 601,017 bp
+* Collinear with the sorghum reference except for one extra pass through reference
+  ~32-138 kb (`chrM_circle_vs_reference.png`, drawn from the 601,017 bp
   version).
 * Walk: u2 u3 u4 u5 u3 u1⁻ u6 u5 u3 u1⁻. Repeats are passed as u1
   (103.2 kb) ×2, u3 (29.7 kb) ×3 and u5 (24.4 kb) ×2. Distinct sequence:
@@ -316,8 +316,8 @@ Node read depth (single-copy depth 302x):
 
 **Why not ~470 kb.** The circle passes u1, u3 and u5 once more than their
 depth allows. The cause is u1: 103 kb at single-copy depth, whose last
-12.4 kb is the BTx623 12.4 kb repeat (ref 12.9-25.3 kb = 126.2-138.7 kb). In
-SC566 reads:
+12.4 kb is the sorghum reference's 12.4 kb repeat (ref 12.9-25.3 kb = 126.2-138.7 kb). In
+the sorghum reads:
 
 * Depth over that 12.4 kb is single-copy (336-388x, against ~330x over the
   rest of u1).
@@ -325,7 +325,7 @@ SC566 reads:
   about the single-copy depth.
 * u2 and u6 are entered only from u1.
 
-So SC566's mitochondrial DNA is a population of two arrangements, about
+So the sorghum assembly's mitochondrial DNA is a population of two arrangements, about
 45:55 at this repeat, and no single circle holds u2, u6 and only one copy of
 u1. 601 kb is the shortest single circle through these reads. dnadis should
 write it and report the over-cap visits, not force a shorter sequence.
@@ -333,28 +333,28 @@ write it and report the over-cap visits, not force a shorter sequence.
 (Node names in the polished-input runs differ: there, u6 was u25 and u5 was
 u17. Node numbering is now deterministic. Earlier prototype runs hashed
 k-mers with Python's per-process salted `hash`, so names could change between
-pass 1 and pass 2. The SC566 rerun with the fixed hash gives the same circle
+pass 1 and pass 2. The sorghum rerun with the fixed hash gives the same circle
 and the same node set under new names. Since cf72016, `build_dbg()` follows
 links in sorted order, which renumbers these nodes again: the tables' u1,
 u2, u3 and u4 are now u4, u3, u2 and u1. A read PAF made against older node
 names fails the pass-2 length check. With the PAF's names remapped by node
 sequence, the circle is the same 601,016 bp, base for base.)
 
-## Maize L53 and Cateto, from the assembly GFA alone
+## Maize assemblies A and B, from the assembly GFA alone
 
 Inputs:
 
-* the hifiasm `p_utg` GFA only (`--gfa`, seeded against B73 chrM, AGPv3);
+* the hifiasm `p_utg` GFA only (`--gfa`, seeded against the maize reference chrM);
 * the pre-polish curated chrM contigs, used only as a containment check
   (`--check-fasta`);
-* reads: L53 ULK reads, and all Cateto reads.
+* reads: maize A ULK reads, and all maize B reads.
 
 Containment is measured in 5 kb windows of each contig and 2 kb windows of
-B73 chrM (569,630 bp), as for SC566. Aligning whole contigs at once
-under-reports rearranged contigs. For example, it gave 84% for L53
-`scaffold_35`, whose missing 34 kb is in the circle at MAPQ 60.
+the maize reference chrM (569,630 bp), as for the sorghum assembly. Aligning whole contigs at once
+under-reports rearranged contigs. For example, it gave 84% for maize A
+`scaffold_A2`, whose missing 34 kb is in the circle at MAPQ 60.
 
-| | SC566 (GFA unitigs) | L53 | Cateto |
+| | sorghum (GFA unitigs) | maize A | maize B |
 |---|---|---|---|
 | mito unitigs (seed components) | 8 (1) | 26 (1) | 9 (1) |
 | graph nodes, homogenizing edits | 6, 0 | 27, 0 | 18, 0 |
@@ -365,31 +365,31 @@ under-reports rearranged contigs. For example, it gave 84% for L53
 | configurations | 2 | 8 | 4 |
 | visits over the depth cap | 3 nodes +1 | 7 nodes +1 | 2 nodes +1 |
 | read junctions not in the graph (≥ 2 reads) | none | 6 (64, 13, 9, 5, 3, 2 reads) | 3 (15, 14, 8 reads) |
-| input contigs in circle (5 kb windows ≥ 99.5%) | ptg000019l 1.000 | scaffold_17 1.000, _35 0.977, _38 1.000, _69 1.000 | scaffold_14 0.994 |
+| input contigs in circle (5 kb windows ≥ 99.5%) | ptg_M 1.000 | scaffold_A1 1.000, _A2 0.977, _A3 1.000, _A4 1.000 | scaffold_B1 0.994 |
 | reference windows in circle at ≥ 90% / ≥ 99.5% | 0.983 / 0.983 | 0.996 / 0.996 | 0.905 / 0.884 |
 
 Observations:
 
 * **One seed component covers each mitogenome.** With no polishing damage
   in the input, nothing needs homogenizing and almost nothing is removed.
-  L53's four chrM pieces (`organelle_partial`, 988 kb in total) come out as
-  one 679 kb circle. Cateto's 776 kb walk becomes a 566 kb circle.
-* **L53 matches B73 closely** (99.6% of B73 windows at ≥ 99.5%). **Cateto
-  does not:** 90.5% of B73 is present, and only 63% at ≥ 99.99%.
-  * The ~59 kb of B73 chrM that Cateto's mito unitigs lack aligns only to
-    nuclear unitigs, so it is probably absent from Cateto's mitogenome.
-  * Cateto therefore carries a different cytoplasm from B73. The circle
+  Maize A's four chrM pieces (`organelle_partial`, 988 kb in total) come out as
+  one 679 kb circle. Maize B's 776 kb walk becomes a 566 kb circle.
+* **Maize A matches the maize reference closely** (99.6% of the maize reference windows at ≥ 99.5%). **Maize B
+  does not:** 90.5% of the maize reference is present, and only 63% at ≥ 99.99%.
+  * The ~59 kb of the maize reference chrM that maize B's mito unitigs lack aligns only to
+    nuclear unitigs, so it is probably absent from maize B's mitogenome.
+  * Maize B therefore carries a different cytoplasm from the maize reference. The circle
     follows the reads, not the reference, as intended.
 * **Over-cap visits and read junctions missing from the graph.** Both maize
-  lines have read-supported junctions that the hifiasm graph lacks: L53
-  u14- -> u16+ with 64 reads against 235x single-copy depth, and Cateto
+  lines have read-supported junctions that the hifiasm graph lacks: maize A
+  u14- -> u16+ with 64 reads against 235x single-copy depth, and maize B
   u2+ -> u4+ and u13+ -> u15- with 14-15 reads against 122x. These
   are minor arrangements at about 10-30% frequency, probably recombination
   across repeats shorter than k, which the graph cannot represent. They are
   also the likely reason the circle needs over-cap visits. Since dnadis
   cannot spell a junction the inputs do not contain, it reports them (see
   Limitations).
-* L53's 8 configurations and Cateto's 4 are equally short circles. They
+* Maize A's 8 configurations and maize B's 4 are equally short circles. They
   differ only in the order of repeat exits.
 
 ## Human and Arabidopsis benchmarks (FASTA input only)
@@ -470,7 +470,7 @@ differences become bubbles, and merging keeps one allele at each:
 
   Inner unitigs may be shared with other paths, such as the repeat unitig
   here. A branch's input copies are those of its least-covered unitig. Simple
-  bubbles are the one-unitig case, and the SC566, L53 and Cateto circles
+  bubbles are the one-unitig case, and the sorghum, maize A and maize B circles
   are unchanged, base for base.
 * **Fixed: bubbles with an empty branch.** Consider two alleles of a tandem
   array that differ by whole units. If the shorter array is exactly k-1 bp,
@@ -501,11 +501,11 @@ differences become bubbles, and merging keeps one allele at each:
 The same three lines were run from each kind of input alone:
 
 * **GFA:** the hifiasm `p_utg` mito subgraph.
-* **contigs:** the pre-polish chrM contigs. L53 has 4 pieces, Cateto
-  `scaffold_14`, SC566 `ptg000019l`.
+* **contigs:** the pre-polish chrM contigs. Maize A has 4 pieces, maize B
+  `scaffold_B1`, the sorghum assembly `ptg_M`.
 * **release:** the polished chrM contigs after the polish guard, as dnadis
-  writes them for the release. L53 has 2 pieces.
-* **polished (L53 only):** all 4 chrM contigs from the polished assembly,
+  writes them for the release. Maize A has 2 pieces.
+* **polished (maize A only):** all 4 chrM contigs from the polished assembly,
   to separate the effect of polishing from that of the release's selection.
 
 Each was run without reads (`dbg_circle.py`) and with read support
@@ -513,24 +513,23 @@ Each was run without reads (`dbg_circle.py`) and with read support
 run's reuse its read PAF; the rest were mapped anew. Containment is measured
 as in the sections above: the pre-polish contigs in 5 kb windows at
 ≥ 99.5% identity, and the reference in 2 kb windows at ≥ 90% / ≥ 99.5%.
-Working files are in `al-tolerance/results/chrM_input_comparison/`.
 
 | Line | Input | Graph (nodes, edits) | Circle without reads | Circle with reads | Contigs in circle | Reference in circle |
 |---|---|---|---|---|---|---|
-| SC566 | GFA | 6, 0 | 601,016 | 601,016, 2 configs | 1.000 | 0.983 / 0.983 |
-| SC566 | contigs | 6, 0 (same nodes) | 601,016 | 601,016 (exact rotation of GFA's) | 1.000 | 0.983 / 0.983 |
-| SC566 | release | 108 → 6, 34 bubbles | 601,056 | 601,056 (20 subst., 47 indels vs GFA's) | 1.000 | 0.983 / 0.983 |
-| L53 | GFA | 27, 0 | 1,052,975, 36 configs | 678,920, 8 configs; 3 left out | 0.995 | 0.996 / 0.996 |
-| L53 | contigs | 27 → 24, 1 bubble | 949,296, 8 configs | 678,920, 16 configs; 2 left out (same bases as GFA's, another configuration) | 0.995 | 0.996 / 0.996 |
-| L53 | polished (all 4 contigs) | 59 → 24, 11 bubbles, 1 tip | 949,299, 32 configs | 678,923, 16 configs; 2 left out (3 indels vs GFA's) | 0.995 | 0.996 / 0.996 |
-| L53 | release (2 of the 4) | 30 → 13, 3 dead ends | none | none (infeasible) | | |
-| Cateto | GFA | 18, 0 | 764,019, 4 configs | 566,042, 4 configs; 1 left out | 0.994 | 0.905 / 0.884 |
-| Cateto | contigs | 18, 0 (same nodes) | 764,019, 14 configs | 566,042 (same bases as GFA's, another configuration) | 0.994 | 0.905 / 0.884 |
-| Cateto | release | 18, 0 | 764,020 | 566,043 | 0.994 | 0.905 / 0.884 |
+| sorghum | GFA | 6, 0 | 601,016 | 601,016, 2 configs | 1.000 | 0.983 / 0.983 |
+| sorghum | contigs | 6, 0 (same nodes) | 601,016 | 601,016 (exact rotation of GFA's) | 1.000 | 0.983 / 0.983 |
+| sorghum | release | 108 → 6, 34 bubbles | 601,056 | 601,056 (20 subst., 47 indels vs GFA's) | 1.000 | 0.983 / 0.983 |
+| maize A | GFA | 27, 0 | 1,052,975, 36 configs | 678,920, 8 configs; 3 left out | 0.995 | 0.996 / 0.996 |
+| maize A | contigs | 27 → 24, 1 bubble | 949,296, 8 configs | 678,920, 16 configs; 2 left out (same bases as GFA's, another configuration) | 0.995 | 0.996 / 0.996 |
+| maize A | polished (all 4 contigs) | 59 → 24, 11 bubbles, 1 tip | 949,299, 32 configs | 678,923, 16 configs; 2 left out (3 indels vs GFA's) | 0.995 | 0.996 / 0.996 |
+| maize A | release (2 of the 4) | 30 → 13, 3 dead ends | none | none (infeasible) | | |
+| maize B | GFA | 18, 0 | 764,019, 4 configs | 566,042, 4 configs; 1 left out | 0.994 | 0.905 / 0.884 |
+| maize B | contigs | 18, 0 (same nodes) | 764,019, 14 configs | 566,042 (same bases as GFA's, another configuration) | 0.994 | 0.905 / 0.884 |
+| maize B | release | 18, 0 | 764,020 | 566,043 | 0.994 | 0.905 / 0.884 |
 
 * **Unpolished contigs are as good as the GFA.** The contigs walk every
   hifiasm repeat junction the GFA holds, so the graphs are the same:
-  identical for SC566 and Cateto. L53's contigs lack one GFA unitig, u24
+  identical for the sorghum assembly and maize B. Maize A's contigs lack one GFA unitig, u24
   (1,779 bp, no reads). It links the start of u12 to the end of u20, so
   without it u11+u12 and u20+u25 are each one unitig (23,457 and 35,835 bp).
   The GFA run with reads leaves u24 out anyway. The read-supported
@@ -539,21 +538,21 @@ Working files are in `al-tolerance/results/chrM_input_comparison/`.
   follows the input, and the walk breaks ties by node. So the configuration
   written is not stable across input types.
 * **Reads are what make the circle short.** Without reads every unitig is
-  required and copy numbers are uncapped. The L53 circle is then 1.05 Mb
-  (GFA) or 0.95 Mb (contigs) instead of 679 kb, and Cateto's is 764 kb
-  instead of 566 kb. SC566 is the exception: its 6-unitig graph has no
+  required and copy numbers are uncapped. The maize A circle is then 1.05 Mb
+  (GFA) or 0.95 Mb (contigs) instead of 679 kb, and maize B's is 764 kb
+  instead of 566 kb. The sorghum assembly is the exception: its 6-unitig graph has no
   minority unitigs, so 601 kb comes out with or without reads. The FASTA-only
   benchmarks above are the no-read case; the Col-0 and human graphs have no
   minority branches, so they need no reads.
-* **Polished input.** SC566's release chrM still carries polishing
+* **Polished input.** The sorghum assembly's release chrM still carries polishing
   differences between repeat copies. These are 34 bubbles, all merged, after
   which the graph is the same 6 nodes. The circle is 40 bp longer and differs
   from the unpolished one at 67 places, since merging keeps whichever copy
-  has more input copies, polished or not. Cateto's release differs from its
+  has more input copies, polished or not. Maize B's release differs from its
   contig by two 1 bp insertions, with no substitutions.
 * **The release's partial set loses sequence the circle needs.** dnadis's
-  set cover kept 2 of L53's 4 chrM contigs (`scaffold_17` and `scaffold_38`,
-  90% of B73), and wrote `scaffold_35` and `scaffold_69` to debris as
+  set cover kept 2 of maize A's 4 chrM contigs (`scaffold_A1` and `scaffold_A3`,
+  90% of the maize reference), and wrote `scaffold_A2` and `scaffold_A4` to debris as
   `organelle_fragment`. Without them the graph has 3 dead ends and no
   circle, even with reads. Polishing is not the cause: all 4 polished
   contigs give a circle, 3 bp longer than the unpolished one with or
@@ -571,8 +570,8 @@ Working files are in `al-tolerance/results/chrM_input_comparison/`.
 | Tool | Input | Result |
 |---|---|---|
 | Oatk 1.0 `pathfinder` (OatkDB v20230921 magnoliopsida) | hifiasm p_utg organelle components | linear only: 866 + 177 kb (read depth) or 626 + 218 + 177 kb (hifiasm `rd:i`). Contains the whole 601 kb circle |
-| Oatk 1.0, from reads (`syncasm`, k 1001 and 501) | SC566 reads | k 501: crashed (bus error) after k-mer counting. k 1001: *running* |
-| PMAT2 2.2.0 `autoMito` (no correction, and in HiFi mode) | SC566 reads | *running*. Both runs logged an internal error (exit 134) from the bundled assembler and continued |
+| Oatk 1.0, from reads (`syncasm`, k 1001 and 501) | sorghum reads | k 501: crashed (bus error) after k-mer counting. k 1001: *running* |
+| PMAT2 2.2.0 `autoMito` (no correction, and in HiFi mode) | sorghum reads | *running*. Both runs logged an internal error (exit 134) from the bundled assembler and continued |
 
 ## CLI and output changes
 
@@ -584,9 +583,9 @@ carrier contig as `chrM_walk`, the `organelle_graph` column, and
 `<asm>.chrM_graph.nodes.tsv` / `.junctions.tsv`. The circle runs in
 phase 12 (after the read-depth re-pick, while the depth BAM exists), not in
 `call_organelles()`, because it needs the reads. Its inputs are every
-contig assigned to chrM, not only the selected ones: L53's release call
+contig assigned to chrM, not only the selected ones: maize A's release call
 kept two of the four contigs, which cannot close. Reads are those with a
-primary alignment on the inputs in the depth BAM; on L53 they give the same
+primary alignment on the inputs in the depth BAM; on maize A they give the same
 circle as all reads mapped directly (678,923 bp, identical). Not built yet:
 `--assembly-gfa` and `dnadis/io/gfa.py`, `<asm>.chrM_graph.gfa`,
 `suspect_polish`, and the summary's `chrM_n_contigs`.
@@ -658,29 +657,29 @@ Dependency: `scipy` (HiGHS) for the integer program, imported lazily.
 Without it, the feature logs a warning and stays off. Alignment uses the
 existing minimap2/mm2plus wrapper.
 
-Cost on SC566: under 1 min for the graph and circulation. Read remapping is
+Cost on the sorghum assembly: under 1 min for the graph and circulation. Read remapping is
 bounded by the reads on the chrM contigs.
 
 ## Limitations and open questions
 
 * **One circle is a representation, not the molecule.** When reads show
-  arrangements at comparable frequency (SC566: 45:55), the shortest circle
+  arrangements at comparable frequency (the sorghum assembly: 45:55), the shortest circle
   passes some single-copy sequence twice. An option for later is to also
   write the minimum set of circles consistent with the depth caps (the
   circulation without the connectivity cuts), as `chrM_sub1`, ... in a
   separate FASTA.
 * **Thresholds from few genomes.** The depth rules (0.15x removal, 0.5x
-  optional, ≥ 5 kb) and max_div 1% were tuned on SC566. On L53 and Cateto
+  optional, ≥ 5 kb) and max_div 1% were tuned on the sorghum assembly. On maize A and maize B
   from the GFA they barely apply: no removals, and only 1.3-1.8 kb nodes are
   left out. Still to test before turning `auto` on:
-  * `suspect_polish` on L53's ~15 kb altered by polishing: the polished
+  * `suspect_polish` on maize A's ~15 kb altered by polishing: the polished
     contigs give a circle (see "Input type"), but the altered region was
     not checked;
   * a plastome (it should reduce to today's unit);
   * a simulated recombining mitogenome;
   * an assembly without a GFA (e.g. Flye).
 * **Minor arrangements across short repeats.** Read junctions the graph
-  lacks (L53, Cateto: 8-64 reads, 10-30% of single-copy depth) cannot be
+  lacks (maize A, maize B: 8-64 reads, 10-30% of single-copy depth) cannot be
   added, because the graph has no sequence for them. They should be listed
   in `<asm>.chrM_graph.tsv` with their read counts.
 * **Polished contigs without reads or GFA.** Nothing can be checked. The
@@ -696,7 +695,7 @@ bounded by the reads on the chrM contigs.
   over-cap nodes and the junctions the reads support.
 * **Equal alternatives.** Configurations are counted, and one is written:
   the most reference-collinear, from the greedy circuit. Writing all of them
-  is cheap for small counts (SC566: 2).
+  is cheap for small counts (the sorghum assembly: 2).
 * **chrC.** The same machinery would replace `find_concatemer_unit()`, and
   the two plastome isomers would come out as the 2 configurations. Not
   proposed until the chrM path is validated.
@@ -720,16 +719,6 @@ bounded by the reads on the chrM contigs.
   * Writes `*.circle.fa`, `*.nodes.tsv` (depth, cap, visits, status) and
     `*.junctions.tsv` (read-spanned junctions, whether in the graph, circle
     uses).
-* `dev/organelle_graph/sc566_circle_vs_btx623.png`: scaffold_13 and the
-  circle against BTx623 chrM.
-* SC566 working files (not in the repo), under
-  `al-tolerance/results/sc566_chrM/`:
-  * `master_circle/`: polished-input runs.
-  * `unpolished_circle/`: `sc566_unpol.{circle.fa,nodes.tsv,junctions.tsv}`
-    (601,016 bp) and `reads_vs_nodes.paf`.
-  * `unitigs_only/`: the same graph from the unitigs alone.
-  * `allele_u15_u24/`: the per-read allele test.
-  * `oatk/`, `pmat2/`: tool comparisons.
-* Maize working files: `al-tolerance/results/maize_chrM/{l53,cateto}/`
-  hold `nodes.fa`, `reads_vs_nodes.v2.paf` and
-  `<line>.{circle.fa,nodes.tsv,junctions.tsv}`.
+* `dev/organelle_graph/chrM_circle_vs_reference.png`: the sorghum chrM
+  scaffold and the circle against the sorghum reference chrM.
+* The working files of the three assemblies are outside the repo.
