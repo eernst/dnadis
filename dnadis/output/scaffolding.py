@@ -452,7 +452,7 @@ def _place_fragments_in_gaps(
     (``ScaffoldHic.gap_lock()``: a curator join, or Hi-C supporting the
     join of the two sides), and the joins of the fragments placed are scored
     (``ScaffoldHic.fill()``): a fragment of a vetoed join is not placed
-    (``hic_absent``), and the gaps of accepted joins carry
+    (``hic_absent`` or ``hic_other_partner``), and the gaps of accepted joins carry
     ``proximity_ligation`` evidence.
 
     Args:
@@ -470,7 +470,7 @@ def _place_fragments_in_gaps(
         that was not placed to ``chimeric_fragment``, ``gap_ambiguous`` (it
         fits several gaps, or overlaps another fragment fitting the same gap),
         ``no_gap_bracket``, or with ``hic`` ``curator_join_gap``,
-        ``hic_gap_supported`` or ``hic_absent``.
+        ``hic_gap_supported``, ``hic_absent`` or ``hic_other_partner``.
     """
     brackets: List[_GapBracket] = []
     for anchor in anchors:
@@ -619,8 +619,7 @@ def _hic_fill(
             break
         unplaced[out] = js.reason
         rows.append(hj.join_row(anchor, "gap_fill", js, f"not_placed:{out}"))
-        why = ("it would rejoin a curator break" if js.reason == "curator_break"
-               else "Hi-C has far fewer pairs across the join than adjacent sequence has")
+        why = hj.veto_why(js.reason)
         logger.info(f"Not placing {out} into gap {anchor}:{gap[0] + 1}-{gap[1]}: {why} "
                     f"({js.left} - {js.right}: {js.verdict})")
         chain = [x for x in chain if x[0] != out]
@@ -1172,8 +1171,8 @@ def _guard_layout(
 
     With ``hic`` (a ``hic.scaffold_joins.GroupHic``), the joins of the
     layout left are then scored, and a component of a vetoed join (far
-    fewer Hi-C pairs than adjacent sequence has, or the join rejoins a
-    curator break) is left out
+    fewer Hi-C pairs than adjacent sequence has, a rival several times
+    stronger, or the join rejoins a curator break) is left out
     too, recorded in ``hic.excluded``; after each, the checks are redone from
     the start on the layout without the components left out for Hi-C (the
     telomere drops are recomputed, since one may have been beyond the
@@ -1682,9 +1681,10 @@ def _scaffold_group(
 
 
 def _log_hic_excluded(scaffold_name: str, gh) -> None:
+    from dnadis.hic import joins as hj
+
     for contig, reason in gh.excluded.items():
-        why = ("it would rejoin a curator break" if reason == "curator_break"
-               else "Hi-C has far fewer pairs across the join than adjacent sequence has")
+        why = hj.veto_why(reason)
         logger.info(f"{scaffold_name}: leaving {contig} out of the scaffold: {why} "
                     f"(see scaffold_joins.tsv)")
 
@@ -1850,7 +1850,7 @@ def scaffold_chromosomes(
         hic: ``hic.scaffold_joins.ScaffoldHic`` of the assembly (Hi-C and
             curator edits): locked gaps get no fragment, a component or
             fragment of a vetoed join is left out (``scaffold_exclusion`` =
-            ``hic_absent``, ``curator_break``, ``hic_gap_supported``
+            ``hic_absent``, ``hic_other_partner``, ``curator_break``, ``hic_gap_supported``
             or ``curator_join_gap``), gaps of joins Hi-C accepts carry
             ``proximity_ligation`` evidence, and every join scored is in
             ``hic.rows``.

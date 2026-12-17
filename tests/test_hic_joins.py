@@ -210,3 +210,31 @@ def test_collapsed_repeat_does_not_inflate_the_expectation(ev):
     # uncapped, the hot bin would add about 99 median bins to the stretch's factor
     uncapped = base.expected * (float(hot[a:b].sum()) / float(np.asarray(tm[a:b]).sum()))
     assert uncapped > 5 * base.expected
+
+
+def test_rival_veto_of_a_near_but_wrong_join(ev):
+    """Skipping P1 still leaves many pairs (no power veto), but P1 scores
+    far above the join at the same size: vetoed by the rival."""
+    js = join(scorer(ev), "L", "R", "P2", "L")
+    assert js.power.p > 0.01                         # the absence test alone keeps it
+    assert js.verdict == hj.VETO and js.reason == hj.REASON_OTHER_PARTNER
+    assert {js.left_rival.label, js.right_rival.label} <= {"P1:L", "P1:R"}
+    assert all(js.pulled)
+    js = join(scorer(ev, rival_veto_ratio=float("inf")), "L", "R", "P2", "L")
+    assert js.verdict == hj.REFERENCE and js.reason == ""
+
+
+def test_rival_veto_needs_power(ev):
+    """A join the power test cannot test is not vetoed for scoring low
+    against its rival (a stretch with too few unique pairs scores low
+    against anything), unless ``rival_needs_power`` is off."""
+    js = join(scorer(ev, min_expected=1e9), "L", "R", "P2", "L")
+    assert js.verdict == hj.REFERENCE and js.reason == hj.REASON_LOW_POWER
+    js = join(scorer(ev, min_expected=1e9, rival_needs_power=False), "L", "R", "P2", "L")
+    assert js.verdict == hj.VETO and js.reason == hj.REASON_OTHER_PARTNER
+
+
+def test_veto_reasons_have_log_text():
+    for r in ("curator_break", hj.REASON_ABSENT, hj.REASON_OTHER_PARTNER):
+        assert "Hi-C vetoes" not in hj.veto_why(r)
+    assert "hic_x" in hj.veto_why("hic_x")
