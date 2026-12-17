@@ -807,6 +807,16 @@ def _attach_master_circle(
                 f"attached to {carrier} ({circle.summary()})")
 
 
+def heterozygosity_job(use_cluster: bool, cluster_config, threads: int):
+    """Resource request and process count of the heterozygosity estimate:
+    the job's cores with ``--cluster``, else ``--threads``."""
+    if not use_cluster:
+        return None, threads
+    from dnadis.utils.resource_estimation import estimate_heterozygosity_resources
+    spec = estimate_heterozygosity_resources(cluster_config)
+    return spec, spec.cores
+
+
 def _run_assembly_phases(
     args,
     ref_ctx: ReferenceContext,
@@ -1784,13 +1794,11 @@ def _run_assembly_phases(
                 f"names), reads aligned to both at once split by haplotype, and there is "
                 f"no per-haplotype alignment ({why})")
     if use_cluster:
-        from dnadis.utils.resource_estimation import (
-            estimate_heterozygosity_resources, estimate_read_test_resources,
-        )
+        from dnadis.utils.resource_estimation import estimate_read_test_resources
         read_test_spec = estimate_read_test_resources(cluster_config)
-        het_spec = estimate_heterozygosity_resources(cluster_config)
     else:
-        read_test_spec = het_spec = None
+        read_test_spec = None
+    het_spec, het_threads = heterozygosity_job(use_cluster, cluster_config, args.threads)
 
     # Heterozygosity reads chrom_assigned contigs only, which the copy classes
     # do not change: submitted first, beside the copy read test.
@@ -1807,7 +1815,7 @@ def _run_assembly_phases(
             reference=qry,
             depth_scale=het_scale,
             haplotypes=bool(hap_groups),
-            threads=het_spec.cores if het_spec is not None else args.threads,
+            threads=het_threads,
             resource_spec=het_spec,
         )
 

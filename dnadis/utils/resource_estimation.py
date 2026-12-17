@@ -450,8 +450,8 @@ def estimate_compleasm_resources(
 
 
 def estimate_read_test_resources(config: ClusterConfig) -> ResourceSpec:
-    """Resources for one read test on the depth alignment (phase 12): the copy
-    read test or the heterozygosity estimate (pysam, one core)."""
+    """Resources for the copy read test on the depth alignment (phase 12;
+    pysam, one core)."""
     spec = ResourceSpec(cores=1, memory_gb=4.0, time_minutes=240, job_name="read_test")
     return clamp_resources(spec, config)
 

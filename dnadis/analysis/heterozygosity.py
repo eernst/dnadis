@@ -53,6 +53,7 @@ TARGET_BP = 50_000_000
 TARGET_DEPTH = 30.0
 BLOCK_BP = 100_000
 MAX_WORKERS = 16
+CHUNKS_PER_WORKER = 4
 # A position is callable at >= half single-copy depth (and >= MIN_DEPTH
 # reads); heterozygous when its second base is carried by >= MIN_MINOR_READS
 # reads and >= MIN_MINOR_FRAC of them.
@@ -303,26 +304,40 @@ def _count_in_processes(
     threads: int,
 ) -> Tuple[int, int, int, Dict[str, List[int]]]:
     """:func:`_count_blocks` over *blocks* in up to *threads* processes
-    (at most ``MAX_WORKERS``), each opening the alignment itself.  Shares are
-    every n-th stretch, so each spans the chromosomes alike.  Spawned, not
-    forked: the caller may run threads (multi-assembly runs)."""
+    (at most ``MAX_WORKERS``), each opening the alignment itself.  The
+    stretches, in genome order, go out as ``CHUNKS_PER_WORKER`` contiguous
+    runs per process, so a process reads one or two contigs at a time (a
+    CRAM's reference is loaded per contig) and an error cancels the runs not
+    yet started.  Spawned, not forked: the caller may run threads
+    (multi-assembly runs)."""
     import multiprocessing
-    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures import ProcessPoolExecutor, as_completed
     workers = max(1, min(threads, MAX_WORKERS, len(blocks)))
-    shares = [blocks[i::workers] for i in range(workers)]
+    n_chunks = min(len(blocks), workers * CHUNKS_PER_WORKER)
+    size, extra = divmod(len(blocks), n_chunks)
+    chunks, start = [], 0
+    for i in range(n_chunks):
+        end = start + size + (1 if i < extra else 0)
+        chunks.append(blocks[start:end])
+        start = end
     het = callable_bp = strand_biased = 0
     per_contig: Dict[str, List[int]] = {}
-    with ProcessPoolExecutor(max_workers=workers,
-                             mp_context=multiprocessing.get_context("spawn")) as pool:
-        futures = [pool.submit(_count_blocks, bam_path, reference, share, min_depth)
-                   for share in shares]
-        for fut in futures:
+    pool = ProcessPoolExecutor(max_workers=workers,
+                               mp_context=multiprocessing.get_context("spawn"))
+    try:
+        futures = [pool.submit(_count_blocks, bam_path, reference, chunk, min_depth)
+                   for chunk in chunks]
+        for fut in as_completed(futures):
             h, n, sb, pc = fut.result()
             het, callable_bp, strand_biased = het + h, callable_bp + n, strand_biased + sb
             for c, (ch, cn) in pc.items():
                 counts = per_contig.setdefault(c, [0, 0])
                 counts[0] += ch
                 counts[1] += cn
+    except BaseException:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown(wait=True)
     return het, callable_bp, strand_biased, per_contig
 
 
@@ -349,7 +364,8 @@ def cached_heterozygosity(cache_path: Path,
     """The estimate recorded by an earlier run (its alignment since removed),
     if it was made under the current rules, from the per-haplotype alignment
     when *haplotypes* (both haplotypes in one FASTA) and from the whole
-    assembly's otherwise."""
+    assembly's otherwise.  A record of another sample size (``target_bp``)
+    is used, with a note in the log."""
     import json
     try:
         d = json.loads(cache_path.read_text())
@@ -368,9 +384,17 @@ def cached_heterozygosity(cache_path: Path,
                 f"{cache_path.with_name('read_tests.done')} so the next run realigns "
                 f"the reads")
             return None
-        return _from_record(d)
+        est = _from_record(d)
     except (OSError, ValueError, KeyError, TypeError):
         return None
+    # Records without the field were made with a 10 Mb sample
+    target = d.get("target_bp", 10_000_000)
+    if target != TARGET_BP:
+        logger.info(f"Heterozygosity from {cache_path}: an earlier run's estimate from a "
+                    f"sample of {target / 1e6:g} Mb (now {TARGET_BP / 1e6:g} Mb), kept "
+                    f"since the read alignment is gone; per-chromosome values rest on "
+                    f"fewer callable bases")
+    return est
 
 
 def estimate_heterozygosity_cached(
@@ -404,6 +428,7 @@ def estimate_heterozygosity_cached(
     if est is not None:
         tmp = cache_path.with_name(cache_path.name + ".tmp")
         tmp.write_text(json.dumps({"key": key, "rules": RULES_VERSION, "haplotypes": haplotypes,
+                                   "target_bp": TARGET_BP,
                                    "het_sites": est.het_sites, "callable_bp": est.callable_bp,
                                    "windows": est.windows,
                                    "strand_biased": est.strand_biased,
