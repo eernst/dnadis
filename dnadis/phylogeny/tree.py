@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from dnadis.alignment.external_tools import run_iqtree
+from dnadis.phylogeny.busco_extraction import tree_safe_label
 from dnadis.utils.logging_config import get_logger
 
 logger = get_logger("phylogeny")
@@ -80,8 +81,13 @@ def resolve_outgroup(
     leaf_labels: List[str],
     reference_labels,
     supermatrix_fasta: Path,
+    leaf_assemblies: Optional[Dict[str, str]] = None,
 ) -> Optional[str]:
     """Map a user-facing ``--phylo-outgroup`` value to a leaf label.
+
+    ``leaf_assemblies`` maps each leaf label to its assembly's own name.
+    When given, an assembly name matches that assembly's leaves only;
+    without it, a name matches leaves labeled ``name`` or ``name_*``.
 
     ``reference_labels`` may be a single string (legacy), a list of
     strings (polyploid reference, one leaf per subgenome), or ``None``.
@@ -132,7 +138,12 @@ def resolve_outgroup(
     if requested in leaf_labels:
         return requested
     # Try matching as an assembly name to any of its subgenome leaves
-    matches = [lbl for lbl in leaf_labels if lbl == requested or lbl.startswith(f"{requested}_")]
+    if leaf_assemblies is not None:
+        matches = [lbl for lbl in leaf_labels if leaf_assemblies.get(lbl) == requested]
+    else:
+        # Leaf labels are tree-safe, so compare the name in that form.
+        safe = tree_safe_label(requested.strip())
+        matches = [lbl for lbl in leaf_labels if lbl == safe or lbl.startswith(f"{safe}_")]
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:

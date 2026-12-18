@@ -25,6 +25,7 @@ from dnadis.phylogeny.busco_extraction import (
     build_outgroup_only_leaves,
     build_reference_leaves,
     filter_leaves_by_completeness,
+    label_collisions,
     shared_single_copy_genes,
 )
 from dnadis.phylogeny.supermatrix import (
@@ -196,6 +197,16 @@ def run_phylogeny(
         logger.warning("Phylogeny: no usable leaves; skipping")
         return None
 
+    clashes = label_collisions(leaves)
+    if clashes:
+        for label, names in clashes.items():
+            logger.warning(
+                f"Phylogeny: {', '.join(repr(n) for n in names)} share the tree label "
+                f"{label!r} (tree labels keep only letters, digits, '.', '_' and '-')"
+            )
+        logger.warning("Phylogeny: rename the clashing assemblies; skipping tree")
+        return None
+
     kept, dropped = filter_leaves_by_completeness(leaves, args.phylo_min_busco_completeness)
     for lb, pct in dropped:
         logger.warning(
@@ -257,10 +268,10 @@ def run_phylogeny(
         # assembly may contribute several subgenome leaves; pass them all as a
         # comma-joined clade (IQ-TREE's -o accepts this), restricted to leaves
         # that survived into the supermatrix.  This supersedes --phylo-outgroup.
-        og_labels = [
-            lbl for lbl in sm.leaf_order
-            if any(lbl == name or lbl.startswith(f"{name}_") for name in outgroup_only_names)
-        ]
+        og_leaf_labels = {
+            lb.leaf.label for lb in kept if lb.leaf.assembly in outgroup_only_names
+        }
+        og_labels = [lbl for lbl in sm.leaf_order if lbl in og_leaf_labels]
         if og_labels:
             outgroup_label = ",".join(og_labels)
             logger.info(
@@ -278,6 +289,7 @@ def run_phylogeny(
             sm.leaf_order,
             ref_labels,
             supermatrix_fasta,
+            leaf_assemblies={lb.leaf.label: lb.leaf.assembly for lb in kept},
         )
 
     iqtree_prefix = phylo_dir / "species_tree"

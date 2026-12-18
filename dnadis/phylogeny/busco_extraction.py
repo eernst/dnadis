@@ -11,6 +11,7 @@ the reference are placed on the same footing.
 """
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,6 +34,39 @@ logger = get_logger("phylogeny")
 # because compleasm's translated_protein.fasta does not contain reliable
 # protein sequence for them.
 _INCLUDE_STATUSES = {"Complete", "Duplicated"}
+
+
+_UNSAFE_TAXON_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def tree_safe_label(name: str) -> str:
+    """Return ``name`` as a taxon name every tool in the tree step keeps whole.
+
+    trimAl, the supermatrix reader and IQ-TREE keep a FASTA header only up
+    to its first space, and Newick reserves spaces and ``()[]:;,'``, so a
+    display name such as ``"Species v2.0 (T2T)"`` would lose its row (an
+    all-gap taxon that IQ-TREE rejects).  Runs of other characters become one
+    underscore: ``"Species_v2.0_T2T"``.
+    """
+    return _UNSAFE_TAXON_CHARS.sub("_", name).strip("_") or "taxon"
+
+
+def label_collisions(leaves: Iterable["LeafBuscos"]) -> Dict[str, List[str]]:
+    """Leaf labels shared by more than one distinct leaf.
+
+    ``tree_safe_label`` can map different names to one label (``"asm v1"``
+    and ``"asm_v1"``); two rows with one name would make IQ-TREE fail.
+    Returns ``{label: [assembly, ...]}`` for each clash, empty when all
+    labels are unique.
+    """
+    by_label: Dict[str, List[LeafId]] = defaultdict(list)
+    for lb in leaves:
+        if lb.leaf not in by_label[lb.leaf.label]:
+            by_label[lb.leaf.label].append(lb.leaf)
+    return {
+        label: [leaf.assembly for leaf in ids]
+        for label, ids in by_label.items() if len(ids) > 1
+    }
 
 
 @dataclass(frozen=True)
@@ -67,7 +101,7 @@ class LeafId:
             parts.append(self.ref_subgenome)
         if self.query_subgenome and self.query_subgenome != "NA":
             parts.append(self.query_subgenome)
-        return "_".join(parts)
+        return tree_safe_label("_".join(parts))
 
 
 @dataclass
