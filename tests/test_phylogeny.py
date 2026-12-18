@@ -29,10 +29,13 @@ from dnadis.phylogeny.busco_extraction import (
     build_reference_leaves,
     filter_leaves_by_completeness,
     infer_assembly_ploidy,
+    label_collisions,
     parse_full_table,
     ref_assignment_quality_by_subgenome,
     shared_single_copy_genes,
+    tree_safe_label,
 )
+from dnadis.phylogeny.supermatrix import concatenate_supermatrix
 from dnadis.phylogeny.tree import (
     _pair_identity,
     auto_outgroup,
@@ -627,6 +630,63 @@ def test_build_reference_leaves_monoploid(tmp_path):
     assert len(leaves) == 1
     assert leaves[0].leaf.label == "ref"
     assert leaves[0].single_copy_genes() == {"g1", "g2"}
+
+
+def test_tree_safe_label():
+    assert tree_safe_label("asm1") == "asm1"
+    assert tree_safe_label("Species v2.0 (T2T)") == "Species_v2.0_T2T"
+    assert tree_safe_label("a,b:c;d'e[f]") == "a_b_c_d_e_f"
+    assert tree_safe_label("()") == "taxon"
+
+
+def test_reference_name_with_spaces_keeps_its_supermatrix_row(tmp_path):
+    """A reference display name with spaces must not become an all-gap row.
+
+    The per-gene MSAs carry the leaf label as the FASTA header; trimAl and
+    the supermatrix reader keep the header's first word only, so a label
+    with spaces never matched and the reference was padded with gaps,
+    which IQ-TREE rejects.
+    """
+    ft = _write_full_table(tmp_path / "ft.tsv", [
+        ("g1", "Complete", "chr1", 1, 100, "+", 90.0, 99),
+    ])
+    leaves = build_reference_leaves("Species v2.0 (T2T)", _mk_compleasm(ft, n_total=10))
+    label = leaves[0].leaf.label
+    assert label == "Species_v2.0_T2T"
+
+    msa = tmp_path / "g1.trim.faa"
+    msa.write_text(f">q1\nMKV-\n>{label}\nMKVL\n")
+    sm = concatenate_supermatrix({"g1": msa}, ["q1", label], tmp_path / "sm.faa")
+    rows = (tmp_path / "sm.faa").read_text().split()
+    assert rows[rows.index(f">{label}") + 1] == "MKVL"
+    assert sm.n_columns == 4
+
+
+def test_resolve_outgroup_matches_display_name_with_spaces(tmp_path):
+    leaves = ["q1", "q2", "Species_v2.0_T2T"]
+    assert resolve_outgroup("Species v2.0 (T2T)", leaves, None, tmp_path / "sm.faa") == "Species_v2.0_T2T"
+
+
+def test_label_collisions_reports_names_sharing_a_label():
+    def lb(asm, sg=None):
+        return LeafBuscos(leaf=LeafId(assembly=asm, ref_subgenome=sg), hits_by_busco={},
+                          translated_protein_path=None, n_lineage_total=1)
+    assert label_collisions([lb("asm v1"), lb("asm_v1"), lb("other")]) == {
+        "asm_v1": ["asm v1", "asm_v1"],
+    }
+    assert label_collisions([lb("asm", "A"), lb("asm", "B")]) == {}
+
+
+def test_resolve_outgroup_by_assembly_name_skips_lookalike_assemblies(tmp_path):
+    """With leaf_assemblies, 'og' matches og's leaves, not 'og v2' (label og_v2)."""
+    leaves = ["og", "og_v2", "q1"]
+    owners = {"og": "og", "og_v2": "og v2", "q1": "q1"}
+    assert resolve_outgroup("og", leaves, None, tmp_path / "sm.faa", leaf_assemblies=owners) == "og"
+    assert resolve_outgroup("og v2", leaves, None, tmp_path / "sm.faa", leaf_assemblies=owners) == "og_v2"
+    owners_sg = {"og_A": "og", "og_v2": "og v2"}
+    assert resolve_outgroup(
+        "og", ["og_A", "og_v2"], None, tmp_path / "sm.faa", leaf_assemblies=owners_sg,
+    ) == "og_A"
 
 
 def test_build_reference_leaves_polyploid_splits_by_subgenome(tmp_path):
