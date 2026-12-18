@@ -951,10 +951,11 @@ if (has_subgenomes) {
   macro <- macro %>% mutate(target_subgenome = "G")
 }
 
-# The pill panel is drawn with coord_flip(): contig positions (x) run up the
-# page and the chromosome slots (y) along it, chr1 at the left.
+# Contig positions (x) run along the page and the chromosome slots (y) down
+# it, chr1 at the top, so the pill panel grows with the number of
+# chromosomes and the pills per chromosome.
 chrom_spacing <- 1.2
-y_levels <- chrom_levels
+y_levels <- rev(chrom_levels)
 y_tbl <- tibble(chrom_id = factor(y_levels, levels = y_levels),
                 y_index = seq_along(y_levels) * chrom_spacing)
 
@@ -995,32 +996,61 @@ ev <- ev %>%
     !is.na(subgenome) & subgenome %in% sg_levels ~ as.character(subgenome), TRUE ~ "NA"
   )) %>% filter(subgenome %in% sg_levels)
 
-# Pill sizing.  Pills are pill_yw wide (in chromosome slots), set from the
-# HTML plot's width; the pills of one chromosome stay within its slot.
-n_per_chrom <- df_pills %>%
-  filter(assigned_chrom_id != "Un", chrom_id %in% y_tbl$chrom_id) %>%
-  count(chrom_id, name = "n_contigs")
-max_n <- max(n_per_chrom$n_contigs, na.rm = TRUE)
-if (!is.finite(max_n) || max_n <= 0) max_n <- 1
-
+# Pill sizing, in mm (the y axis is in mm).  Each chromosome's slot holds
+# its pills (pill_mm wide, 15% apart), its reference lines above them
+# (ref_line_mm apart) and slot_gap_mm.  Slots are base_slot_mm tall, which
+# fits the median number of pills, and taller only where a chromosome's own
+# pills need more.  Where the panel would be over max_comp_in, pills narrow
+# down to pill_min_mm; below that the panel grows instead.
+pill_max_mm <- 2.2
+pill_min_mm <- 0.8
+ref_line_mm <- 0.8
+slot_gap_mm <- 3
+max_comp_in <- 16
+n_per_chrom <- y_tbl %>%
+  left_join(df_pills %>%
+              filter(assigned_chrom_id != "Un") %>%
+              group_by(chrom_id) %>%
+              summarise(n_contigs = n(), n_sg = n_distinct(assigned_subgenome),
+                        .groups = "drop"),
+            by = "chrom_id") %>%
+  mutate(n_contigs = coalesce(n_contigs, 0L), n_sg = coalesce(n_sg, 1L))
+max_n <- max(1, n_per_chrom$n_contigs)
 n_chroms <- nrow(y_tbl)
-comp_height_in <- 4.8     # pill panel
+ref_block_mm <- function(pill) pill + ref_line_mm * (n_per_chrom$n_sg - 1)
+slot_need_mm <- function(pill) {
+  pmax(1, n_per_chrom$n_contigs) * pill * 1.15 + ref_block_mm(pill) + slot_gap_mm
+}
+slot_heights_mm <- function(pill) {
+  need <- slot_need_mm(pill)
+  pmax(8, median(need), need)
+}
+panel_in <- function(pill) sum(slot_heights_mm(pill)) * 1.02 / 25.4 + 0.8
+pill_mm <- pill_max_mm
+# (only while narrower pills shorten the panel: slots at the 8 mm floor do
+# not shrink)
+while (pill_mm > pill_min_mm && panel_in(pill_mm) > max_comp_in &&
+       panel_in(pill_mm - 0.05) < panel_in(pill_mm)) pill_mm <- pill_mm - 0.05
+pill_mm <- max(pill_min_mm, pill_mm)
+slot_mm <- slot_heights_mm(pill_mm)
+# Slot centers, chr1 at the top; each chromosome's pills sit below the
+# middle of its slot by half its reference lines, so pills and lines are
+# centered together
+y_tbl <- y_tbl %>%
+  mutate(slot_mm = slot_mm,
+         y_index = cumsum(slot_mm) - slot_mm / 2,
+         y_pills = y_index - ref_block_mm(pill_mm) / 2)
+comp_height_in <- max(3.5, panel_in(pill_mm))
 lower_height_in <- 2.2    # identity and chromosome-set support panels
 fig_height_in <- comp_height_in + lower_height_in
 pdf_width_in <- 7.2
-pdf_height_in <- 6.2
-y_range <- n_chroms * chrom_spacing * 1.02
-# mm per chromosome slot in a plot of the given width (less the axis and
-# margins)
-mm_per_unit_at <- function(width_in) (width_in - 0.8) * 25.4 / y_range
-mm_per_unit <- mm_per_unit_at(html_plot_width_in)
-
-pill_yw_fit <- min(0.40 / (1 + log(max_n)), 0.9 * chrom_spacing / (max_n * 1.15))
-pill_cap <- 3.0 / mm_per_unit; pill_min <- 0.8 / mm_per_unit
-pill_yw <- max(pill_min, min(pill_cap, pill_yw_fit))
-# Telomere caps: line ends as wide as the pill (a linewidth unit is 0.75 mm)
-# in a plot of the given width
-telo_lw_at <- function(width_in) max(0.8, pill_yw * mm_per_unit_at(width_in) / 0.75)
+# The y axis is in mm: one data unit per mm of the panel (the HTML and PDF
+# versions are drawn at the same height)
+mm_per_unit <- 1
+pill_yw <- pill_mm
+# Line width of the pills and their round telomere caps (a linewidth unit
+# is 0.75 mm)
+pill_lw <- max(0.8, pill_yw / 0.75)
 pill_dy <- pill_yw * 1.15
 
 # Slot positions
@@ -1034,8 +1064,12 @@ df_slots <- df_pills %>%
   arrange(assigned_subgenome, desc(contig_len), contig, .by_group = TRUE) %>%
   mutate(n_in_bin = n(), slot = row_number(),
          y_offset = (slot - (n_in_bin + 1) / 2) * pill_dy,
-         y_plot = y_index + y_offset,
-         ref_subgenome = factor(assigned_subgenome, levels = names(col_dark))) %>%
+         y_plot = y_pills + y_offset,
+         ref_subgenome = factor(assigned_subgenome, levels = names(col_dark)),
+         # Border and telomere caps: the assigned subgenome's color
+         border_col = if (has_subgenomes)
+                        coalesce(unname(sg_cols_dark[as.character(assigned_subgenome)]), "grey30")
+                      else "grey30") %>%
   ungroup()
 
 # Scaffold brackets
@@ -1145,9 +1179,17 @@ ref_lines_data <- df_slots %>%
   group_by(chrom_id) %>% arrange(assigned_subgenome, .by_group = TRUE) %>%
   mutate(n_sg = n(), sg_idx = row_number()) %>% ungroup()
 
+# Key of the reference lines: the reference's name, or with subgenomes the
+# subgenome (and any group of chromosomes without one, such as sex
+# chromosomes)
+ref_key <- tibble(group = intersect(names(col_light), unique(ref_lines_data$assigned_subgenome))) %>%
+  mutate(label = if (has_subgenomes) group
+                 else if (nzchar(params$reference_name)) params$reference_name
+                 else "Reference")
+
 ref_tick_offset <- pill_yw * 0.5
 ref_lines <- ref_lines_data %>%
-  mutate(y_ref = y_top + pill_yw/2 + ref_tick_offset + (sg_idx - 1) * 0.04 * 2)
+  mutate(y_ref = y_top + pill_yw/2 + ref_tick_offset + (sg_idx - 1) * ref_line_mm)
 
 # Segment/macro plot data (with coordinate flipping for reversed contigs)
 # `blocks$contig` holds the ORIGINAL contig name (as written to segments/
@@ -1160,6 +1202,7 @@ prep_blocks <- function(blocks, slot_data) {
     mutate(qstart_mb = qstart / 1e6, qend_mb = qend / 1e6, contig_len_mb = contig_len / 1e6) %>%
     left_join(slot_data %>% select(original_name, dnadis_name = contig,
                                     assigned_chrom_id = chrom_id, y_plot,
+                                    own_subgenome = assigned_subgenome,
                                     contig_len_mb_slot = contig_len_mb, is_reversed),
               by = c("contig" = "original_name")) %>%
     filter(!is.na(y_plot)) %>%
@@ -1167,6 +1210,11 @@ prep_blocks <- function(blocks, slot_data) {
       assigned_chrom_id = as.character(assigned_chrom_id),
       dnadis_name = as.character(dnadis_name),
       off_target = (target_chrom_id != assigned_chrom_id),
+      # Blocks on the contig's own chromosome are grey; with subgenomes,
+      # blocks on a homeolog take that subgenome's color
+      fill_key = if_else(!has_subgenomes | is.na(target_subgenome) |
+                           target_subgenome == as.character(own_subgenome),
+                         "own", as.character(target_subgenome)),
       max_len_mb = if_else(is.na(contig_len_mb_slot), contig_len_mb, contig_len_mb_slot),
       qstart_flip = if_else(is_reversed, max_len_mb - qend_mb, qstart_mb),
       qend_flip = if_else(is_reversed, max_len_mb - qstart_mb, qend_mb),
@@ -1176,21 +1224,61 @@ prep_blocks <- function(blocks, slot_data) {
     mutate(ymin = y_plot - pill_yw/2, ymax = y_plot + pill_yw/2, xmin = qstart_mb, xmax = qend_mb)
 }
 
-seg_plot <- prep_blocks(seg, df_slots) %>%
+# Off-target blocks that a rearrangement call holds: a call on the contig
+# with the block's chromosome as partner covers at least half of the block.
+# Repeat copies that align to other chromosomes (transposons, satellite arrays
+# the reference holds elsewhere) make many off-target blocks that no call
+# keeps; they are drawn muted.
+call_spans <- if (has_rearrangements) {
+  rearr_df %>%
+    filter(!is.na(partner_ref_id), partner_ref_id != "") %>%
+    left_join(ref_lengths %>% distinct(ref_id, partner_chrom_id = chrom_id),
+              by = c("partner_ref_id" = "ref_id")) %>%
+    transmute(original_name = as.character(original_name),
+              partner_chrom_id = coalesce(partner_chrom_id, partner_ref_id),
+              call_start = as.numeric(query_start), call_end = as.numeric(query_end),
+              call_type = str_replace_all(rearrangement_type, "_", " "))
+} else tibble(original_name = character(), partner_chrom_id = character(),
+              call_start = numeric(), call_end = numeric(), call_type = character())
+mark_called <- function(blocks) {
+  hits <- blocks %>%
+    mutate(.row = row_number()) %>%
+    filter(off_target) %>%
+    select(.row, contig, target_chrom_id, qstart, qend) %>%
+    inner_join(call_spans, by = c("contig" = "original_name",
+                                  "target_chrom_id" = "partner_chrom_id"),
+               relationship = "many-to-many") %>%
+    filter(pmin(qend, call_end) - pmax(qstart, call_start) >= 0.5 * (qend - qstart)) %>%
+    group_by(.row) %>%
+    summarise(call_type = paste(unique(call_type), collapse = ", "), .groups = "drop")
+  blocks %>%
+    mutate(.row = row_number()) %>%
+    left_join(hits, by = ".row") %>%
+    mutate(in_call = !is.na(call_type)) %>%
+    select(-.row)
+}
+call_note <- function(off_target, in_call, call_type) {
+  case_when(!off_target ~ "",
+            in_call ~ paste0("\nin call: ", call_type),
+            TRUE ~ "\nin no rearrangement call")
+}
+
+seg_plot <- prep_blocks(seg, df_slots) %>% mark_called() %>%
   mutate(tooltip = paste0("contig: ", contig, " (", dnadis_name, ")",
     "\nassigned: ", assigned_chrom_id,
     "\nsegment: ", target_chrom_id, " ", target_subgenome,
     "\nqstart: ", sprintf("%.3f", qstart_mb), " Mbp",
-    "\nqend: ", sprintf("%.3f", qend_mb), " Mbp", "\nchain: ", chain_id))
+    "\nqend: ", sprintf("%.3f", qend_mb), " Mbp", "\nchain: ", chain_id,
+    call_note(off_target, in_call, call_type)))
 
-macro_plot <- prep_blocks(macro, df_slots) %>%
+macro_plot <- prep_blocks(macro, df_slots) %>% mark_called() %>%
   mutate(tooltip = paste0("contig: ", contig, " (", dnadis_name, ")",
     "\nassigned: ", assigned_chrom_id,
     "\nmacro: ", target_chrom_id, " ", target_subgenome,
     "\nqstart: ", sprintf("%.3f", qstart_mb), " Mbp",
     "\nqend: ", sprintf("%.3f", qend_mb), " Mbp",
     "\nidentity: ", sprintf("%.4f", identity), "\nscore: ", sprintf("%.3f", score),
-    "\nchain: ", chain_id))
+    "\nchain: ", chain_id, call_note(off_target, in_call, call_type)))
 
 # rDNA annotations
 rdna_plot <- if (nrow(rdna_annot) > 0) {
@@ -1241,84 +1329,97 @@ if (nzchar(params$gaps_bed) && file.exists(params$gaps_bed)) {
                        "\nlength: ", scales::comma(end - start), " bp"))
 }
 
-# On-target blocks are drawn light (#56B4E9 without subgenomes, the
-# subgenome colors lightened otherwise), so blocks of other chromosomes,
-# rDNA and gaps stand out; segments beside the macro blocks lighter still.
-# Telomere caps take the contig's block color.
-block_cols <- if (has_subgenomes) {
-  setNames(lighten(col_dark, 0.3), names(col_dark))
-} else {
-  setNames(rep("#56B4E9", length(col_dark)), names(col_dark))
-}
-seg_cols <- setNames(lighten(block_cols, 0.45), names(block_cols))
+# Pills are mid grey inside a dark grey border (with subgenomes, the border
+# and telomere caps take the assigned subgenome's color), and alignments are
+# drawn light on them: blocks on the
+# contig's own chromosome light grey (blocks on a homeolog in that
+# subgenome's color), segments beside the macro blocks a grey between the
+# two, so blocks of other chromosomes in a rearrangement call, rDNA and gaps
+# stand out; blocks of other chromosomes outside the calls are drawn muted,
+# below the others.
+#
+# The pill, its contents and the telomere caps are segments of one line
+# width centered on the pill's axis (contents narrower by the border on each
+# side), so the caps are exactly as wide as the pill whatever the plot's
+# size.  Rectangles in data units would differ from the caps' line width by
+# the error of the panel-size estimate.
+pill_col <- "grey62"   # unaligned stretches (the border stays grey30)
+pill_border_lw <- 0.4   # border on each side, in line width units (0.75 mm)
+own_cols <- c(own = "grey88")
+block_cols <- c(own_cols, if (has_subgenomes) lighten(col_dark, 0.3))
+seg_cols <- c(own = "grey74",
+              if (has_subgenomes) lighten(lighten(col_dark, 0.3), 0.45))
 offtarget_col <- "red"
+offcall_col <- "#9C6B6B"
 rdna_col <- "#7B2D8E"
-gap_col <- "#B7410E"
+gap_col <- "#EE8030"
 
-# Build composition panel (interactive version for both PDF + girafe), with
-# telomere caps of linewidth telo_lw
-comp_plot <- function(telo_lw) {
+# Build composition panel (interactive version for both PDF + girafe), in a
+# plot width_in wide
+comp_plot <- function(width_in) {
+  inner_lw <- max(pill_lw * 0.5, pill_lw - 2 * pill_border_lw)
+  # The border at the pill ends, in Mbp: the panel's width (less the
+  # chromosome labels and margins) over the x range
+  x_top <- max(c(df_slots$contig_len_mb, ref_lines$ref_len_mb), na.rm = TRUE)
+  mm_per_mb <- (width_in - 0.8) * 25.4 /
+    (x_top * (1 + x_expand_left + x_expand_right))
+  end_mb <- pill_border_lw * 0.75 / mm_per_mb
+  block_layer <- function(data, ..., inner = TRUE) {
+    if (nrow(data) == 0) return(NULL)
+    ggiraph::geom_segment_interactive(data = data,
+      aes(x = xmin, xend = xmax, y = y_plot, yend = y_plot, tooltip = tooltip, ...),
+      linewidth = if (inner) inner_lw else pill_lw, lineend = "butt",
+      show.legend = FALSE)
+  }
   p <- ggplot() +
   geom_segment(data = ref_lines,
     aes(x = 0, xend = ref_len_mb, y = y_ref, yend = y_ref, color = assigned_subgenome),
-    linewidth = 0.4, alpha = 0.9, show.legend = FALSE) +
-  scale_color_manual(values = col_light, guide = "none", drop = FALSE) +
-  ggnewscale::new_scale_color() +
-  # Telomere indicators (short segments along the pill with round line ends)
+    linewidth = 0.6, alpha = 0.85, key_glyph = "path") +
+  scale_color_manual(name = "Reference length", values = col_dark,
+                     breaks = ref_key$group, labels = ref_key$label,
+                     guide = guide_legend(override.aes = list(linewidth = 0.8, alpha = 1))) +
+  # Telomere caps: round ends of the pill's width
   ggiraph::geom_segment_interactive(
     data = df_slots[df_slots$has_5p_telo, ],
-    aes(x = -0.02, xend = 0.02,
-        y = y_plot, yend = y_plot, color = ref_subgenome,
+    aes(x = -0.02, xend = 0.02, y = y_plot, yend = y_plot,
         tooltip = paste0(original_name, " (", as.character(contig), ")",
                          "\n5' telomere detected")),
-    lineend = "round", linewidth = telo_lw, show.legend = FALSE) +
+    color = df_slots$border_col[df_slots$has_5p_telo], lineend = "round",
+    linewidth = pill_lw, show.legend = FALSE) +
   ggiraph::geom_segment_interactive(
     data = df_slots[df_slots$has_3p_telo, ],
-    aes(x = contig_len_mb - 0.02, xend = contig_len_mb + 0.02,
-        y = y_plot, yend = y_plot, color = ref_subgenome,
+    aes(x = contig_len_mb - 0.02, xend = contig_len_mb + 0.02, y = y_plot, yend = y_plot,
         tooltip = paste0(original_name, " (", as.character(contig), ")",
                          "\n3' telomere detected")),
-    lineend = "round", linewidth = telo_lw, show.legend = FALSE) +
+    color = df_slots$border_col[df_slots$has_3p_telo], lineend = "round",
+    linewidth = pill_lw, show.legend = FALSE) +
+  # Pills: the border, and the pill inside it
+  geom_segment(data = df_slots,
+    aes(x = -end_mb, xend = contig_len_mb + end_mb, y = y_plot, yend = y_plot),
+    color = df_slots$border_col, linewidth = pill_lw, lineend = "butt", show.legend = FALSE) +
+  geom_segment(data = df_slots,
+    aes(x = 0, xend = contig_len_mb, y = y_plot, yend = y_plot),
+    color = pill_col, linewidth = inner_lw, lineend = "butt", show.legend = FALSE) +
+  # Segments and macro blocks of other chromosomes in no call (muted, below)
+  block_layer(bind_rows(seg_plot %>% filter(off_target, !in_call),
+                        macro_plot %>% filter(off_target, !in_call)),
+              color = I(offcall_col)) +
+  ggnewscale::new_scale_color() +
+  # Segments (own chromosome)
+  block_layer(seg_plot %>% filter(!off_target), color = fill_key) +
+  scale_color_manual(values = seg_cols, guide = "none", drop = FALSE) +
+  ggnewscale::new_scale_color() +
+  # Macro blocks (own chromosome)
+  block_layer(macro_plot %>% filter(!off_target), color = fill_key) +
   scale_color_manual(values = block_cols, guide = "none", drop = FALSE) +
-  # Pill backgrounds
-  geom_rect(data = df_slots,
-    aes(xmin = 0, xmax = contig_len_mb, ymin = y_plot - pill_yw/2, ymax = y_plot + pill_yw/2),
-    fill = "grey88", color = NA, show.legend = FALSE) +
-  ggnewscale::new_scale_fill() +
-  # Segments (on-target)
-  ggiraph::geom_rect_interactive(
-    data = seg_plot %>% filter(!off_target),
-    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax,
-        fill = target_subgenome, tooltip = tooltip),
-    color = NA, alpha = 1.0) +
-  # Segments (off-target = red)
-  ggiraph::geom_rect_interactive(
-    data = seg_plot %>% filter(off_target),
-    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax, tooltip = tooltip),
-    fill = offtarget_col, color = NA, alpha = 1.0) +
-  scale_fill_manual(values = seg_cols, guide = "none", drop = FALSE) +
-  ggnewscale::new_scale_fill() +
-  # Macro blocks (on-target)
-  ggiraph::geom_rect_interactive(
-    data = macro_plot %>% filter(!off_target),
-    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax,
-        fill = target_subgenome, tooltip = tooltip),
-    color = NA, alpha = 1.0, show.legend = FALSE) +
-  # Macro blocks (off-target)
-  ggiraph::geom_rect_interactive(
-    data = macro_plot %>% filter(off_target),
-    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax, tooltip = tooltip),
-    fill = offtarget_col, color = NA, alpha = 1.0, show.legend = FALSE) +
+  # Segments and macro blocks of other chromosomes in a call
+  block_layer(bind_rows(seg_plot %>% filter(off_target, in_call),
+                        macro_plot %>% filter(off_target, in_call)),
+              color = I(offtarget_col)) +
   # rDNA annotations
-  { if (nrow(rdna_plot) > 0)
-      ggiraph::geom_rect_interactive(data = rdna_plot,
-        aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax, tooltip = tooltip),
-        fill = rdna_col, color = NA, alpha = 1.0, show.legend = FALSE) } +
+  { if (nrow(rdna_plot) > 0) block_layer(rdna_plot, color = I(rdna_col)) } +
   # Scaffold gaps
-  { if (nrow(gap_plot) > 0)
-      ggiraph::geom_rect_interactive(data = gap_plot,
-        aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax, tooltip = tooltip),
-        fill = gap_col, color = NA, alpha = 1.0, show.legend = FALSE) } +
+  { if (nrow(gap_plot) > 0) block_layer(gap_plot, color = I(gap_col)) } +
   # Scaffold brackets
   { if (has_brackets) list(
       ggiraph::geom_segment_interactive(data = bracket_segments,
@@ -1326,39 +1427,42 @@ comp_plot <- function(telo_lw) {
         color = "red", linewidth = 0.2),
       ggiraph::geom_text_interactive(data = bracket_labels,
         aes(x = x, y = y, label = label, tooltip = tooltip, data_id = scaffold),
-        color = "red", size = base_font_pt / .pt, family = base_family, vjust = 1)
+        color = "red", size = base_font_pt / .pt, family = base_family, hjust = 1)
     ) } +
-  # Rearrangement labels, reading upwards above the pills
+  # Rearrangement labels, right of the longest pill
   { if (nrow(rearr_labels) > 0)
       lapply(unique(rearr_labels$label_color), function(col) {
         ggrepel::geom_text_repel(
           data = rearr_labels %>% filter(label_color == col),
           aes(x = label_x, y = y_plot, label = rearr_label),
           color = col, size = base_font_pt / .pt, family = base_family,
-          angle = 90, hjust = 0,
+          hjust = 0,
           direction = "y", xlim = c(rearr_label_xmin, NA),
           box.padding = 0.15, point.padding = 0.3,
           segment.color = col, segment.size = 0.2,
           max.overlaps = 20, min.segment.length = 0, show.legend = FALSE, seed = 42)
       }) } +
-  scale_fill_manual(values = block_cols, guide = "none", drop = FALSE) +
   scale_x_continuous(expand = expansion(mult = c(x_expand_left, x_expand_right))) +
-  scale_y_continuous(breaks = y_tbl$y_index,
+  scale_y_continuous(breaks = y_tbl$y_pills,
                      labels = str_replace(as.character(y_tbl$chrom_id), "^[Cc]hr", ""),
-                     expand = expansion(mult = c(0.01, 0.01))) +
-  coord_flip() +
+                     # The lowest pill's half and 2.5 mm below it, above the axis
+                     expand = expansion(mult = c(0, 0.01),
+                                        add = c(pill_yw / 2 + 2.5 / mm_per_unit, 0))) +
   theme_classic(base_family = base_family, base_size = base_font_pt) +
   report_text_theme +
   axis_theme +
-  theme(axis.ticks.x = element_blank(),
-        axis.line.x = element_blank(),
+  theme(axis.ticks.y = element_blank(),
+        axis.line.y = element_blank(),
         plot.title = element_text(hjust = 0.5, size = base_font_pt, family = base_family),
-        panel.grid = element_blank()) +
+        panel.grid = element_blank(),
+        legend.position = "top", legend.justification = "right",
+        legend.key.width = grid::unit(14, "pt"),
+        legend.margin = margin(0, 0, 0, 0), legend.box.margin = margin(0, 0, -4, 0)) +
   labs(x = "Mbp", y = "Assigned chromosome",
        title = paste0("Contig composition (", params$plot_suffix, ")"))
   p
 }
-p_comp <- comp_plot(telo_lw_at(html_plot_width_in))
+p_comp <- comp_plot(html_plot_width_in)
 
 # Radar panel (polyploid only)
 if (has_subgenomes) {
@@ -1477,8 +1581,8 @@ if (has_subgenomes) {
     filter(!is.na(best_identity), assigned_ref_id != "NA") %>%
     mutate(assigned_bin = factor(ref_label, levels = ref_label))
   p_id <- ggplot(df_id_assigned, aes(x = assigned_bin, y = pmax(0, pmin(1, best_identity)))) +
-    geom_jitter(width = 0.18, height = 0, alpha = 0.55, size = 1.2, color = "grey35", show.legend = FALSE) +
-    stat_summary(fun = median, geom = "point", shape = 95, size = 7, color = "grey15", show.legend = FALSE) +
+    geom_jitter(width = 0.18, height = 0, alpha = 0.55, size = 1.2, color = col_dark[["G"]], show.legend = FALSE) +
+    stat_summary(fun = median, geom = "point", shape = 95, size = 7, color = col_dark[["G"]], show.legend = FALSE) +
     scale_y_continuous(limits = c(id_lo, 1), breaks = id_breaks) +
     theme_classic(base_family = base_family, base_size = base_font_pt) +
     report_text_theme +
@@ -1498,8 +1602,8 @@ chrom_overview <- function(comp) {
   (comp / lower_row) + plot_layout(heights = c(comp_height_in, lower_height_in))
 }
 full_plot_chrom <- chrom_overview(p_comp)
-save_pdf(pdf_chrom_overview, chrom_overview(comp_plot(telo_lw_at(pdf_width_in))),
-         width = pdf_width_in, height = pdf_height_in)
+save_pdf(pdf_chrom_overview, chrom_overview(comp_plot(pdf_width_in)),
+         width = pdf_width_in, height = fig_height_in)
 ```
 
 ```{r chrom_overview_widget, eval=has_chrom_assigned && has_segments}
