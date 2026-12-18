@@ -594,6 +594,17 @@ def test_scaffold_fusion_check_uses_the_assessed_misjoin_settings(tmp_path, monk
     assert not seen
 
 
+def test_assess_sister_results_without_assemblies_stops_at_start(tmp_path):
+    args = _defaults("assess")
+    args.misjoin_sister_results = [tmp_path / "typo"]
+    with pytest.raises(SystemExit, match="no such folder"):
+        cli.finish_assess_args(args)
+    args = _defaults("assess")
+    args.misjoin_sister_results = [tmp_path / "typo"]
+    args.skip_misjoin = True                          # not checked when the step is off
+    cli.finish_assess_args(args)
+
+
 def test_assess_skip_misjoin_is_recorded_for_scaffold():
     args = _defaults("assess")
     args.skip_misjoin = True

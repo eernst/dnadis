@@ -1089,6 +1089,47 @@ def test_discover_assemblies_of_a_missing_folder(tmp_path):
     assert sis.discover_assemblies(tmp_path / "nope") == {}
 
 
+def test_discover_assemblies_gives_absolute_paths(tmp_path, monkeypatch):
+    """A relative results folder (sisters aligned as jobs in another directory)."""
+    _write_assembly(tmp_path / "res", "s1", {"c": "ACGT"}, [])
+    monkeypatch.chdir(tmp_path)
+    found = sis.discover_assemblies(Path("res"))
+    assert found["s1"].chrs_fasta.is_absolute()
+    assert found["s1"].chrs_fasta.resolve() == (tmp_path / "res" / "s1" / "s1.chrs.fasta.gz").resolve()
+
+
+def test_sister_results_folder_without_assemblies_exits(tmp_path):
+    from dnadis.misjoin.cli import sister_results_assemblies
+    _write_assembly(tmp_path / "res", "s1", {"c": "ACGT"}, [])
+    (tmp_path / "empty").mkdir()
+    (folder, found), = sister_results_assemblies([tmp_path / "res"])
+    assert set(found) == {"s1"}
+    for bad, why in ((tmp_path / "empty", "no dnadis assembly outputs"),
+                     (tmp_path / "missing", "no such folder")):
+        with pytest.raises(SystemExit, match=f"--misjoin-sister-results .*: {why}"):
+            sister_results_assemblies([tmp_path / "res", bad], flag="--misjoin-sister-results")
+
+
+def test_collect_names_failed_sisters(caplog):
+    from concurrent.futures import Future
+
+    def fut(value=None, error=None):
+        f = Future()
+        f.set_exception(error) if error else f.set_result(value)
+        return f
+    with caplog.at_level("ERROR"):
+        out = idf._collect({"a": fut(Path("a.paf")), "b": fut(error=OSError("no file")),
+                            "c": fut(error=OSError("no file"))})
+    assert out == {"a": Path("a.paf")}
+    assert "Alignments to 2 of 3 sisters failed (b, c)" in caplog.text
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        idf._collect({"a": fut(Path("a.paf")), "b": fut(error=OSError("no file"))}, copies=True)
+    assert [r.levelname for r in caplog.records if "1 of 2" in r.message] == ["WARNING"]
+    with pytest.raises(RuntimeError, match="every sister alignment failed"):
+        idf._collect({"b": fut(error=OSError("no file"))})
+
+
 def test_decide_same_genotype_carrier_does_not_keep():
     jc = idf.decide("asm", _junction(), _units(["contradicts"] * 3 + ["carries_same_genotype"]), idf.IdentifyParams(), [])
     assert (jc.call, jc.action, jc.confidence) == ("misjoin", "break", "high")

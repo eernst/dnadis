@@ -3873,10 +3873,12 @@ def finish_assess_args(args) -> None:
     _fill_pipeline_defaults(args)
     args.scaffold = False
     if not args.skip_misjoin:
-        from dnadis.misjoin.cli import identify_params_from_args, parse_derived
+        from dnadis.misjoin.cli import (identify_params_from_args, parse_derived,
+                                        sister_results_assemblies)
         from dnadis.misjoin.identify import IdentifyParams
         identify_params_from_args(args, IdentifyParams().telomere_motif, prefix="misjoin-")
         parse_derived(args.misjoin_derived, flag="--misjoin-derived")
+        sister_results_assemblies(args.misjoin_sister_results, flag="--misjoin-sister-results")
 
 
 def _parse_pipeline_argv(p: argparse.ArgumentParser, argv: List[str]):

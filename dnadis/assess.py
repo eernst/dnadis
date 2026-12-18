@@ -88,7 +88,8 @@ def run_misjoin_calls(
     """
     from dnadis.misjoin import identify as idf
     from dnadis.misjoin import sisters as sis
-    from dnadis.misjoin.cli import derived_pairs, hic_inputs_from_args, identify_params_from_args
+    from dnadis.misjoin.cli import (derived_pairs, hic_inputs_from_args, identify_params_from_args,
+                                    sister_results_assemblies)
     from dnadis.misjoin.fusion_check import annotate_rearrangements_tsv
 
     clear_assembly_context()
@@ -97,8 +98,9 @@ def run_misjoin_calls(
         outputs = {r.assembly_name: sis.AssemblyOutputs(r.assembly_name, Path(r.outprefix).parent)
                    for r in results}
         sisters = dict(outputs)
-        for extra in args.misjoin_sister_results:
-            for name, a in sis.discover_assemblies(Path(extra)).items():
+        for extra, extra_found in sister_results_assemblies(
+                args.misjoin_sister_results, flag="--misjoin-sister-results"):
+            for name, a in extra_found.items():
                 if name in sisters:
                     logger.warning(f"Sister {name} from {extra} shadows one of the same name; "
                                    "skipped")
@@ -124,6 +126,10 @@ def run_misjoin_calls(
         calls = idf.identify(inputs, Path(output_dir) / "misjoin_work", params,
                              threads=args.threads, executor=executor,
                              cluster_config=cluster_config)
+    except SystemExit as e:                 # a refused option or sisters folder
+        logger.error("Misjoin calls failed; misjoin_* columns left empty: "
+                     f"{str(e).removeprefix('[error] ')}")
+        return {}
     except Exception as e:
         logger.error(f"Misjoin calls failed; misjoin_* columns left empty: {e}\n"
                      f"{traceback.format_exc()}")

@@ -1283,16 +1283,19 @@ def _run_alignments(
             spec = estimate_sister_alignment_resources(sisters[name].chrs_fasta, cluster_config)
             futs[name] = executor.submit(sis.align_sister, query, sisters[name].chrs_fasta,
                                          paf, spec.cores, copies, resource_spec=spec)
-        return _collect(futs)
+        return _collect(futs, copies)
     per_job = max(1, threads // max(1, jobs))
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
         futs = {name: ex.submit(sis.align_sister, query, sisters[name].chrs_fasta, paf,
                                 per_job, copies)
                 for name, query, paf in plan}
-        return _collect(futs)
+        return _collect(futs, copies)
 
 
-def _collect(futs) -> Dict[str, Path]:
+def _collect(futs, copies: bool = False) -> Dict[str, Path]:
+    """Results of the sister alignments that finished; the failed ones are
+    named in one error (a warning for the *copies* pass, whose complete
+    failure only leaves copy placement uncalled)."""
     out: Dict[str, Path] = {}
     errors = []
     for name in sorted(futs):
@@ -1303,6 +1306,11 @@ def _collect(futs) -> Dict[str, Path]:
             errors.append(e)
     if futs and not out:
         raise RuntimeError(f"every sister alignment failed (first error: {errors[0]})")
+    if errors:
+        failed = sorted(set(futs) - set(out))
+        log = logger.warning if copies else logger.error
+        log(f"{'Copy-switch alignments' if copies else 'Alignments'} to {len(failed)} of "
+            f"{len(futs)} sisters failed ({', '.join(failed)}); they are left out")
     return out
 
 
