@@ -148,6 +148,21 @@ def hic_inputs_from_args(args, names) -> Dict[str, "mh.HicInputs"]:
     return out
 
 
+def sister_results_assemblies(folders, flag: str = "--sister-results"):
+    """``(folder, assemblies)`` for each folder named by *flag*; exits when one
+    holds no dnadis assembly outputs, since its sisters would be missing from
+    every call without notice."""
+    out = []
+    for folder in folders:
+        if not Path(folder).is_dir():
+            raise SystemExit(f"[error] {flag} {folder}: no such folder")
+        found = sis.discover_assemblies(folder)
+        if not found:
+            raise SystemExit(f"[error] {flag} {folder}: no dnadis assembly outputs there")
+        out.append((folder, found))
+    return out
+
+
 def add_sister_source_arguments(p, prefix: str = "") -> None:
     """Options naming sister assemblies beyond the run's own (``prefix``: e.g.
     ``misjoin-`` in ``dnadis assess``)."""
@@ -448,8 +463,8 @@ def run_identify(args) -> int:
     else:
         targets = dict(sorted(found.items()))
     sisters = dict(found)
-    for extra in args.sister_results:
-        for name, a in sis.discover_assemblies(extra).items():
+    for extra, extra_found in sister_results_assemblies(args.sister_results):
+        for name, a in extra_found.items():
             if name in sisters:
                 logger.warning(f"Sister {name} from {extra} shadows one of the same name; skipped")
                 continue

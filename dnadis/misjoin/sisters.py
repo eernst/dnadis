@@ -173,9 +173,11 @@ class AssemblyOutputs:
 def discover_assemblies(results_dir: Path) -> Dict[str, AssemblyOutputs]:
     """Assemblies under a dnadis output folder (single- or multi-assembly).
 
-    *results_dir* may also be one assembly's own folder.
+    *results_dir* may also be one assembly's own folder.  Paths are made
+    absolute, since with ``--cluster`` sister alignments run as jobs in
+    another directory.
     """
-    results_dir = Path(results_dir)
+    results_dir = Path(results_dir).absolute()
     found: Dict[str, AssemblyOutputs] = {}
     if not results_dir.is_dir():
         return found
