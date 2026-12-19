@@ -1415,8 +1415,10 @@ if (nzchar(params$gaps_bed) && file.exists(params$gaps_bed)) {
 # the error of the panel-size estimate.
 pill_col <- "grey62"   # unaligned stretches (the border stays grey30)
 # Border on each side, in line width units (0.75 mm): 0.4 at full pill
-# width, narrower with narrow pills so their color does not take them over
-pill_border_lw <- min(0.4, pill_lw * 0.14)
+# width, narrower with narrow pills, but at least one screen pixel (0.35:
+# a thinner border blends into the pill when drawn at screen resolution),
+# and at most a quarter of the pill, so the alignments keep half of it
+pill_border_lw <- min(0.4, max(0.35, pill_lw * 0.14), pill_lw * 0.25)
 own_cols <- c(own = "grey88")
 block_cols <- c(own_cols, if (has_subgenomes) lighten(col_dark, 0.3))
 seg_cols <- c(own = "grey74",
@@ -1429,7 +1431,7 @@ gap_col <- "#EE8030"
 # Build composition panel (interactive version for both PDF + girafe), in a
 # plot width_in wide
 comp_plot <- function(width_in) {
-  inner_lw <- max(pill_lw * 0.5, pill_lw - 2 * pill_border_lw)
+  inner_lw <- pill_lw - 2 * pill_border_lw
   # The border at the pill ends, in Mbp: the panel's width (less the
   # chromosome labels and margins) over the x range
   x_top <- max(c(df_slots$contig_len_mb, ref_lines$ref_len_mb), na.rm = TRUE)
