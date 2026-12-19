@@ -991,6 +991,66 @@ scaffold_members <- if (nrow(scaffold_brackets) > 0) scaffold_brackets$component
 df_pills <- df_all %>%
   filter(contig_len >= chr_like_minlen | original_name %in% scaffold_members)
 
+# At most max_pills_per_chrom pills per chromosome, shared among the
+# chromosome's subgenome groups: each group gets an equal share, and what a
+# group leaves unused goes to the others, so a fragmented subgenome beside
+# two single-contig ones shows up to 10.  Within a group the longest are
+# drawn (in fragmented assemblies, many small fragments carry rearrangement
+# calls, so giving them priority hid the largest contigs).  The contigs left
+# out of a group are drawn as one summary row below its pills: a few short
+# dashes and their count, total length and how many carry a call.
+max_pills_per_chrom <- 12
+share_budget <- function(n, budget) {
+  alloc <- integer(length(n))
+  left <- budget
+  while (left > 0 && any(alloc < n)) {
+    open <- which(alloc < n)
+    share <- max(1L, left %/% length(open))
+    for (i in open) {
+      take <- min(share, n[i] - alloc[i], left)
+      alloc[i] <- alloc[i] + take
+      left <- left - take
+      if (left == 0) break
+    }
+  }
+  alloc
+}
+called_contigs <- unique(c(
+  if (has_rearrangements) as.character(rearr_df$original_name),
+  if ("rearrangement_candidates" %in% names(df_pills))
+    df_pills$original_name[!is.na(df_pills$rearrangement_candidates) &
+                             df_pills$rearrangement_candidates != ""]))
+df_pills <- df_pills %>%
+  mutate(has_call = original_name %in% called_contigs) %>%
+  group_by(chrom_id, assigned_subgenome) %>%
+  arrange(desc(contig_len), .by_group = TRUE) %>%
+  mutate(group_rank = row_number(), group_n = n()) %>%
+  group_by(chrom_id) %>%
+  mutate(group_shown = {
+    groups <- distinct(pick(assigned_subgenome, group_n))
+    alloc <- share_budget(groups$group_n, max_pills_per_chrom)
+    alloc[match(assigned_subgenome, groups$assigned_subgenome)]
+  }) %>%
+  ungroup() %>%
+  mutate(shown = assigned_chrom_id == "Un" | group_rank <= group_shown)
+hidden_rows <- df_pills %>%
+  filter(!shown) %>%
+  arrange(desc(contig_len)) %>%
+  group_by(chrom_id, assigned_subgenome) %>%
+  summarise(
+    n_hidden = n(), hidden_mb = sum(contig_len) / 1e6, n_called = sum(has_call),
+    tooltip = {
+      lines <- paste0(head(original_name, 20), " (", as.character(head(contig, 20)), "): ",
+                      sprintf("%.2f", head(contig_len, 20) / 1e6), " Mbp")
+      more <- if (n() > 20) paste0("\n…and ", n() - 20, " more") else ""
+      paste0(n(), " smaller contigs not drawn (", sprintf("%.1f", sum(contig_len) / 1e6),
+             " Mbp in total):\n", paste(lines, collapse = "\n"), more)
+    }, .groups = "drop") %>%
+  mutate(is_summary = TRUE, contig_len = 0,
+         original_name = paste0(".hidden.", chrom_id, ".", assigned_subgenome),
+         contig = original_name)
+df_pills <- df_pills %>% filter(shown) %>% mutate(is_summary = FALSE)
+
 ev <- ev %>%
   mutate(subgenome = case_when(
     !is.na(subgenome) & subgenome %in% sg_levels ~ as.character(subgenome), TRUE ~ "NA"
@@ -1008,18 +1068,26 @@ ref_line_mm <- 0.8
 slot_gap_mm <- 3
 max_comp_in <- 16
 n_per_chrom <- y_tbl %>%
-  left_join(df_pills %>%
-              filter(assigned_chrom_id != "Un") %>%
+  left_join(bind_rows(df_pills, hidden_rows) %>%
+              filter(is.na(assigned_chrom_id) | assigned_chrom_id != "Un") %>%
               group_by(chrom_id) %>%
               summarise(n_contigs = n(), n_sg = n_distinct(assigned_subgenome),
-                        .groups = "drop"),
+                        n_summary = sum(is_summary), .groups = "drop"),
             by = "chrom_id") %>%
-  mutate(n_contigs = coalesce(n_contigs, 0L), n_sg = coalesce(n_sg, 1L))
+  mutate(n_contigs = coalesce(n_contigs, 0L), n_sg = coalesce(n_sg, 1L),
+         n_summary = coalesce(n_summary, 0L))
 max_n <- max(1, n_per_chrom$n_contigs)
 n_chroms <- nrow(y_tbl)
-ref_block_mm <- function(pill) pill + ref_line_mm * (n_per_chrom$n_sg - 1)
+# Room above the pills for the reference lines: the first line at least
+# 1 mm above the top pill's edge
+ref_gap_mm <- function(pill) max(pill / 2, 1)
+ref_block_mm <- function(pill) pill / 2 + ref_gap_mm(pill) + ref_line_mm * (n_per_chrom$n_sg - 1)
+# A summary row is as tall as its label at least
+summary_row_mm <- 3.2
 slot_need_mm <- function(pill) {
-  pmax(1, n_per_chrom$n_contigs) * pill * 1.15 + ref_block_mm(pill) + slot_gap_mm
+  pmax(1, n_per_chrom$n_contigs) * pill * 1.15 +
+    n_per_chrom$n_summary * max(0, summary_row_mm - pill * 1.15) +
+    ref_block_mm(pill) + slot_gap_mm
 }
 slot_heights_mm <- function(pill) {
   need <- slot_need_mm(pill)
@@ -1053,17 +1121,19 @@ pill_yw <- pill_mm
 pill_lw <- max(0.8, pill_yw / 0.75)
 pill_dy <- pill_yw * 1.15
 
-# Slot positions
-df_slots <- df_pills %>%
+# Slot positions (slot 1 is the lowest): subgenome groups from the top in
+# subgenome order, each with its longest pill on top and its summary row
+# below its shortest
+df_rows <- bind_rows(df_pills, hidden_rows) %>%
   mutate(contig_len_mb = contig_len / 1e6) %>%
-  filter(assigned_chrom_id != "Un") %>%
+  filter(is_summary | assigned_chrom_id != "Un") %>%
   left_join(y_tbl, by = "chrom_id") %>%
   filter(!is.na(y_index)) %>%
   group_by(chrom_id) %>%
   mutate(contig = factor(contig, levels = str_sort(unique(contig), numeric = TRUE))) %>%
-  arrange(assigned_subgenome, desc(contig_len), contig, .by_group = TRUE) %>%
-  mutate(n_in_bin = n(), slot = row_number(),
-         y_offset = (slot - (n_in_bin + 1) / 2) * pill_dy,
+  arrange(desc(assigned_subgenome), desc(is_summary), contig_len, desc(contig), .by_group = TRUE) %>%
+  mutate(row_h = if_else(is_summary, max(pill_dy, summary_row_mm), pill_dy),
+         y_offset = cumsum(row_h) - row_h / 2 - sum(row_h) / 2,
          y_plot = y_pills + y_offset,
          ref_subgenome = factor(assigned_subgenome, levels = names(col_dark)),
          # Border and telomere caps: the assigned subgenome's color
@@ -1071,6 +1141,8 @@ df_slots <- df_pills %>%
                         coalesce(unname(sg_cols_dark[as.character(assigned_subgenome)]), "grey30")
                       else "grey30") %>%
   ungroup()
+df_slots <- df_rows %>% filter(!is_summary) %>% mutate(contig = droplevels(contig))
+summary_rows <- df_rows %>% filter(is_summary)
 
 # Scaffold brackets
 has_brackets <- nrow(scaffold_brackets) > 0
@@ -1092,7 +1164,9 @@ if (has_brackets) {
     summarise(y_min = min(y_plot), y_max = max(y_plot), y_mid = (min(y_plot) + max(y_plot)) / 2,
               n_components = n(),
               tooltip = {
-                hdr <- paste0("Scaffold: ", first(scaffold), " (", n(), " contigs)")
+                n_all <- sum(scaffold_brackets$scaffold == first(scaffold))
+                hdr <- paste0("Scaffold: ", first(scaffold), " (", n_all, " contigs",
+                              if (n_all > n()) paste0(", ", n(), " drawn") else "", ")")
                 comp_label <- paste0(component, " (", dnadis_name, ")")
                 if (has_conf_cols) {
                   lines <- paste0(comp_label, ": loc=",
@@ -1167,7 +1241,7 @@ if (has_rearr_col) {
 }
 
 # Reference lines
-ref_lines_data <- df_slots %>%
+ref_lines_data <- df_rows %>%
   group_by(chrom_id) %>%
   summarise(y_top = max(y_plot), subgenomes_present = list(unique(assigned_subgenome)),
             .groups = "drop") %>%
@@ -1187,7 +1261,7 @@ ref_key <- tibble(group = intersect(names(col_light), unique(ref_lines_data$assi
                  else if (nzchar(params$reference_name)) params$reference_name
                  else "Reference")
 
-ref_tick_offset <- pill_yw * 0.5
+ref_tick_offset <- ref_gap_mm(pill_yw)
 ref_lines <- ref_lines_data %>%
   mutate(y_ref = y_top + pill_yw/2 + ref_tick_offset + (sg_idx - 1) * ref_line_mm)
 
@@ -1344,7 +1418,9 @@ if (nzchar(params$gaps_bed) && file.exists(params$gaps_bed)) {
 # size.  Rectangles in data units would differ from the caps' line width by
 # the error of the panel-size estimate.
 pill_col <- "grey62"   # unaligned stretches (the border stays grey30)
-pill_border_lw <- 0.4   # border on each side, in line width units (0.75 mm)
+# Border on each side, in line width units (0.75 mm): 0.4 at full pill
+# width, narrower with narrow pills so their color does not take them over
+pill_border_lw <- min(0.4, pill_lw * 0.14)
 own_cols <- c(own = "grey88")
 block_cols <- c(own_cols, if (has_subgenomes) lighten(col_dark, 0.3))
 seg_cols <- c(own = "grey74",
@@ -1420,6 +1496,26 @@ comp_plot <- function(width_in) {
   { if (nrow(rdna_plot) > 0) block_layer(rdna_plot, color = I(rdna_col)) } +
   # Scaffold gaps
   { if (nrow(gap_plot) > 0) block_layer(gap_plot, color = I(gap_col)) } +
+  # Contigs not drawn: five short dashes, then their count and length
+  { if (nrow(summary_rows) > 0) {
+      dash_mm <- 0.9; gap_mm <- 0.7; n_dash <- 5
+      dashes <- summary_rows %>%
+        tidyr::crossing(dash = seq_len(n_dash) - 1) %>%
+        mutate(x0 = dash * (dash_mm + gap_mm) / mm_per_mb, x1 = x0 + dash_mm / mm_per_mb)
+      label_x <- (n_dash * (dash_mm + gap_mm)) / mm_per_mb
+      list(
+        ggiraph::geom_segment_interactive(data = dashes,
+          aes(x = x0, xend = x1, y = y_plot, yend = y_plot, tooltip = tooltip),
+          color = dashes$border_col, linewidth = 0.4, lineend = "butt", show.legend = FALSE),
+        ggiraph::geom_text_interactive(data = summary_rows,
+          aes(x = label_x, y = y_plot, tooltip = tooltip,
+              label = paste0("+", n_hidden, " contigs, ", sprintf("%.1f", hidden_mb), " Mbp",
+                             case_when(n_called == 1 ~ " (1 with a call)",
+                                       n_called > 1 ~ paste0(" (", n_called, " with calls)"),
+                                       TRUE ~ ""))),
+          color = "grey30", hjust = 0, family = base_family,
+          size = (base_font_pt - 1.5) / .pt, show.legend = FALSE))
+    } } +
   # Scaffold brackets
   { if (has_brackets) list(
       ggiraph::geom_segment_interactive(data = bracket_segments,
