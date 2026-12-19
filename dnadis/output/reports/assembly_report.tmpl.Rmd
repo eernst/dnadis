@@ -1015,11 +1015,7 @@ share_budget <- function(n, budget) {
   }
   alloc
 }
-called_contigs <- unique(c(
-  if (has_rearrangements) as.character(rearr_df$original_name),
-  if ("rearrangement_candidates" %in% names(df_pills))
-    df_pills$original_name[!is.na(df_pills$rearrangement_candidates) &
-                             df_pills$rearrangement_candidates != ""]))
+called_contigs <- if (has_rearrangements) unique(as.character(rearr_df$original_name)) else character()
 df_pills <- df_pills %>%
   mutate(has_call = original_name %in% called_contigs) %>%
   group_by(chrom_id, assigned_subgenome) %>%
@@ -1509,7 +1505,8 @@ comp_plot <- function(width_in) {
           color = dashes$border_col, linewidth = 0.4, lineend = "butt", show.legend = FALSE),
         ggiraph::geom_text_interactive(data = summary_rows,
           aes(x = label_x, y = y_plot, tooltip = tooltip,
-              label = paste0("+", n_hidden, " contigs, ", sprintf("%.1f", hidden_mb), " Mbp",
+              label = paste0("+", n_hidden, if_else(n_hidden == 1, " contig, ", " contigs, "),
+                             sprintf("%.1f", hidden_mb), " Mbp",
                              case_when(n_called == 1 ~ " (1 with a call)",
                                        n_called > 1 ~ paste0(" (", n_called, " with calls)"),
                                        TRUE ~ ""))),
