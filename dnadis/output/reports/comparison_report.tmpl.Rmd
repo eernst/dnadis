@@ -26,7 +26,7 @@ params:
   # Version of the TSV columns and values this template reads.  Bump it when
   # the template starts to need columns or values that older dnadis runs did
   # not write; refresh_reports.py then refuses to re-render older outputs.
-  output_schema: 11
+  output_schema: 12
 output:
   html_document:
     self_contained: __SELF_CONTAINED__
@@ -312,8 +312,6 @@ for (i in seq_along(rdna_arrays_paths)) {
 }
 all_rdna_arrays_df <- if (length(rdna_arrays_list) > 0) bind_rows(rdna_arrays_list) else NULL
 has_rdna_arrays <- !is.null(all_rdna_arrays_df) && nrow(all_rdna_arrays_df) > 0
-# Contig classes that make up the chromosomes (rDNA arrays on these are NORs)
-chromosomal_classes <- c("chrom_assigned", "chrom_fragment")
 
 # ---------------------------------------------------------------------------
 # Load per-assembly rearrangement TSVs (rearr_paths declared above)
@@ -3773,10 +3771,12 @@ if (depth_plotted) cat('<p class="section-intro">Read depth of every ', depth_wi
 ```
 
 
-`r if (has_per_asm && any(comp_df$n_rdna > 0, na.rm = TRUE)) "# 6. rDNA {.tabset}" else ""`
+`r if (has_per_asm && any(comp_df$n_rdna > 0 | comp_df$n_rdna_arrays > 0, na.rm = TRUE)) "# 6. rDNA {.tabset}" else ""`
 
-```{r rdna_setup, eval=(has_per_asm && any(comp_df$n_rdna > 0, na.rm = TRUE)), include=FALSE}
-has_any_rdna <- any(comp_df$n_rdna > 0, na.rm = TRUE)
+```{r rdna_setup, eval=(has_per_asm && any(comp_df$n_rdna > 0 | comp_df$n_rdna_arrays > 0, na.rm = TRUE)), include=FALSE}
+# rDNA contigs, or arrays on any contig (an assembly can hold all of its rDNA
+# in chromosome arrays)
+has_any_rdna <- any(comp_df$n_rdna > 0 | comp_df$n_rdna_arrays > 0, na.rm = TRUE)
 ```
 
 ```{r rdna_summary_header, eval=(has_per_asm && exists("has_any_rdna") && has_any_rdna), results='asis'}
@@ -3784,17 +3784,12 @@ cat("## Summary\n\n")
 ```
 
 ```{r rdna_summary, eval=(has_per_asm && exists("has_any_rdna") && has_any_rdna)}
-# Count arrays on chromosome-assigned vs other contigs per assembly
+# Array counts and summed spans on chromosome contigs (NORs) and on all
+# others; the spans are comparison_summary rdna_chr_bp / rdna_other_bp, made
+# by the same split (rdna_arrays_on_chr()).  Empty spans: no consensus step.
+require_columns(comp_df, c("rdna_chr_bp", "rdna_other_bp"), "comparison_summary.tsv")
 if (has_rdna_arrays) {
-  # Join arrays with contig classification via original_name
-  arr_clf <- all_rdna_arrays_df %>%
-    left_join(
-      all_summary_df %>% distinct(assembly, original_name, classification),
-      by = c("assembly", "contig" = "original_name")
-    ) %>%
-    mutate(on_chr = !is.na(classification) & classification %in% chromosomal_classes)
-
-  arr_counts <- arr_clf %>%
+  arr_counts <- rdna_arrays_on_chr(all_rdna_arrays_df, all_summary_df) %>%
     group_by(assembly) %>%
     summarise(
       arrays_chr   = sum(on_chr),
@@ -3808,8 +3803,9 @@ if (has_rdna_arrays) {
 rdna_tbl <- comp_df %>%
   transmute(
     Assembly = assembly,
-    rdna_mb = round(rdna_bp / 1e6, 2),
-    `Contigs` = n_rdna
+    chr_mb   = rdna_chr_bp / 1e6,
+    other_mb = rdna_other_bp / 1e6,
+    Contigs  = n_rdna
   ) %>%
   left_join(arr_counts, by = c("Assembly" = "assembly")) %>%
   mutate(
@@ -3817,29 +3813,40 @@ rdna_tbl <- comp_df %>%
     arrays_other = replace_na(arrays_other, 0L)
   )
 
-max_rdna_mb <- max(rdna_tbl$rdna_mb, na.rm = TRUE)
+# One scale for both span columns, so their bars compare
+max_rdna_mb <- suppressWarnings(max(c(rdna_tbl$chr_mb, rdna_tbl$other_mb), na.rm = TRUE))
+rdna_span_cell <- function(mb) {
+  if (is.na(mb)) return("\u2013")
+  pct <- if (is.finite(max_rdna_mb) && max_rdna_mb > 0) min(100, mb / max_rdna_mb * 100) else 0
+  bar_cell(pct, oi[1], sprintf("%.2f", mb), alpha = 0.3)
+}
 
 rdna_tbl %>%
-  rowwise() %>%
   mutate(
-    `Total (Mb)` = {
-      pct <- if (max_rdna_mb > 0) min(100, rdna_mb / max_rdna_mb * 100) else 0
-      bar_cell(pct, oi[1], sprintf("%.2f", rdna_mb), alpha = 0.3)
-    }
+    span_chr   = vapply(chr_mb, rdna_span_cell, character(1)),
+    span_other = vapply(other_mb, rdna_span_cell, character(1))
   ) %>%
-  ungroup() %>%
-  select(Assembly, `Total (Mb)`, Contigs,
-         `Arrays (Chr)` = arrays_chr, `Arrays (Other)` = arrays_other) %>%
+  select(Assembly, span_chr, span_other, arrays_chr, arrays_other, Contigs) %>%
   gt() %>%
-  fmt(columns = `Total (Mb)`, fns = function(x) lapply(x, html)) %>%
+  fmt(columns = c(span_chr, span_other), fns = function(x) lapply(x, html)) %>%
   fmt(columns = Assembly, fns = function(x) lapply(asm_report_link(x), html)) %>%
-  cols_align(align = "right", columns = c(Contigs, `Arrays (Chr)`, `Arrays (Other)`)) %>%
-  cols_width(`Total (Mb)` ~ px(140)) %>%
+  cols_label(span_chr = "Chr", span_other = "Other",
+             arrays_chr = "Chr", arrays_other = "Other",
+             Contigs = "rDNA contigs") %>%
+  tab_spanner(label = "Total (Mb)", columns = c(span_chr, span_other)) %>%
+  tab_spanner(label = "Arrays", columns = c(arrays_chr, arrays_other)) %>%
+  cols_align(align = "right", columns = c(Contigs, arrays_chr, arrays_other)) %>%
+  cols_width(c(span_chr, span_other) ~ px(120)) %>%
   tab_style(
     style = css(vertical_align = "middle"),
     locations = cells_body()
   ) %>%
   tab_header(title = md("**rDNA Summary**")) %>%
+  tab_source_note(md(paste(
+    "Total: summed span of the 45S rDNA arrays, on chromosome contigs",
+    "(`chrom_assigned`, `chrom_fragment`: NORs) and on all other contigs;",
+    "\u2013 where the rDNA consensus step did not run.",
+    "rDNA contigs: contigs classified `rDNA`."))) %>%
   gt_theme()
 ```
 

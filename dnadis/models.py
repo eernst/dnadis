@@ -853,10 +853,14 @@ class AssemblyResult:
     total_cobiont_bp: int
     n_unique_cobiont_species: int
 
-    # rDNA
+    # rDNA: rDNA contigs and their summed length; the arrays of the consensus
+    # step and their summed span on chromosome contigs (chrom_assigned,
+    # chrom_fragment) and on all others (None when the step did not run)
     n_rdna_contigs: int
-    total_rdna_bp: int
+    rdna_contig_bp: int
     n_rdna_arrays: int
+    rdna_chr_bp: Optional[int]
+    rdna_other_bp: Optional[int]
 
     # Organelles: "yes" (one contig), "partial" (organelle_partial set) or "no"
     chrC_found: str

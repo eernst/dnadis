@@ -15,6 +15,7 @@ from dnadis.models import (
     CompleasmResult,
     ContigClassification,
     DepthStats,
+    RdnaArray,
 )
 from dnadis.output.comparison import (
     _chrom_contiguity_state,
@@ -165,8 +166,10 @@ def _make_assembly_result(
     ref_lengths_norm: dict = None,
     tmp_path: Path = None,
     qry_gaps: dict = None,
+    rdna_arrays: tuple | list | None = (),
 ) -> AssemblyResult:
-    """Build an AssemblyResult using build_assembly_result with defaults."""
+    """Build an AssemblyResult using build_assembly_result with defaults
+    (rdna_arrays None: the rDNA consensus step did not run)."""
     if classifications is None:
         classifications = [
             _make_classification("ctg1", "chrom_assigned", 30_000_000, "chr1"),
@@ -202,7 +205,7 @@ def _make_assembly_result(
         cobionts_filtered={},
         chrC_contig=None,
         chrM_contig=None,
-        rdna_arrays=[],
+        rdna_arrays=None if rdna_arrays is None else list(rdna_arrays),
         depth_stats={},
         chimera_primary_frac=0.8,
         chimera_secondary_frac=0.2,
@@ -618,6 +621,81 @@ class TestWriteComparisonSummaryTsv:
         assert col_map["assembly"] == "asm1"
         assert int(col_map["total_contigs"]) == 4
         assert int(col_map["n_chrom_assigned"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# rDNA totals: array spans on chromosome contigs and on all others
+# ---------------------------------------------------------------------------
+def _rdna_array(array_id: str, contig: str, start: int, end: int) -> RdnaArray:
+    return RdnaArray(
+        array_id=array_id, contig=contig, start=start, end=end, strand="+", loci=[],
+        n_total=1, n_full=1, n_partial=0, n_fragment=0,
+        identity_median=0.99, identity_min=0.99, identity_max=0.99,
+    )
+
+
+def _rdna_columns(tmp_path, classifications, rdna_arrays) -> dict:
+    r = _make_assembly_result("asm1", classifications, tmp_path=tmp_path,
+                              rdna_arrays=rdna_arrays)
+    out = tmp_path / "comparison.tsv"
+    write_comparison_summary_tsv(out, [r])
+    header, data = out.read_text().strip().split("\n")
+    row = dict(zip(header.split("\t"), data.split("\t")))
+    assert "rdna_bp" not in row
+    return {k: row[k] for k in ("n_rdna", "rdna_contig_bp", "n_rdna_arrays",
+                                "rdna_chr_bp", "rdna_other_bp")}
+
+
+class TestRdnaTotals:
+    def _contigs(self):
+        return [
+            _make_classification("ctg1", "chrom_assigned", 30_000_000, "chr1"),
+            _make_classification("ctg2", "chrom_fragment", 2_000_000),
+            _make_classification("ctg3", "rDNA", 500_000),
+            _make_classification("ctg4", "unplaced", 100_000),
+        ]
+
+    def test_arrays_on_chromosomes_and_rdna_contigs(self, tmp_path):
+        """Arrays on chrom_assigned and chrom_fragment contigs count as Chr,
+        arrays on every other contig as Other, by span, not contig length."""
+        arrays = [
+            _rdna_array("array_1", "ctg1", 1_000_000, 3_000_000),  # NOR: 2 Mb
+            _rdna_array("array_2", "ctg2", 0, 250_000),
+            _rdna_array("array_3", "ctg3", 10_000, 480_000),
+            _rdna_array("array_4", "ctg4", 0, 40_000),
+        ]
+        cols = _rdna_columns(tmp_path, self._contigs(), arrays)
+        assert cols == {
+            "n_rdna": "1",
+            "rdna_contig_bp": "500000",
+            "n_rdna_arrays": "4",
+            "rdna_chr_bp": str(2_000_000 + 250_000),
+            "rdna_other_bp": str(470_000 + 40_000),
+        }
+
+    def test_no_arrays_on_chromosomes(self, tmp_path):
+        arrays = [_rdna_array("array_1", "ctg3", 0, 500_000)]
+        cols = _rdna_columns(tmp_path, self._contigs(), arrays)
+        assert cols["rdna_chr_bp"] == "0"
+        assert cols["rdna_other_bp"] == "500000"
+        assert cols["rdna_contig_bp"] == "500000"
+
+    def test_no_arrays(self, tmp_path):
+        cols = _rdna_columns(tmp_path, self._contigs(), [])
+        assert cols == {"n_rdna": "1", "rdna_contig_bp": "500000", "n_rdna_arrays": "0",
+                        "rdna_chr_bp": "0", "rdna_other_bp": "0"}
+
+    def test_spans_empty_without_the_consensus_step(self, tmp_path):
+        """rdna_arrays=None (the consensus step did not run): the spans are
+        unknown, not zero."""
+        cols = _rdna_columns(tmp_path, self._contigs(), None)
+        assert cols["rdna_chr_bp"] == "" and cols["rdna_other_bp"] == ""
+        assert cols["rdna_contig_bp"] == "500000"
+
+    def test_array_on_unknown_contig_is_other(self):
+        from dnadis.output.comparison import rdna_array_bp
+        arrays = [_rdna_array("array_1", "missing", 0, 1_000)]
+        assert rdna_array_bp(arrays, self._contigs()) == (0, 1_000)
 
 
 # ---------------------------------------------------------------------------

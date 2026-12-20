@@ -233,6 +233,70 @@ cat(paste0(ct$ref_id, "=", ct$state, "|", ct$n_copies, "|", ct$both_telo, "|",
 
 
 @pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
+def test_rdna_array_split_python_and_r_agree(tmp_path):
+    """comparison.py:rdna_array_bp() (comparison_summary rdna_chr_bp /
+    rdna_other_bp) and common.R rdna_arrays_on_chr() (the reports' array
+    tables and counts) split the arrays the same way, per assembly when the
+    tables hold several, from the same chromosome classes."""
+    from dnadis.models import ContigClassification, RdnaArray
+    from dnadis.output.comparison import CHROMOSOMAL_CLASSES, rdna_array_bp
+    from dnadis.output.tsv_output import write_rdna_arrays_tsv
+
+    # The same original names in two assemblies, classified differently
+    classes = {
+        "a1": {"ctg1": "chrom_assigned", "ctg2": "chrom_fragment", "ctg3": "rDNA",
+               "ctg4": "unplaced"},
+        "a2": {"ctg1": "chrom_assigned", "ctg2": "rDNA", "ctg3": "rDNA",
+               "ctg4": "chrom_fragment"},
+    }
+    spans = [("ctg1", 100, 2_100), ("ctg2", 0, 3_000), ("ctg3", 50, 450),
+             ("ctg4", 10, 70), ("ctg9", 0, 5)]  # ctg9: in no contig summary
+    expected, arrays_paths, summary_rows = {}, [], ["assembly\tcontig\toriginal_name\tclassification"]
+    for asm, by_name in classes.items():
+        clfs = [ContigClassification(
+            original_name=n, new_name=f"{asm}_{n}", classification=c, reversed=False,
+            cobiont_taxid=None, cobiont_sci=None, assigned_ref_id=None,
+            ref_gene_proportion=None, contig_len=10_000) for n, c in by_name.items()]
+        summary_rows += [f"{asm}\t{asm}_{n}\t{n}\t{c}" for n, c in by_name.items()]
+        arrays = [RdnaArray(array_id=f"array_{i}", contig=n, start=s0, end=e0, strand="+",
+                            loci=[], n_total=1, n_full=1, n_partial=0, n_fragment=0,
+                            identity_median=0.99, identity_min=0.99, identity_max=0.99)
+                  for i, (n, s0, e0) in enumerate(spans, 1)]
+        path = tmp_path / f"{asm}.rdna_arrays.tsv"
+        write_rdna_arrays_tsv(path, arrays, {c.original_name: c.classification for c in clfs})
+        arrays_paths.append((asm, path))
+        expected[asm] = "{}|{}".format(*rdna_array_bp(arrays, clfs))
+    summary = tmp_path / "all.contig_summary.tsv"
+    summary.write_text("\n".join(summary_rows) + "\n")
+
+    reads = "\n".join(f'a <- read_dnadis_tsv("{path}"); a$assembly <- "{asm}"; '
+                      f'arr[["{asm}"]] <- a' for asm, path in arrays_paths)
+    script = f"""
+suppressMessages(source("{REPORTS_DIR / 'common.R'}"))
+cat(paste0("classes=", paste(chromosomal_classes, collapse = ",")), sep = "\\n")
+s <- read_dnadis_tsv("{summary}")
+arr <- list()
+{reads}
+all <- rdna_arrays_on_chr(bind_rows(arr), s)
+for (asm in unique(all$assembly)) {{
+  d <- all[all$assembly == asm, ]
+  cat(paste0(asm, "=", sum(d$span_bp[d$on_chr]), "|", sum(d$span_bp[!d$on_chr])), sep = "\\n")
+}}
+# One assembly's tables, without an assembly column (the assembly report)
+one <- rdna_arrays_on_chr(select(arr[["a2"]], -assembly), filter(s, assembly == "a2") %>% select(-assembly))
+cat(paste0("single=", sum(one$span_bp[one$on_chr]), "|", sum(one$span_bp[!one$on_chr])), sep = "\\n")
+"""
+    proc = subprocess.run(["Rscript", "-e", script], capture_output=True, text=True,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    got = dict(line.split("=", 1) for line in proc.stdout.split())
+    assert got.pop("classes") == ",".join(CHROMOSOMAL_CLASSES)
+    assert got.pop("single") == expected["a2"]
+    assert got == expected
+    assert expected == {"a1": "5000|465", "a2": "2060|3405"}
+
+
+@pytest.mark.skipif(not _r_packages_available(), reason="Rscript with readr/dplyr not available")
 def test_compute_chrom_contiguity_names_missing_columns(tmp_path):
     """A contig summary from a different dnadis version stops with a message
     naming the missing column and the fix, instead of a silent fallback."""

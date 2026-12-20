@@ -55,9 +55,11 @@ read_dnadis_tsv <- function(path, col_types = NULL, ...) {
     if (is.null(spec$cols[[nm]])) spec$cols[[nm]] <- readr::col_character()
   }
   # Numeric columns that can be empty in most rows (junction_pos; the
-  # heterozygosity of chromosome contigs only), which a guess from a sample
-  # of rows would read as logical
-  for (nm in intersect(header, c("junction_pos", "heterozygosity", "het_callable_bp"))) {
+  # heterozygosity of chromosome contigs only; rDNA array spans of
+  # assemblies without the consensus step), which a guess from a sample of
+  # rows would read as logical
+  for (nm in intersect(header, c("junction_pos", "heterozygosity", "het_callable_bp",
+                                  "rdna_chr_bp", "rdna_other_bp"))) {
     if (is.null(spec$cols[[nm]])) spec$cols[[nm]] <- readr::col_double()
   }
   readr::read_tsv(path, col_types = spec, show_col_types = FALSE, ...)
@@ -219,6 +221,10 @@ classification_levels <- c(
   "organelle_partial", "organelle_fragment", "rDNA", "cobiont", "circular_element",
   "haplotypic_duplication", "false_duplication", "extra_copy", "redundant", "unplaced"
 )
+
+# Contig classes that make up the chromosomes: an rDNA array on one of them is
+# chromosome-placed (a NOR).  Mirrors comparison.py CHROMOSOMAL_CLASSES.
+chromosomal_classes <- c("chrom_assigned", "chrom_fragment")
 
 # ---------------------------------------------------------------------------
 # Helper functions
@@ -439,6 +445,23 @@ merge_intervals_bp <- function(starts, ends) {
     }
   }
   total + (cur_hi - cur_lo)
+}
+
+# rDNA arrays (rdna_arrays.tsv rows, contig = original contig name) with
+# span_bp (end - start) and on_chr: the contig is classified in
+# chromosomal_classes in summary_df (contig_summary rows, matched on
+# original_name, and on assembly when both tables have that column).  The
+# split comparison.py:rdna_array_bp() makes for comparison_summary
+# rdna_chr_bp / rdna_other_bp.
+rdna_arrays_on_chr <- function(arrays_df, summary_df) {
+  keys <- intersect("assembly", intersect(names(arrays_df), names(summary_df)))
+  clf <- summary_df[!duplicated(summary_df[c(keys, "original_name")]), ] %>%
+    select(all_of(keys), contig = original_name, .contig_class = classification)
+  arrays_df %>%
+    left_join(clf, by = c(keys, "contig")) %>%
+    mutate(span_bp = end - start,
+           on_chr = !is.na(.contig_class) & .contig_class %in% chromosomal_classes) %>%
+    select(-.contig_class)
 }
 
 # Per-reference-chromosome assembly state for one assembly.
