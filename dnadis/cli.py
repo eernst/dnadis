@@ -1052,6 +1052,61 @@ def heterozygosity_job(use_cluster: bool, cluster_config, threads: int):
     return spec, spec.cores
 
 
+def _resolve_contig_sets(args, assembly_name: str, qry_lengths: Dict[str, int]):
+    """The ``--contig-sets`` assignment of an assembly (``ContigSets``), or None.
+
+    In a ``dnadis scaffold`` run of a broken or edited FASTA, the sets of the
+    input contigs are carried to its sequences through its AGP.
+    """
+    from dnadis.utils import contig_sets as cs
+
+    spec = cs.spec_for(getattr(args, "contig_sets", None), assembly_name)
+    if not spec:
+        return None
+    agp = (getattr(args, "scaffold_break_agps", None) or {}).get(assembly_name)
+    sets = cs.resolve(
+        spec, qry_lengths,
+        getattr(args, "haplotype_pattern", DEFAULT_HAPLOTYPE_PATTERN),
+        agp=Path(agp) if agp else None,
+    )
+    if sets is not None:
+        cs.log_summary(sets, qry_lengths)
+    return sets
+
+
+def _copy_test_partitions(
+    contig_sets, chromosome_contigs: Set[str], candidates: Set[str],
+) -> List[Tuple[str, Set[str], Set[str]]]:
+    """(work subfolder, chromosome contigs, candidates) of each own-assembly
+    copy test (phase 6): one over every contig without contig sets; with
+    them, one per set (its candidates against its chromosome contigs) and one
+    for the candidates of no set, or of a set without chromosome contigs,
+    against every chromosome contig."""
+    if contig_sets is None:
+        return [("", chromosome_contigs, candidates)]
+    out = []
+    unset = {c for c in candidates if contig_sets.get(c) is None}
+    orphan_sets = []
+    for i, label in enumerate(contig_sets.labels, start=1):
+        cands = {c for c in candidates if contig_sets.get(c) == label}
+        if not cands:
+            continue
+        chrs = {c for c in chromosome_contigs if contig_sets.get(c) == label}
+        if chrs:
+            out.append((f"set_{i}", chrs, cands))
+        else:
+            unset |= cands
+            orphan_sets.append(f"{label} ({len(cands)})")
+    if orphan_sets:
+        from dnadis.utils.logging_config import get_logger
+        get_logger("cli").info(
+            "Contig sets without chromosome contigs, tested against every "
+            "chromosome contig: " + ", ".join(orphan_sets))
+    if unset:
+        out.append(("no_set", chromosome_contigs, unset))
+    return out
+
+
 def _run_assembly_phases(
     args,
     ref_ctx: ReferenceContext,
@@ -1144,6 +1199,7 @@ def _run_assembly_phases(
     if hap_groups:
         logger.info("Haplotypes in the assembly (contig names): " + ", ".join(
             f"{g} {len(n)} contigs" for g, n in hap_groups.items()))
+    contig_sets = _resolve_contig_sets(args, assembly_name, qry_lengths)
 
     # Scaffold gaps (N runs) inside the input sequences
     qry_gaps = scan_fasta_gaps(qry)
@@ -1656,36 +1712,48 @@ def _run_assembly_phases(
         else:
             debris_spec = ResourceSpec()
 
-        debris_future = executor.submit(
-            detect_chromosome_debris,
-            query_fasta=qry,
-            query_lengths=qry_lengths,
-            chromosome_contigs=chromosome_contigs,
-            work_dir=work_dir / "chr_debris",
-            threads=_job_threads(debris_spec),
-            min_coverage=args.chr_debris_min_cov,
-            min_identity=args.chr_debris_min_identity,
-            exclude_contigs=already_classified,
-            resource_spec=debris_spec if use_cluster else None,
-        )
-        # Own-assembly copy evidence for the copy classes (phase 12):
-        # permissive alignment of every non-chromosome-length contig to the
-        # chromosome-length contigs.
+        # With contig sets, a contig of a set is tested against the
+        # chromosome contigs of its set (copies in another set are
+        # expected), one job per set; contigs of no set against all.
+        partitions = _copy_test_partitions(
+            contig_sets, chromosome_contigs, set(qry_lengths) - chromosome_contigs)
+        debris_futures = []
+        redundancy_futures = []
         from dnadis.detection.redundancy import detect_redundancy
-        redundancy_future = executor.submit(
-            detect_redundancy,
-            query_fasta=qry,
-            chromosome_contigs=chromosome_contigs,
-            # rDNA calls stay in: a contig copying a chromosome's NOR array
-            # is redundancy worth reporting.
-            candidate_contigs=set(qry_lengths) - chromosome_contigs - organelle_calls.organelle_contigs(),
-            work_dir=work_dir / "redundancy",
-            threads=_job_threads(debris_spec),
-            resource_spec=debris_spec if use_cluster else None,
-        )
-        chromosome_debris, chrom_debris_hits = debris_future.result()
+        for sub, chrs, cands in partitions:
+            debris_futures.append(executor.submit(
+                detect_chromosome_debris,
+                query_fasta=qry,
+                query_lengths=qry_lengths,
+                chromosome_contigs=chrs,
+                work_dir=work_dir / "chr_debris" / sub,
+                threads=_job_threads(debris_spec),
+                min_coverage=args.chr_debris_min_cov,
+                min_identity=args.chr_debris_min_identity,
+                exclude_contigs=already_classified | (set(qry_lengths) - chrs - cands),
+                resource_spec=debris_spec if use_cluster else None,
+            ))
+            # Own-assembly copy evidence for the copy classes (phase 12):
+            # permissive alignment of every non-chromosome-length contig to the
+            # chromosome-length contigs.
+            redundancy_futures.append(executor.submit(
+                detect_redundancy,
+                query_fasta=qry,
+                chromosome_contigs=chrs,
+                # rDNA calls stay in: a contig copying a chromosome's NOR array
+                # is redundancy worth reporting.
+                candidate_contigs=cands - organelle_calls.organelle_contigs(),
+                work_dir=work_dir / "redundancy" / sub,
+                threads=_job_threads(debris_spec),
+                resource_spec=debris_spec if use_cluster else None,
+            ))
+        for future in debris_futures:
+            found, hits = future.result()
+            chromosome_debris |= found
+            chrom_debris_hits.update(hits)
         already_classified = already_classified | chromosome_debris
-        redundancy_hits = redundancy_future.result()
+        for future in redundancy_futures:
+            redundancy_hits.update(future.result())
 
     _raise_if_failed(depth_future)
 
@@ -1926,6 +1994,8 @@ def _run_assembly_phases(
         fragment_debris_min_identity=args.fragment_debris_min_identity,
         circular_contigs=circular_contigs,
         circular_known=circular_known,
+        contig_sets=contig_sets.of if contig_sets else None,
+        contig_set_labels=contig_sets.labels if contig_sets else None,
     )
 
     for clf in classifications:
@@ -3602,6 +3672,21 @@ def build_pipeline_parser(command: str = "dnadis") -> argparse.ArgumentParser:
         help="Multiplier for std_dev-based query subgenome clustering threshold [1.0]",
     )
     fl_grp.add_argument(
+        "--contig-sets", action="append", default=[], metavar="[NAME=]FILE|haplotypes",
+        help="Sets of contigs that hold one copy each of the reference chromosomes "
+             "(lineage sets, haplotypes), when one FASTA holds close copies that "
+             "subgenome inference does not split. FILE: TSV of contig and set label "
+             "(a header line naming 'contig' and 'set' columns selects them; an empty "
+             "label, '.', NA, none or unassigned is no set); haplotypes: the haplotypes of the contig names "
+             "(--haplotype-pattern). The sets replace inferred subgenome sets (_s1, _s2 "
+             "in set order, per reference subgenome holding two or more), copy tests "
+             "(chromosome debris, copy classes, redundant fragments) compare a contig "
+             "only with chromosome contigs of its set, and scaffolds are built per set; "
+             "chromosome contigs of no set are not joined. Names are those of the input "
+             "FASTA (dnadis scaffold carries them through a break AGP). A bare value "
+             "applies to every assembly; NAME=... to one (repeatable)",
+    )
+    fl_grp.add_argument(
         "--rearrangement-threshold", type=float, default=0.10,
         help="Minimum off-target span fraction to flag as rearrangement candidate [0.10]",
     )
@@ -3995,6 +4080,12 @@ def _check_pipeline_args(p: argparse.ArgumentParser, args, required) -> bool:
         compile_haplotype_pattern(args.haplotype_pattern)
     except ValueError as e:
         sys.exit(f"[error] --haplotype-pattern: {e}")
+    if getattr(args, "contig_sets", None):
+        from dnadis.utils.contig_sets import check_option
+        try:
+            check_option(args.contig_sets)
+        except ValueError as e:
+            sys.exit(f"[error] {e}")
 
     if args.phylo_skip_reference and args.phylo_outgroup == "reference":
         sys.exit(
@@ -4159,6 +4250,12 @@ def run_pipeline(args, is_multi: bool, command: str = "dnadis", assemblies: Opti
         name = args.assembly_name if args.assembly_name else _strip_fasta_extension(args.query.name)
         assemblies = [(args.query, name, args.reads)]
     all_assemblies = list(assemblies)    # outgroups are partitioned off below
+    if getattr(args, "contig_sets", None):
+        from dnadis.utils.contig_sets import check_option
+        try:
+            check_option(args.contig_sets, [a[1] for a in all_assemblies])
+        except ValueError as e:
+            sys.exit(f"[error] {e}")
     if command == "assess":
         from dnadis.utils.run_record import write_run_record
         write_run_record(output_dir, args, all_assemblies, status="running")

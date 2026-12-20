@@ -781,6 +781,11 @@ def _group_contigs_by_haplotype(
     the synteny gate before being moved to rDNA) are candidates too; their
     placement rests on rDNA similarity shared between NORs.
 
+    With contig sets (``--contig-sets``: some contig has ``contig_set``),
+    every candidate joins the group of its own set, which it seeds when the
+    set has no chrom_assigned contig on that reference, and candidates in
+    no set are left out (:func:`_no_contig_set`).
+
     Args:
         classifications: List of ContigClassification objects.
         best_ref: Dict mapping contig -> best ref_id.
@@ -793,13 +798,14 @@ def _group_contigs_by_haplotype(
     """
     groups: Dict[Tuple[str, int], List[str]] = defaultdict(list)
     clf_lookup = {clf.original_name: clf for clf in classifications}
+    by_set = any(clf.contig_set for clf in classifications)
 
     # Pass 1: chromosome-assigned contigs.  An extra copy of a region already
     # spanned by every set (a chrom_assigned contig shorter than the
     # chromosome can be one) would duplicate sequence in the pseudomolecule.
     assigned_contigs: Set[str] = set()
     for clf in classifications:
-        if clf.subgenome_basis == "extra_copy":
+        if clf.subgenome_basis == "extra_copy" or (by_set and not clf.contig_set):
             continue
         if clf.classification == "chrom_assigned" and clf.assigned_ref_id:
             grp = clf.query_subgenome_grp or 1
@@ -823,7 +829,7 @@ def _group_contigs_by_haplotype(
         )
         if clf.classification != "chrom_fragment" and not is_rdna_candidate:
             continue
-        if clf.subgenome_basis == "extra_copy":
+        if clf.subgenome_basis == "extra_copy" or (by_set and not clf.contig_set):
             continue
 
         ref_id = clf.assigned_ref_id or best_ref.get(clf.original_name, "")
@@ -831,7 +837,15 @@ def _group_contigs_by_haplotype(
             continue
 
         available_grps = ref_groups.get(ref_id)
-        if not available_grps:
+        if by_set:
+            # The given set decides, whatever the other sets hold.  A
+            # synteny-placed rDNA contig (no subgenome inference ran on it)
+            # takes the number of its set on this reference, if any.
+            target_grp = clf.query_subgenome_grp or _set_group(
+                classifications, ref_id, clf.contig_set)
+            if target_grp is None:
+                continue
+        elif not available_grps:
             # No chrom_assigned contig for this reference — the chromosome survives
             # only as fragments.  Seed a scaffold group from the fragment's own
             # inferred subgenome group so reference-guided scaffolding can still
@@ -861,6 +875,31 @@ def _group_contigs_by_haplotype(
 # ---------------------------------------------------------------------------
 # Built-in fallback scaffolder
 # ---------------------------------------------------------------------------
+
+def _set_group(
+    classifications: List[ContigClassification], ref_id: str, label: Optional[str],
+) -> Optional[int]:
+    """Scaffold group of contig set *label* on *ref_id*: the group of its
+    chromosome contigs there, else None."""
+    for clf in classifications:
+        if (clf.contig_set == label and clf.assigned_ref_id == ref_id
+                and clf.classification in ("chrom_assigned", "chrom_fragment")
+                and clf.query_subgenome_grp):
+            return clf.query_subgenome_grp
+    return None
+
+
+def _no_contig_set(classifications: List[ContigClassification]) -> Set[str]:
+    """Chromosome contigs in no given set, when contig sets are given
+    (``--contig-sets``); they are not joined to any set's scaffold."""
+    if not any(clf.contig_set for clf in classifications):
+        return set()
+    return {
+        clf.original_name for clf in classifications
+        if clf.classification in ("chrom_assigned", "chrom_fragment")
+        and not clf.contig_set
+    }
+
 
 def _builtin_scaffold(
     contig_names: List[str],
@@ -1797,7 +1836,10 @@ def scaffold_chromosomes(
 ) -> Tuple[Dict[str, str], List[str], Dict[str, Tuple[float, float, float]]]:
     """Produce scaffolded chromosome pseudomolecules.
 
-    Groups contigs by (reference chromosome, haplotype group).  In each
+    Groups contigs by (reference chromosome, haplotype group): the query
+    subgenome set, or the given contig set (``--contig-sets``; contigs of
+    no set are then not joined, ``scaffold_exclusion`` =
+    ``no_contig_set``).  In each
     group, fragments are first placed into input scaffold gaps of the
     group's chrom_assigned contigs where the reference brackets them
     (``_place_fragments_in_gaps``).  Then the group:
@@ -1874,6 +1916,12 @@ def scaffold_chromosomes(
     for clf in classifications:
         if clf.original_name in own_copies:
             clf.scaffold_exclusion = "own_assembly_copy"
+    no_set = _no_contig_set(classifications)
+    for clf in classifications:
+        if clf.original_name in no_set:
+            clf.scaffold_exclusion = "no_contig_set"
+    if no_set:
+        logger.info(f"Not joining {len(no_set)} chromosome contig(s) in no contig set")
     if any(
         c.classification == "chrom_fragment" and c.redundancy_cov is not None
         for c in classifications
@@ -2234,7 +2282,8 @@ def scaffold_chromosomes(
             name, clf.original_name, query_seqs, contig_orientations,
             all_scaffolded, all_agp,
             log_label=(
-                "sister-placed, not joined" if clf.original_name in no_join
+                "in no contig set, not joined" if clf.original_name in no_set
+                else "sister-placed, not joined" if clf.original_name in no_join
                 else f"copy of {own_copies[clf.original_name]}, not joined:"
                 if clf.original_name in own_copies
                 else f"within {out_of_order[clf.original_name]} on the reference, not joined:"

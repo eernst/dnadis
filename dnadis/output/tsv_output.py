@@ -143,6 +143,7 @@ def write_contig_summary_tsv(
         "chromosome_scale_basis",
         "query_subgenome",
         "subgenome_basis",
+        "contig_set",
         "ref_copy",
         "ref_piece",
         "seq_identity_vs_ref",
@@ -326,6 +327,7 @@ def write_contig_summary_tsv(
             scale_basis = clf.chromosome_scale_basis if clf and clf.chromosome_scale_basis else ""
             query_subgenome = clf.query_subgenome if clf and clf.query_subgenome else ""
             subgenome_basis = clf.subgenome_basis if clf and clf.subgenome_basis else ""
+            contig_set = clf.contig_set if clf and clf.contig_set else ""
             ref_copy = str(clf.ref_copy) if clf and clf.ref_copy is not None else ""
             ref_piece = str(clf.ref_piece) if clf and clf.ref_piece is not None else ""
             seq_identity = f"{clf.seq_identity_vs_ref:.6f}" if clf and clf.seq_identity_vs_ref is not None else ""
@@ -415,6 +417,7 @@ def write_contig_summary_tsv(
                         scale_basis,
                         query_subgenome,
                         subgenome_basis,
+                        contig_set,
                         ref_copy,
                         ref_piece,
                         seq_identity,

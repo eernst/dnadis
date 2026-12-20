@@ -18,7 +18,7 @@ import statistics
 
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple, Union
+from typing import Dict, List, Mapping, Optional, Set, Tuple, Union
 
 from dnadis.alignment.external_tools import get_minimap2_exe, run_minimap2
 from dnadis.detection.rearrangements import mark_fission_pieces
@@ -823,6 +823,7 @@ def assign_ref_copies(
     classifications: List['ContigClassification'],
     ref_footprints: Dict[Tuple[str, str], List[Tuple[int, int]]],
     min_overlap: float = _COPY_MIN_REF_OVERLAP,
+    contig_sets: Optional[Mapping[str, str]] = None,
 ) -> None:
     """Group each reference's chrom_assigned contigs into copies.
 
@@ -834,7 +835,10 @@ def assign_ref_copies(
     ``ref_copy`` (1 = the copy holding the largest footprint) on
     chrom_assigned contigs and clears it on all others.  A contig with no
     footprint on its reference (e.g. placed there by sister anchoring) cannot
-    be placed in a copy and keeps ``ref_copy`` None.
+    be placed in a copy and keeps ``ref_copy`` None.  With *contig_sets*
+    (contig -> set label), a contig joins only a copy of its own set (or of
+    no set, when it is in none): pieces of two sets that tile a reference
+    are two copies.
     """
     by_ref: Dict[str, List[ContigClassification]] = defaultdict(list)
     for clf in classifications:
@@ -852,10 +856,13 @@ def assign_ref_copies(
             -_footprint_bp(c, ref_footprints), -c.contig_len, c.original_name,
         ))
         copies: List[List[ContigClassification]] = []
+        sets = contig_sets or {}
         for clf in clfs:
             fp = fps[clf.original_name]
             best = None  # (overlap with the copy, copy index)
             for i, members in enumerate(copies):
+                if sets.get(members[0].original_name) != sets.get(clf.original_name):
+                    continue
                 overlap = max(_footprint_overlap(fp, fps[m.original_name]) for m in members)
                 if overlap < min_overlap and (best is None or overlap < best[0]):
                     best = (overlap, i)
@@ -1442,6 +1449,90 @@ def infer_query_subgenomes(
             clf.query_subgenome = f"s{cluster + 1}"
 
 
+def apply_contig_sets(
+    classifications: List[ContigClassification],
+    contig_sets: Mapping[str, str],
+    set_labels: List[str],
+    qr_best_chain_ident: Dict[Tuple[str, str], float],
+    ref_footprints: Optional[Dict[Tuple[str, str], List[Tuple[int, int]]]] = None,
+) -> None:
+    """Query subgenome sets from a given contig set assignment (``--contig-sets``).
+
+    Replaces :func:`infer_query_subgenomes` when the sets are given: close
+    copies of each chromosome (two lineage sets of one subgenome, or two
+    haplotypes) do not separate by identity to the reference.  Every contig
+    gets ``contig_set`` (its label, or None).  Chromosome contigs of a set
+    get ``subgenome_basis`` ``contig_set``; on a reference subgenome holding
+    chromosome contigs of two or more sets, sets are numbered in
+    *set_labels* order (``query_subgenome`` ``s<k>``,
+    ``query_subgenome_grp`` k), and with one set they stay unsuffixed
+    (group 1).  A chromosome contig of no set gets no group (basis
+    ``no_contig_set``; scaffolding does not join it).  A fragment whose
+    reference region a copy of its own set already covers keeps its set
+    name but is an ``extra_copy``, as in :func:`infer_query_subgenomes`.
+    """
+    for clf in classifications:
+        clf.contig_set = contig_sets.get(clf.original_name)
+    chrom_clfs = [
+        c for c in classifications
+        if c.classification in ("chrom_assigned", "chrom_fragment") and c.assigned_ref_id
+    ]
+    for clf in chrom_clfs:
+        ident = qr_best_chain_ident.get((clf.original_name, clf.assigned_ref_id), 0.0)
+        if ident > 0:
+            clf.seq_identity_vs_ref = ident
+
+    # Sets present on each reference subgenome, numbered in the given order.
+    sg_sets: Dict[Optional[str], Set[str]] = defaultdict(set)
+    for clf in chrom_clfs:
+        if clf.contig_set is not None:
+            sg_sets[split_chrom_subgenome(clf.assigned_ref_id)[1]].add(clf.contig_set)
+    number: Dict[Tuple[Optional[str], str], int] = {}
+    for sg, present in sg_sets.items():
+        ordered = [s for s in set_labels if s in present]
+        for k, label in enumerate(ordered, start=1):
+            number[(sg, label)] = k
+        if len(ordered) > 1:
+            logger.info(
+                f"Contig sets on reference subgenome {sg or 'default'}: "
+                + ", ".join(f"{label} = s{k}" for k, label in enumerate(ordered, start=1))
+            )
+
+    by_ref_set: Dict[Tuple[str, Optional[str]], List[ContigClassification]] = defaultdict(list)
+    for clf in chrom_clfs:
+        by_ref_set[(clf.assigned_ref_id, clf.contig_set)].append(clf)
+    n_extra = 0
+    n_unset = 0
+    for (ref_id, label), clfs in by_ref_set.items():
+        if label is None:
+            for clf in clfs:
+                clf.query_subgenome = None
+                clf.query_subgenome_grp = None
+                clf.subgenome_basis = "no_contig_set"
+            n_unset += len(clfs)
+            continue
+        sg = split_chrom_subgenome(ref_id)[1]
+        k = number[(sg, label)]
+        split = len(sg_sets[sg]) > 1
+        copies = _subgenome_copies(clfs, ref_footprints)
+        copy_ids = {id(c) for c in copies}
+        for clf in clfs:
+            clf.query_subgenome = f"s{k}" if split else None
+            clf.query_subgenome_grp = k if split else 1
+            clf.subgenome_basis = "contig_set"
+            if id(clf) in copy_ids or clf.ref_piece is not None or ref_footprints is None:
+                continue
+            if _copies_covering_fragment(clf, copies, ref_id, ref_footprints):
+                clf.subgenome_basis = "extra_copy"
+                n_extra += 1
+    if n_extra:
+        logger.info(f"Contig sets: {n_extra} chromosome contig(s) repeat a region a copy "
+                    "of their own set covers (extra_copy, not scaffolded)")
+    if n_unset:
+        logger.info(f"Contig sets: {n_unset} chromosome contig(s) in no set "
+                    "(not joined in scaffolds)")
+
+
 # ----------------------------
 # Contig naming
 # ----------------------------
@@ -1750,6 +1841,8 @@ def classify_all_contigs(
     fragment_debris_min_identity: Optional[float] = None,
     circular_contigs: Optional[Set[str]] = None,
     circular_known: bool = False,
+    contig_sets: Optional[Mapping[str, str]] = None,
+    contig_set_labels: Optional[List[str]] = None,
 ) -> List[ContigClassification]:
     """Classify all contigs and assign confidence levels.
 
@@ -1835,6 +1928,11 @@ def classify_all_contigs(
         chrom_debris_hits: Dict of contig -> DebrisHit from chromosome debris detection
         other_debris_hits: Dict of contig -> DebrisHit from reference/protein detection
         synteny_mode: "protein" or "nucleotide" — controls confidence criteria
+        contig_sets: Contig -> set label (``--contig-sets``).  A fragment of
+            a set is redundant only with chromosome contigs of its set, copies
+            form within a set, and the sets replace subgenome inference
+            (:func:`apply_contig_sets`).
+        contig_set_labels: The set labels in order (s1, s2, ...).
 
     Returns:
         List of ContigClassification objects with assigned names, categories, and confidence levels
@@ -2227,16 +2325,24 @@ def classify_all_contigs(
 
     # Seed anchor footprints with chrom_assigned contigs (per reference), then
     # grow greedily as longer fragments are kept, so a smaller fragment
-    # contained within a kept larger fragment is also caught.
-    anchor_intervals: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
+    # contained within a kept larger fragment is also caught.  With contig
+    # sets, a fragment of a set is compared with the anchors of its set only
+    # (copies of another set are expected); key (ref, None) holds every
+    # anchor, for fragments of no set.
+    sets = contig_sets or {}
+    anchor_intervals: Dict[Tuple[str, Optional[str]], List[Tuple[int, int]]] = defaultdict(list)
+
+    def _add_anchor(contig: str, ref_id: str, fp: List[Tuple[int, int]]) -> None:
+        keys = {(ref_id, None), (ref_id, sets.get(contig))}
+        for key in keys:
+            merged, _ = merge_intervals(anchor_intervals.get(key, []) + fp)
+            anchor_intervals[key] = merged
+
     for clf in classifications:
         if clf.classification == "chrom_assigned" and clf.assigned_ref_id:
             fp = ref_footprints.get((clf.original_name, clf.assigned_ref_id))
             if fp:
-                anchor_intervals[clf.assigned_ref_id].extend(fp)
-    for rid in list(anchor_intervals):
-        merged, _ = merge_intervals(anchor_intervals[rid])
-        anchor_intervals[rid] = merged
+                _add_anchor(clf.original_name, clf.assigned_ref_id, fp)
 
     # Candidates: best_ref present (passed the gate), sub-threshold length, not
     # already classified.  Longest-first so greedy anchor growth is stable.
@@ -2258,7 +2364,8 @@ def classify_all_contigs(
         ident = 0.0
         if ev.qr_best_chain_ident:
             ident = float(ev.qr_best_chain_ident.get((contig, ref_id), 0.0) or 0.0)
-        containment = _containment_fraction(fp, anchor_intervals.get(ref_id, []))
+        containment = _containment_fraction(
+            fp, anchor_intervals.get((ref_id, sets.get(contig)), []))
         contig_len = query_lengths.get(contig, 0)
 
         is_redundant = (
@@ -2331,8 +2438,7 @@ def classify_all_contigs(
             n_fragment += 1
             # Grow the anchor set so smaller contained fragments are caught
             if fp:
-                merged, _ = merge_intervals(anchor_intervals.get(ref_id, []) + fp)
-                anchor_intervals[ref_id] = merged
+                _add_anchor(contig, ref_id, fp)
         classified_contigs.add(contig)
 
     if n_fragment or n_fragment_debris:
@@ -2424,13 +2530,20 @@ def classify_all_contigs(
                 "circular_element (circular, not organelle/rDNA/cobiont/chromosome)"
             )
 
-    assign_ref_copies(classifications, ref_footprints)
+    assign_ref_copies(classifications, ref_footprints, contig_sets=contig_sets)
     mark_fission_pieces(classifications, ev.macro_block_rows, ref_lengths or {},
                         telomere_results, min_cover=chr_scale_threshold)
     demote_split_copies(classifications, ref_footprints)
 
-    # Infer query subgenomes when multiple contigs map to same reference.
-    if ev.qr_best_chain_ident:
+    # Query subgenome sets: given (--contig-sets), else inferred when
+    # multiple contigs map to the same reference.
+    if contig_sets:
+        apply_contig_sets(
+            classifications, contig_sets,
+            contig_set_labels or list(dict.fromkeys(contig_sets.values())),
+            ev.qr_best_chain_ident or {}, ref_footprints=ref_footprints,
+        )
+    elif ev.qr_best_chain_ident:
         cluster_scores, fit_pairs = subgenome_cluster_scores(ev, query_lengths)
         infer_query_subgenomes(
             classifications=classifications,

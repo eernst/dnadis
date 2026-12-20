@@ -29,6 +29,24 @@ PATH_DESTS = frozenset({
 GUESSED_PATH_DESTS = frozenset({"rdna_ref", "miniprot", "compleasm_path"})
 # Options whose values are NAME=PATH items.
 NAME_PATH_DESTS = frozenset({"hic", "hic_agp", "assembly_agp", "assembly_agp_baseline"})
+# --contig-sets: [NAME=]FILE or [NAME=]haplotypes items.
+CONTIG_SET_DESTS = frozenset({"contig_sets"})
+
+
+def absolute_contig_sets_value(value: Any) -> Any:
+    """``--contig-sets`` items with FILE made absolute (``haplotypes`` kept)."""
+    from dnadis.utils.contig_sets import HAPLOTYPES
+
+    if isinstance(value, (list, tuple)):
+        return [absolute_contig_sets_value(v) for v in value]
+    if not isinstance(value, str):
+        return value
+    name, sep, spec = value.partition("=")
+    if not sep:
+        name, spec = "", value
+    if spec == HAPLOTYPES:
+        return value
+    return f"{name}{sep}{absolute_path_value(spec)}"
 
 
 def absolute_name_path_value(value: Any) -> Any:
@@ -79,6 +97,8 @@ def recorded_settings(args) -> Dict[str, Any]:
             value = absolute_path_value(value, guess=dest in GUESSED_PATH_DESTS)
         elif dest in NAME_PATH_DESTS:
             value = absolute_name_path_value(value)
+        elif dest in CONTIG_SET_DESTS:
+            value = absolute_contig_sets_value(value)
         out[dest] = _jsonable(value)
     return out
 
