@@ -8,6 +8,8 @@ reports.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -18,8 +20,10 @@ from dnadis.models import (
     PhylogenyResult,
     ReferenceContext,
 )
+from dnadis.detection.compleasm import MAX_SELECT_WORKERS
 from dnadis.phylogeny.busco_extraction import (
     LeafBuscos,
+    LeafSelector,
     build_assembly_leaves,
     build_outgroup_leaves,
     build_outgroup_only_leaves,
@@ -111,7 +115,12 @@ def run_phylogeny(
                 f"outgroup will be resolved against built leaves after the tree is built."
             )
 
-    leaves: List[LeafBuscos] = []
+    # Each leaf's hits are chosen from its own contigs' alignments, in parallel
+    # across assemblies (a few minutes each: compleasm analyze reads the
+    # leaf's share of the miniprot alignments; with --cluster, one job per
+    # assembly).
+    select = LeafSelector(phylo_dir / "busco_leaves", executor, cluster_config)
+    builds = []   # (kind, name, callable)
     for r in results:
         compleasm_for_phylo = r.compleasm_full or r.compleasm_chrs
         if compleasm_for_phylo is None or compleasm_for_phylo.full_table_path is None:
@@ -121,43 +130,25 @@ def run_phylogeny(
             )
             continue
         if r.assembly_name == outgroup_asm_name:
-            og_leaves, og_status = build_outgroup_leaves(
+            builds.append(("outgroup", r.assembly_name, partial(
+                build_outgroup_leaves,
                 assembly_name=r.assembly_name,
                 classifications=r.classifications,
                 compleasm_result=compleasm_for_phylo,
                 ref_lengths_norm=ref_ctx.ref_lengths_norm,
                 min_ref_assignment=args.phylo_outgroup_min_ref_assignment,
-            )
-            if og_status == "haploid_pooled":
-                logger.info(
-                    f"Outgroup {r.assembly_name!r}: detected c=1; pooled all "
-                    f"single-copy BUSCOs into one leaf regardless of chromosome assignment"
-                )
-            elif og_status == "polyploid_filtered":
-                kept_sgs = sorted({lb.leaf.ref_subgenome for lb in og_leaves if lb.leaf.ref_subgenome})
-                logger.info(
-                    f"Outgroup {r.assembly_name!r}: c>=2; retained subgenome(s) "
-                    f"{kept_sgs} with ref-chromosome-assignment quality >= "
-                    f"{args.phylo_outgroup_min_ref_assignment:.0%}; other subgenomes dropped"
-                )
-            elif og_status == "polyploid_unusable":
-                logger.warning(
-                    f"Outgroup {r.assembly_name!r}: c>=2 but no reference subgenome reached "
-                    f"the assignment-quality threshold ({args.phylo_outgroup_min_ref_assignment:.0%}). "
-                    f"This usually means the outgroup is too divergent for subgenome "
-                    f"separation against this reference.  Excluding it from the tree; "
-                    f"phylogeny will proceed unrooted unless --phylo-outgroup matches another taxon."
-                )
-            leaves.extend(og_leaves)
+                select=select,
+            )))
         else:
-            leaves.extend(build_assembly_leaves(r.assembly_name, r.classifications, compleasm_for_phylo))
+            builds.append(("assembly", r.assembly_name, partial(
+                build_assembly_leaves, r.assembly_name, r.classifications,
+                compleasm_for_phylo, select=select)))
 
     # Phylogeny-only outgroups (--phylo-outgroup-only): these ran a minimal
     # compleasm-only pipeline and are absent from `results`, so they never
     # reach the comparison/pairwise/report code paths.  They contribute leaves
     # here (with subgenomes split from their own contig names) and root the
     # tree below.
-    outgroup_only_names: set = set()
     for og in (outgroup_results or []):
         if og.compleasm is None or og.compleasm.full_table_path is None:
             logger.warning(
@@ -165,16 +156,53 @@ def run_phylogeny(
                 f"excluding from phylogeny"
             )
             continue
-        og_leaves = build_outgroup_only_leaves(og.assembly_name, og.compleasm)
-        if not og_leaves:
-            continue
-        outgroup_only_names.add(og.assembly_name)
-        labels = [lb.leaf.label for lb in og_leaves]
-        logger.info(
-            f"Phylogeny-only outgroup {og.assembly_name!r}: "
-            f"{len(og_leaves)} leaf(s) {labels} (subgenomes from contig names)"
-        )
-        leaves.extend(og_leaves)
+        builds.append(("outgroup_only", og.assembly_name, partial(
+            build_outgroup_only_leaves, og.assembly_name, og.compleasm, select=select)))
+
+    use_jobs = bool(cluster_config and cluster_config.enabled)
+    # locally each selection runs one process per leaf
+    n_workers = len(builds) if use_jobs else max(1, min(args.threads, MAX_SELECT_WORKERS) // 2)
+    with ThreadPoolExecutor(max_workers=max(1, min(len(builds), n_workers))) as pool:
+        built = list(pool.map(lambda b: b[2](), builds))
+
+    leaves: List[LeafBuscos] = []
+    outgroup_only_names: set = set()
+    for (kind, name, _), out in zip(builds, built):
+        if kind == "assembly":
+            leaves.extend(out)
+        elif kind == "outgroup":
+            og_leaves, og_status = out
+            if og_status == "haploid_pooled":
+                logger.info(
+                    f"Outgroup {name!r}: detected c=1; pooled all "
+                    f"single-copy BUSCOs into one leaf regardless of chromosome assignment"
+                )
+            elif og_status == "polyploid_filtered":
+                kept_sgs = sorted({lb.leaf.ref_subgenome for lb in og_leaves if lb.leaf.ref_subgenome})
+                logger.info(
+                    f"Outgroup {name!r}: c>=2; retained subgenome(s) "
+                    f"{kept_sgs} with ref-chromosome-assignment quality >= "
+                    f"{args.phylo_outgroup_min_ref_assignment:.0%}; other subgenomes dropped"
+                )
+            elif og_status == "polyploid_unusable":
+                logger.warning(
+                    f"Outgroup {name!r}: c>=2 but no reference subgenome reached "
+                    f"the assignment-quality threshold ({args.phylo_outgroup_min_ref_assignment:.0%}). "
+                    f"This usually means the outgroup is too divergent for subgenome "
+                    f"separation against this reference.  Excluding it from the tree; "
+                    f"phylogeny will proceed unrooted unless --phylo-outgroup matches another taxon."
+                )
+            leaves.extend(og_leaves)
+        else:
+            if not out:
+                continue
+            outgroup_only_names.add(name)
+            labels = [lb.leaf.label for lb in out]
+            logger.info(
+                f"Phylogeny-only outgroup {name!r}: "
+                f"{len(out)} leaf(s) {labels} (subgenomes from contig names)"
+            )
+            leaves.extend(out)
 
     ref_labels: List[str] = []
     if ref_compleasm_future is not None:
@@ -184,7 +212,7 @@ def run_phylogeny(
             logger.warning(f"Reference compleasm failed: {e}")
             ref_compleasm = None
         if ref_compleasm is not None:
-            ref_leaves = build_reference_leaves(reference_name, ref_compleasm)
+            ref_leaves = build_reference_leaves(reference_name, ref_compleasm, select=select)
             if len(ref_leaves) > 1:
                 logger.info(
                     f"Reference is polyploid: split into {len(ref_leaves)} per-subgenome "

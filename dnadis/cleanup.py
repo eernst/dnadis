@@ -36,8 +36,8 @@ logger = get_logger("cleanup")
 # translated_protein.fasta).  The .done markers go with the outputs they
 # vouch for, so a forced compleasm rerun does not skip those steps.
 # miniprot_contigs.txt stays, with each subset's selection.inputs.json, so
-# the BUSCO hits chosen per contig subset (compleasm_chrs, compleasm_non_chrs)
-# are still reused; new subsets fall back to the run's table.
+# the BUSCO hits chosen per contig subset (compleasm_chrs, the species-tree
+# leaves) are still reused; new subsets fall back to the run's table.
 _COMPLEASM_BULK = [
     "miniprot_output.gff", "hmmer_output", "detected_genes.gff",
     "gene_marker.fasta", "full_table.tsv", "miniprot.done", "hmmsearch.done",

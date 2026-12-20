@@ -4,7 +4,8 @@ The species-tree pipeline in `dnadis/phylogeny/` builds a leaf for every
 `(assembly, reference_subgenome, query_subgenome)` combination and chooses
 the BUSCOs that are single-copy *within each leaf*.  Compleasm's global
 `Complete`/`Duplicated` label is **not** what governs that decision — it is
-recomputed per leaf from the rows in `full_table_busco_format.tsv`.
+recomputed per leaf from the rows of the leaf's own
+`full_table_busco_format.tsv` (see [Hits chosen per leaf](#hits-chosen-per-leaf)).
 
 This document explains how the same BUSCO appears differently in each
 ploidy combination, so the per-leaf accounting matches biological intent.
@@ -73,6 +74,27 @@ threshold (`--phylo-min-busco-completeness`, default 50 %) drops nearly
 every leaf.  Recomputing per-leaf counts fixes this without changing the
 threshold's semantics: it still means "≥ 50 % of the lineage's BUSCOs
 present exactly once in this leaf".
+
+## Hits chosen per leaf
+
+The table above describes compleasm's output when it reports every copy.
+It does not always: per BUSCO, compleasm keeps the hits of the protein that
+scores best in hmmsearch and, of those, the copies within 20% of the best
+(`--min_diff`).  A homeolog copy that scores lower, or that only another of
+the BUSCO's proteins aligns to, is left out of the whole-assembly table, and
+so are chromosome copies outscored by a haplotig.  Leaves would then miss
+BUSCOs their own sequence carries.
+
+Each leaf therefore gets its own selection: compleasm's selection step
+(`compleasm analyze`) runs on the leaf's contigs' share of the run's miniprot
+alignments and hmmsearch results, in
+`{output_dir}/phylogeny/busco_leaves/<label>.<run digest>/`
+(`busco_extraction.LeafSelector`; with `--cluster`, one job per assembly).
+Nothing is aligned or searched again.  Not covered: miniprot aligns a
+protein to further copies only within 95% of its best alignment score, so a
+copy below that has no alignment to choose.  A run whose contigs all lie in
+one leaf keeps the run's table, as does a run whose alignments `dnadis
+cleanup` removed (with a warning).
 
 ## Supermatrix construction
 

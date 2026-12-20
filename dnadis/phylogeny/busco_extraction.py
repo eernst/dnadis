@@ -11,11 +11,12 @@ the reference are placed on the same footing.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from dnadis.models import CompleasmResult, ContigClassification
 from dnadis.utils.io_utils import file_exists_and_valid
@@ -178,13 +179,107 @@ def parse_full_table(path: Path) -> List[BuscoHit]:
     return hits
 
 
-def _leaf_for_contig(
-    contig_to_leaf: Dict[str, LeafId],
-    contig: Optional[str],
-) -> Optional[LeafId]:
-    if contig is None:
-        return None
-    return contig_to_leaf.get(contig)
+LeafOf = Callable[[str], Optional[LeafId]]
+# (compleasm run, contig -> leaf) -> (leaf, hit) pairs chosen per leaf, or
+# None for the run's own table
+LeafSelect = Callable[[CompleasmResult, LeafOf], Optional[List[Tuple[LeafId, BuscoHit]]]]
+
+
+class LeafSelector:
+    """Chooses each leaf's BUSCO hits from its own contigs' alignments
+    (:func:`dnadis.detection.compleasm.select_compleasm`, one folder per leaf
+    under *root*).
+
+    The run's table holds, per BUSCO, the hits compleasm chose over the whole
+    assembly, so a leaf whose copy scores below another leaf's copy (a
+    homeolog) or a haplotig's loses it there.  Returns ``None`` (the caller
+    uses the run's table) when a selection cannot be made, or when one leaf
+    holds every contig, where the run's own choice is the leaf's.
+
+    With *cluster_config* enabled, each run's selection is a job of
+    *executor*; the contigs' leaves are decided here, since they read the
+    run's reference naming settings.
+    """
+
+    def __init__(self, root: Path, executor=None, cluster_config=None):
+        self.root = root
+        self.executor = executor
+        self.cluster_config = cluster_config
+
+    def __call__(self, source: CompleasmResult,
+                 leaf_of: LeafOf) -> Optional[List[Tuple[LeafId, BuscoHit]]]:
+        from dnadis.detection.compleasm import _lineage_dir, miniprot_contigs, select_compleasm
+
+        lineage_dir = _lineage_dir(source)
+        universe = miniprot_contigs(lineage_dir) if lineage_dir else None
+        if not universe:
+            return None
+        leaf_by_contig = {c: leaf_of(c) for c in universe}
+        leaf_ids = {leaf for leaf in leaf_by_contig.values() if leaf is not None}
+        if len(leaf_ids) == 1 and None not in leaf_by_contig.values():
+            return None
+        by_label = {leaf.label: leaf for leaf in leaf_ids}
+        tag = hashlib.sha1(str(Path(source.summary_path).resolve()).encode()).hexdigest()[:8]
+        out_dirs = {label: self.root / f"{label}.{tag}" for label in by_label}
+        groups = {c: leaf.label for c, leaf in leaf_by_contig.items() if leaf is not None}
+        try:
+            if self.executor is not None and self.cluster_config is not None \
+                    and self.cluster_config.enabled:
+                from dnadis.utils.resource_estimation import estimate_busco_selection_resources
+                spec = estimate_busco_selection_resources(len(out_dirs), self.cluster_config)
+                selected = self.executor.submit(
+                    select_compleasm, source, groups, out_dirs, workers=spec.cores,
+                    resource_spec=spec).result()
+            else:
+                selected = select_compleasm(source, groups, out_dirs, workers=len(out_dirs))
+        except Exception as e:
+            logger.warning(f"Species tree: BUSCO hits of {sorted(by_label)} taken from the "
+                           f"whole-assembly table ({e})")
+            return None
+        if any(r is None or r.full_table_path is None for r in selected.values()):
+            logger.warning(f"Species tree: BUSCO hits of {sorted(by_label)} taken from the "
+                           "whole-assembly table")
+            return None
+        pairs: List[Tuple[LeafId, BuscoHit]] = []
+        for label, result in selected.items():
+            for h in parse_full_table(result.full_table_path):
+                if h.status in _INCLUDE_STATUSES and h.contig is not None:
+                    pairs.append((by_label[label], h))
+        return pairs
+
+
+def _leaf_hits(compleasm_result: CompleasmResult, leaf_of: LeafOf,
+               select: Optional[LeafSelect]) -> List[Tuple[LeafId, BuscoHit]]:
+    """(leaf, hit) pairs: chosen per leaf by *select*, else the run's table
+    rows on each leaf's contigs."""
+    if select is not None:
+        chosen = select(compleasm_result, leaf_of)
+        if chosen is not None:
+            return chosen
+    pairs = []
+    for h in parse_full_table(compleasm_result.full_table_path):
+        if h.status not in _INCLUDE_STATUSES or h.contig is None:
+            continue
+        leaf = leaf_of(h.contig)
+        if leaf is not None:
+            pairs.append((leaf, h))
+    return pairs
+
+
+def _leaves_from_hits(pairs: Iterable[Tuple[LeafId, BuscoHit]],
+                      compleasm_result: CompleasmResult) -> List[LeafBuscos]:
+    leaves_by_id: Dict[LeafId, LeafBuscos] = {}
+    for leaf, h in pairs:
+        lb = leaves_by_id.setdefault(
+            leaf,
+            LeafBuscos(
+                leaf=leaf,
+                translated_protein_path=compleasm_result.translated_protein_path,
+                n_lineage_total=compleasm_result.n_total,
+            ),
+        )
+        lb.hits_by_busco.setdefault(h.busco_id, []).append(h)
+    return list(leaves_by_id.values())
 
 
 def _query_set_labels(
@@ -216,6 +311,7 @@ def build_assembly_leaves(
     assembly_name: str,
     classifications: Iterable[ContigClassification],
     compleasm_result: CompleasmResult,
+    select: Optional[LeafSelect] = None,
 ) -> List[LeafBuscos]:
     """Split a query assembly's BUSCO hits into per-subgenome leaves.
 
@@ -271,30 +367,14 @@ def build_assembly_leaves(
         contig_to_leaf[clf.new_name] = leaf
         contig_to_leaf[clf.original_name] = leaf
 
-    hits = parse_full_table(compleasm_result.full_table_path)
-    leaves_by_id: Dict[LeafId, LeafBuscos] = {}
-    for h in hits:
-        if h.status not in _INCLUDE_STATUSES:
-            continue
-        leaf = _leaf_for_contig(contig_to_leaf, h.contig)
-        if leaf is None:
-            continue
-        lb = leaves_by_id.setdefault(
-            leaf,
-            LeafBuscos(
-                leaf=leaf,
-                translated_protein_path=compleasm_result.translated_protein_path,
-                n_lineage_total=compleasm_result.n_total,
-            ),
-        )
-        lb.hits_by_busco.setdefault(h.busco_id, []).append(h)
-
-    return list(leaves_by_id.values())
+    return _leaves_from_hits(
+        _leaf_hits(compleasm_result, contig_to_leaf.get, select), compleasm_result)
 
 
 def build_reference_leaves(
     reference_name: str,
     compleasm_result: CompleasmResult,
+    select: Optional[LeafSelect] = None,
 ) -> List[LeafBuscos]:
     """Build one leaf per reference subgenome.
 
@@ -315,32 +395,24 @@ def build_reference_leaves(
         logger.warning("Reference compleasm has no full_table; cannot include reference in tree")
         return []
 
-    leaves_by_id: Dict[LeafId, LeafBuscos] = {}
     hits = [h for h in parse_full_table(compleasm_result.full_table_path)
             if h.status in _INCLUDE_STATUSES and h.contig is not None]
     # In a reference with subgenome suffixes, unsuffixed sequences (sex
     # chromosomes, unplaced scaffolds) belong to no subgenome leaf.
     polyploid_ref = any(split_chrom_subgenome(h.contig)[1] != "NA" for h in hits)
-    for h in hits:
-        _, ref_sg = split_chrom_subgenome(h.contig)
+
+    def leaf_of(contig: str) -> Optional[LeafId]:
+        _, ref_sg = split_chrom_subgenome(contig)
         # split_chrom_subgenome returns "NA" (string) for monoploid refs;
         # normalise that to None so the leaf label stays bare "reference_name"
         # rather than "reference_name_NA".
         if ref_sg == "NA":
             if polyploid_ref:
-                continue
+                return None
             ref_sg = None
-        leaf_id = LeafId(assembly=reference_name, ref_subgenome=ref_sg)
-        lb = leaves_by_id.setdefault(
-            leaf_id,
-            LeafBuscos(
-                leaf=leaf_id,
-                translated_protein_path=compleasm_result.translated_protein_path,
-                n_lineage_total=compleasm_result.n_total,
-            ),
-        )
-        lb.hits_by_busco.setdefault(h.busco_id, []).append(h)
-    return list(leaves_by_id.values())
+        return LeafId(assembly=reference_name, ref_subgenome=ref_sg)
+
+    return _leaves_from_hits(_leaf_hits(compleasm_result, leaf_of, select), compleasm_result)
 
 
 def filter_leaves_by_completeness(
@@ -452,6 +524,7 @@ def ref_assignment_quality_by_subgenome(
 def build_outgroup_only_leaves(
     assembly_name: str,
     compleasm_result: CompleasmResult,
+    select: Optional[LeafSelect] = None,
 ) -> List[LeafBuscos]:
     """Build leaves for a phylogeny-only outgroup (``--phylo-outgroup-only``).
 
@@ -475,30 +548,17 @@ def build_outgroup_only_leaves(
         )
         return []
 
-    leaves_by_id: Dict[LeafId, LeafBuscos] = {}
-    for h in parse_full_table(compleasm_result.full_table_path):
-        if h.status not in _INCLUDE_STATUSES:
-            continue
-        if h.contig is None:
-            continue
+    def leaf_of(contig: str) -> Optional[LeafId]:
         # The outgroup may be a dnadis chrs.fasta, whose fission pieces
         # (chr1A_p1) belong to their chromosome's subgenome.
-        _, query_sg = split_chrom_subgenome(h.contig, dnadis_name=True)
+        _, query_sg = split_chrom_subgenome(contig, dnadis_name=True)
         # "NA" (string) means no subgenome suffix; normalise to None so the
         # leaf label stays bare "assembly_name" rather than "assembly_name_NA".
         if query_sg == "NA":
             query_sg = None
-        leaf_id = LeafId(assembly=assembly_name, query_subgenome=query_sg)
-        lb = leaves_by_id.setdefault(
-            leaf_id,
-            LeafBuscos(
-                leaf=leaf_id,
-                translated_protein_path=compleasm_result.translated_protein_path,
-                n_lineage_total=compleasm_result.n_total,
-            ),
-        )
-        lb.hits_by_busco.setdefault(h.busco_id, []).append(h)
-    return list(leaves_by_id.values())
+        return LeafId(assembly=assembly_name, query_subgenome=query_sg)
+
+    return _leaves_from_hits(_leaf_hits(compleasm_result, leaf_of, select), compleasm_result)
 
 
 def build_outgroup_leaves(
@@ -507,6 +567,7 @@ def build_outgroup_leaves(
     compleasm_result: CompleasmResult,
     ref_lengths_norm: Dict[str, int],
     min_ref_assignment: float = 0.5,
+    select: Optional[LeafSelect] = None,
 ) -> Tuple[List[LeafBuscos], str]:
     """Build leaves for a designated outgroup with relaxed chrom-assigned rules.
 
@@ -568,21 +629,6 @@ def build_outgroup_leaves(
         contig_to_leaf[clf.new_name] = leaf
         contig_to_leaf[clf.original_name] = leaf
 
-    leaves_by_id: Dict[LeafId, LeafBuscos] = {}
-    for h in hits:
-        if h.status not in _INCLUDE_STATUSES:
-            continue
-        leaf = _leaf_for_contig(contig_to_leaf, h.contig)
-        if leaf is None:
-            continue
-        lb = leaves_by_id.setdefault(
-            leaf,
-            LeafBuscos(
-                leaf=leaf,
-                translated_protein_path=compleasm_result.translated_protein_path,
-                n_lineage_total=compleasm_result.n_total,
-            ),
-        )
-        lb.hits_by_busco.setdefault(h.busco_id, []).append(h)
-
-    return list(leaves_by_id.values()), "polyploid_filtered"
+    leaves = _leaves_from_hits(
+        _leaf_hits(compleasm_result, contig_to_leaf.get, select), compleasm_result)
+    return leaves, "polyploid_filtered"
