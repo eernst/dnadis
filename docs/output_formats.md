@@ -543,7 +543,7 @@ Multi-assembly runs with read depth only (`{prefix}_chromosome_depth_hist.tsv`):
 
 ## reference.compleasm_summary.tsv
 
-With `--compleasm-lineage` (and not `--skip-compleasm`), compleasm also runs once per dnadis run on the whole reference FASTA, with the queries' lineage, `--compleasm-library` and `--compleasm-path`, in `{output_dir}/reference/compleasm/` (with `--cluster` as a SLURM job beside the assemblies' jobs). A rerun reuses its `summary.txt`. The species tree takes its reference leaf from the same run. Like a query's, the full table is split into two subsets, written in compleasm format to `reference/compleasm_chrs/` and `reference/compleasm_non_chrs/`:
+With `--compleasm-lineage` (and not `--skip-compleasm`), compleasm also runs once per dnadis run on the whole reference FASTA, with the queries' lineage, `--compleasm-library` and `--compleasm-path`, in `{output_dir}/reference/compleasm/` (with `--cluster` as a SLURM job beside the assemblies' jobs). A rerun reuses its `summary.txt`. The species tree takes its reference leaf from the same run. Like a query's, the run gives two subsets their own results, each with its BUSCO hits chosen again from its own sequences (`compleasm analyze` on their alignments), written in compleasm format to `reference/compleasm_chrs/` and `reference/compleasm_non_chrs/`:
 
 - `chrs`: nuclear chromosomes (`kind` = `nuclear` in `ref_lengths.tsv`), the counterpart of a query's `chrom_assigned` + `chrom_fragment` contigs;
 - `non_chrs`: every other reference sequence (unplaced scaffolds, organelles).
@@ -555,7 +555,7 @@ With `--compleasm-lineage` (and not `--skip-compleasm`), compleasm also runs onc
 | `reference` | string | `--reference-name`, else the reference FASTA's stem |
 | `compleasm_lineage` | string | Lineage as compleasm reports it (e.g. `poales_odb10`) |
 | `compleasm_chrs_N` | integer | BUSCOs in the lineage |
-| `compleasm_chrs_S`, `_D`, `_F`, `_I`, `_M` | float | Single-copy, duplicated, fragmented, interspersed and missing BUSCOs on the nuclear chromosomes (% of N; `I` is always 0 in a derived subset) |
+| `compleasm_chrs_S`, `_D`, `_F`, `_I`, `_M` | float | Single-copy, duplicated, fragmented, interspersed and missing BUSCOs on the nuclear chromosomes (% of N; `I` is 0 where a subset was taken from the whole-reference table, after `dnadis cleanup` removed the alignments) |
 | `compleasm_non_chrs_N`, `_S`, `_D`, `_F`, `_I`, `_M` | | The same for the other reference sequences |
 
 The assembly report adds a "Reference chromosomes" row to its BUSCO Completeness table, and the comparison report a first row for the reference (both subsets), so a query's missing or duplicated BUSCOs can be read against the reference's. Without the file (compleasm off or unavailable, the reference job failed, or a run made before it existed) the tables have no reference row.

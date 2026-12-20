@@ -699,6 +699,15 @@ class CompleasmResult:
     summary_path: Path
     full_table_path: Optional[Path] = None
     translated_protein_path: Optional[Path] = None
+    # The executable of the run and a library with its lineage's cutoffs
+    # (copied beside the run), which re-selecting hits on a subset of its
+    # contigs (compleasm analyze) uses
+    compleasm_exe: Optional[str] = None
+    library_path: Optional[str] = None
+    # A subset's result taken from the run's table rather than chosen again
+    # from its own contigs' hits (BUSCOs whose best copy lies elsewhere count
+    # as missing)
+    from_run_table: bool = False
 
     def summary_line(self) -> str:
         """One-line summary string for logging (e.g. 'S:85.3% D:7.0% F:3.9% M:3.1%')."""

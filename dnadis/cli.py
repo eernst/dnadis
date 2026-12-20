@@ -2397,12 +2397,9 @@ def _run_assembly_phases(
     if can_compleasm:
         logger.phase("Phase 15: Compleasm (BUSCO completeness) evaluation")
 
-        # Run compleasm once on the full assembly; chrs/non_chrs views are
-        # derived post-hoc by joining the full_table with ContigClassification.
-        # This is cheaper than two parallel runs and keeps a single source of
-        # truth — the per-leaf phylogeny pipeline uses the same full_table and
-        # is no longer blind to BUSCOs that happened to land on
-        # chrom_unassigned/debris/unclassified contigs.
+        # Run compleasm once on the full assembly; the chrs/non_chrs results
+        # choose each split's hits again from its own contigs' alignments
+        # (compleasm analyze), without aligning again.
         compleasm_threads = args.threads
         if use_cluster:
             from dnadis.utils.resource_estimation import estimate_compleasm_resources
@@ -2415,8 +2412,12 @@ def _run_assembly_phases(
         # time or memory limit, an unreadable table) must not cost the
         # classified outputs written in the next phases.
         try:
-            compleasm_full_future = executor.submit(
-                run_compleasm,
+            from dnadis.detection.compleasm import chromosome_length_split, run_compleasm_split
+            compleasm_future = executor.submit(
+                run_compleasm_split,
+                chromosome_length_split(classifications),
+                work_dir / "compleasm_chrs",
+                work_dir / "compleasm_non_chrs",
                 fasta=qry,
                 output_dir=work_dir / "compleasm_full",
                 lineage=args.compleasm_lineage,
@@ -2425,21 +2426,22 @@ def _run_assembly_phases(
                 compleasm_exe=args.compleasm_path,
                 resource_spec=compleasm_spec if use_cluster else None,
             )
-            compleasm_full_result = compleasm_full_future.result()
+            (compleasm_full_result, compleasm_chrs_result,
+             compleasm_non_chrs_result) = compleasm_future.result()
 
             if compleasm_full_result is not None:
                 logger.done(f"Compleasm full:     {compleasm_full_result.summary_line()}")
-                from dnadis.detection.compleasm import derive_chrs_non_chrs_compleasm
-                compleasm_chrs_result, compleasm_non_chrs_result = derive_chrs_non_chrs_compleasm(
-                    full_result=compleasm_full_result,
-                    classifications=classifications,
-                    chrs_out_dir=work_dir / "compleasm_chrs",
-                    non_chrs_out_dir=work_dir / "compleasm_non_chrs",
-                )
                 if compleasm_chrs_result:
                     logger.done(f"Compleasm chrs:     {compleasm_chrs_result.summary_line()}")
                 if compleasm_non_chrs_result:
                     logger.done(f"Compleasm non-chrs: {compleasm_non_chrs_result.summary_line()}")
+                if any(r is not None and r.from_run_table
+                       for r in (compleasm_chrs_result, compleasm_non_chrs_result)):
+                    logger.warning(
+                        "BUSCO hits of chromosome-length and other contigs taken from the "
+                        "whole-assembly table (its alignments removed, or compleasm analyze "
+                        "failed): a BUSCO whose best copy lies in the other set counts as "
+                        "missing")
         except Exception as e:
             logger.warning(f"Compleasm failed; continuing without BUSCO results: {e}")
             compleasm_chrs_result = compleasm_non_chrs_result = None

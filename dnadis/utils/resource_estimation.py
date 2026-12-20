@@ -438,7 +438,9 @@ def estimate_compleasm_resources(
     qry_bp = estimate_fasta_bp(fasta_path)
     # compleasm/miniprot: memory scales modestly with genome size
     mem_gb = max(4.0, qry_bp * 4 / 1e9 + 2.0)
-    time_min = _scale_time(30, qry_bp)
+    # the job also chooses the chromosome and other contigs' hits again
+    # (compleasm analyze per set, in parallel: ~12 min for a 2.3 Gb assembly)
+    time_min = _scale_time(30, qry_bp) + _scale_time(5, qry_bp)
 
     spec = ResourceSpec(
         cores=min(16, config.max_threads),
