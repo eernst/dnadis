@@ -55,7 +55,7 @@ dependencies:
 
   # --- R base + visualization ---
   - r-base
-  - r-ggplot2
+  - r-ggplot2>=3.5
   - r-dplyr
   - r-readr
   - r-stringr

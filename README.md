@@ -112,7 +112,7 @@ No user configuration is required. The feature runs automatically whenever multi
 - [compleasm](https://github.com/huangnengCSU/compleasm) - BUSCO completeness evaluation (requires `--compleasm-lineage`; install in a **separate conda environment** due to dependency conflicts — see below)
 - [MAFFT](https://mafft.cbrc.jp/alignment/software/), [trimAl](https://github.com/inab/trimal), [IQ-TREE](http://www.iqtree.org/) - per-gene protein alignment, trimming, and maximum-likelihood tree inference for the cross-assembly species tree (multi-assembly mode with `--compleasm-lineage`; skip with `--skip-phylogeny`)
 - R [ggtree](https://bioconductor.org/packages/ggtree/) (+ [ape](https://cran.r-project.org/package=ape)) - species-tree visualization in the comparison report (falls back to a Newick-path note if absent)
-- R with ggplot2, dplyr, readr, stringr, tibble, tidyr, patchwork, ggnewscale, pacman - visualization (enabled by default; skip with `--skip-plot`)
+- R with ggplot2 (≥ 3.5), dplyr, readr, stringr, tibble, tidyr, patchwork, ggnewscale, pacman - visualization (enabled by default; skip with `--skip-plot`)
 - rmarkdown + pandoc - unified HTML report generation (enabled by default; skip with `--skip-plot`)
 
 ### Conda environment
@@ -132,7 +132,7 @@ Alternatively, create the environment manually:
 conda create -n dnadis -c conda-forge -c bioconda \
     python=3.14 intervaltree \
     miniprot gffread blast mm2plus 'tidk>=0.5.0' \
-    r-base r-ggplot2 r-dplyr r-readr r-stringr r-tibble r-tidyr \
+    r-base 'r-ggplot2>=3.5' r-dplyr r-readr r-stringr r-tibble r-tidyr \
     r-patchwork r-ggnewscale r-pacman r-ggiraph r-htmlwidgets r-scales \
     r-gt r-gtextras r-svglite r-xml2 r-rmarkdown r-ggridges \
     r-colorspace r-ggokabeito r-ggrepel r-showtext r-sysfonts \
@@ -151,7 +151,7 @@ conda create -n dnadis -c conda-forge -c bioconda \
     samtools mosdepth isa-l \
     centrifuger taxonkit infernal cd-hit \
     executorlib pysqa h5py \
-    r-base r-ggplot2 r-dplyr r-readr r-stringr r-tibble r-tidyr \
+    r-base 'r-ggplot2>=3.5' r-dplyr r-readr r-stringr r-tibble r-tidyr \
     r-patchwork r-ggnewscale r-pacman r-ggiraph r-htmlwidgets r-scales \
     r-gt r-gtextras r-svglite r-xml2 r-rmarkdown r-ggridges \
     r-colorspace r-ggokabeito r-ggrepel r-showtext r-sysfonts \
