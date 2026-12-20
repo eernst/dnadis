@@ -108,6 +108,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from dnadis.alignment.external_tools import get_minimap2_exe
 from dnadis.misjoin.junctions import (
+    ANY_SUBGENOME,
     COPY_SWITCH,
     Junction,
     chromosome_number,
@@ -225,10 +226,12 @@ class SisterAssembly:
         return f"{self.name}_{c.group}" if c.group else self.name
 
     def units(self, subgenomes: Sequence[str]) -> Dict[str, Set[str]]:
-        """unit label -> contig names of the given subgenomes."""
+        """unit label -> contig names of the given subgenomes (all with
+        ``ANY_SUBGENOME``)."""
         out: Dict[str, Set[str]] = defaultdict(set)
+        every = ANY_SUBGENOME in subgenomes
         for c in self.contigs.values():
-            if c.subgenome in subgenomes:
+            if every or c.subgenome in subgenomes:
                 out[self._label(c)].add(c.name)
         return dict(out)
 
@@ -277,6 +280,12 @@ class SisterAssembly:
             else:
                 return False
         return passed > 0 or not split
+
+
+def holds_subgenome(held: Set[str], subgenomes: Sequence[str]) -> bool:
+    """Whether a sister holding *held* subgenomes holds one of *subgenomes*
+    (any, with ``ANY_SUBGENOME``)."""
+    return ANY_SUBGENOME in subgenomes or bool(held.intersection(subgenomes))
 
 
 def load_sister(a: AssemblyOutputs, min_block_bp: int = 10_000) -> Optional[SisterAssembly]:

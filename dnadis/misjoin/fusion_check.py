@@ -22,6 +22,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from dnadis.misjoin import identify as idf
 from dnadis.misjoin import sisters as sis
+from dnadis.misjoin.junctions import HIC_DROP
 from dnadis.output.tsv_output import REARRANGEMENT_MISJOIN_COLUMNS
 from dnadis.utils.logging_config import get_logger
 
@@ -62,11 +63,12 @@ def _int(v: Optional[str]) -> Optional[int]:
 def junction_for_fusion(
     row: Dict[str, str], calls: List[idf.JunctionCall],
 ) -> Optional[idf.JunctionCall]:
-    """The junction call between the fusion's two chromosomes on its contig."""
+    """The junction call between the fusion's two chromosomes on its contig
+    (a reference junction: Hi-C drop candidates are not fusion junctions)."""
     pair = {row["assigned_ref_id"].lower(), (row.get("partner_ref_id") or "").lower()}
     cands = [
         jc for jc in calls
-        if jc.junction.contig == row["original_name"]
+        if jc.junction.contig == row["original_name"] and jc.junction.kind != HIC_DROP
         and {jc.junction.left.ref_id.lower(), jc.junction.right.ref_id.lower()} == pair
     ]
     if not cands:

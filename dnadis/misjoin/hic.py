@@ -312,15 +312,17 @@ def _join_rows(ah: AssemblyHic, gaps_bed: Dict[str, List[Tuple[int, int]]]) -> L
 
 
 def test_points(calls: Sequence, ah: AssemblyHic,
-                gaps_bed: Dict[str, List[Tuple[int, int]]], tol: int) -> List[JoinRow]:
-    """Hi-C evidence at every break of *calls* (``jc.hic``) and every input
-    join; returns the join rows, those at a junction break carrying its call.
+                gaps_bed: Dict[str, List[Tuple[int, int]]], tol: int,
+                joins: bool = True) -> List[JoinRow]:
+    """Hi-C evidence at every break of *calls* (``jc.hic``) and, with
+    *joins*, every input join; returns the join rows, those at a junction
+    break carrying its call.
 
     A junction break's window may use its side runs (it tests the switch
     between the two chromosomes); a join's window stops at the neighboring
     joins and breaks, so that it tests that join alone."""
     ev = ah.evidence
-    rows = _join_rows(ah, gaps_bed)
+    rows = _join_rows(ah, gaps_bed) if joins else []
     points: List[he.Point] = []
     # junction breaks
     for jc in calls:
@@ -366,6 +368,14 @@ def test_points(calls: Sequence, ah: AssemblyHic,
         if r.call is not None:
             r.evidence = r.call.hic[r.break_index]
     return rows
+
+
+def call_rows_of(calls: Sequence, kind: str) -> List[JoinRow]:
+    """One row per break of *calls* (tested by ``test_points``), for
+    ``hic_joins.tsv``."""
+    return [JoinRow(jc.junction.contig, b.lo, b.hi, kind, call=jc, break_index=i,
+                    evidence=jc.hic[i] if i < len(jc.hic) else None)
+            for jc in calls for i, b in enumerate(jc.breaks)]
 
 
 # ---------------------------------------------------------------------------

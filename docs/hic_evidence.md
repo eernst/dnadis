@@ -1,7 +1,9 @@
 # Hi-C and AGP evidence (design note)
 
 Status: phases 1–2 implemented (`dnadis/hic/`, `dnadis/misjoin/hic.py`); phase 3 implemented in
-`dnadis/hic/joins.py` and `dnadis/hic/scaffold_joins.py` (see "As implemented" under phase 3).
+`dnadis/hic/joins.py` and `dnadis/hic/scaffold_joins.py` (see "As implemented" under phase 3);
+misjoin candidates from contact drops (phase 2b) in `HicEvidence.scan_drops()` and
+`dnadis/misjoin/drops.py`.
 
 ## Why
 
@@ -193,6 +195,78 @@ it they are reviewed. Hi-C still never breaks a join by itself.
   1 Mb), the unique contacts, obs/exp, the percentile of obs/exp among all end pairs of the
   assembly, and whether each end is the other's best partner. This is a coverage-normalized
   end-link table, and the scoring primitive phase 3 uses.
+
+## Phase 2b: misjoin candidates from contact drops
+
+Junctions come from switches between reference chromosomes or copies along a contig's macro
+blocks, and Hi-C only scores junctions already proposed. A misjoined segment that barely aligns to
+the reference (a head of another lineage's chromosome, with a few tens of kb aligned over several
+hundred kb) gives no junction, and was missed. YaHS contig error correction finds such joins where
+cis contacts drop inside a contig, but alone it is unsafe: in one test assembly most of its cuts
+fell in continuous sequence that dozens of HiFi reads span. So contact drops only propose
+candidates; sisters and reads decide them.
+
+**Scan** (`HicEvidence.scan_drops()`, per input sequence):
+
+* Every fine-bin boundary (5 kb) of a contig of a nuclear class (not organelle, rDNA, cobiont or
+  circular-element contigs, whose own structure is no misjoin of the chromosomes) inside a
+  stretch between gaps and AGP joins, at least
+  `--hic-candidate-min-side` (100 kb) from both ends of the stretch, and not within
+  `repeat_edge_tol` (2 kb) of a gap or join (those are tested in `hic_joins.tsv`).
+* At the smallest window (100 kb, clipped to the room on each side), a boundary drops by the
+  verdict rule of phase 2 on unique pairs (`n` < 0.1 × the controls' median and < their 5th
+  percentile, with power, and unique plus low pairs < 0.3 × the controls' any-MAPQ median).
+* Where a unique flank is below `--hic-anchor-min-ratio` of the controls' (sequence placed at low
+  MAPQ, as between near-identical copies), pairs at any MAPQ are used instead, against the
+  controls' any-MAPQ median times the coverage of the two flanks at any MAPQ relative to the
+  controls' (each capped at 1, each at least `drop_min_flank`, 0.2): a flank with a fifth of the
+  usual pairs still contacts the other side at a fifth of the usual rate when the join is real.
+  These candidates are flagged `hic_drop_low_mapq`.
+* Adjacent dropping boundaries form one drop, placed at the lowest ratio (ties: nearest the middle
+  of the run).
+* A drop is kept only when it holds at the largest window too (1 Mb, clipped to the room; halved
+  down to about twice the smallest while the controls are too few, as on sequences shorter than two
+  windows). Missing sequence or a local hole in mappability lowers the near contacts only; a join
+  of unrelated sequence lowers the far ones as well. The 100 kb test alone proposed many local
+  drops that 1 Mb supports.
+
+**Candidates** (`misjoin/drops.py:propose()`): drops within the smallest window of a reference
+junction's interval on the same contig are left out (that junction is tested there already). Each
+remaining drop becomes a junction of type `hic_drop` (`<contig>:h<n>`), its interval the drop's
+run of boundaries. Each side is the contig from the drop to the nearest gap, junction interval,
+other drop or contig end; its chromosome is the reference chromosome with the most macro-block bp
+on it (any block size: such a head often carries 10–30 kb of its source chromosome). A side with no
+macro block has no chromosome (empty `left_ref`/`right_ref`, subgenome `*`): sisters of every
+subgenome test it, and the coverage test (`--min-chrom-frac`) is skipped for it.
+
+**Calls.** Sisters, reads, read power, tandem arrays and telomeres as for any junction (`decide()`,
+`apply_reads()`, `apply_read_power()`); a candidate without sister evidence is `hic_only` rather than
+`reference_only`. Hi-C proposed it, so its own contradiction is reported (`hic_verdict`, a
+`hic_joins.tsv` row of kind `hic_drop`) but not applied: no `hic_contradicts` lift, and
+`apply_read_power()` does not take it as confirmed. A `break` stands only on reads that split it
+(`reads_split`, `reads_one_edge`: `high`), or, where sisters contradict it, on reads absent where a
+real join would have them (`reads_absent`: `high`). Any other `break` becomes `review` (`low`, flag
+`hic_drop_unconfirmed`), and without sister contradiction a candidate is `review` unless reads
+split it.
+
+**Separation.** Candidates are kept apart from reference junctions throughout: their own sister
+query and probe files (`hic_regions.*`, `hic_probes.*` in the work folder), Hi-C pass and appended
+rows. Partners, borrowed read verdicts, short inserts and nested runs concern reference junctions
+only. A candidate's read-power controls stay out of every junction's interval; a reference
+junction's ignore the candidates. The calls of reference junctions are the same with and without
+candidates. `--no-hic-candidates`
+(`--misjoin-no-hic-candidates` in `assess`, `[misjoin] hic_candidates`) turns the scan off.
+
+**Validation.** On the misjoin evaluation set (assemblies with known chimeras and with YaHS cuts in
+continuous sequence, both checked with HiFi reads), the scan found both chimeras the reference
+junctions missed, each a head that barely aligns, one of them only by pairs at any MAPQ. It
+proposed none at the continuous sites, and few other candidates beyond those near existing
+junctions. A version without the 1 Mb persistence test, or with the any-MAPQ class unscaled by flank
+coverage, either proposed many local drops or missed the low-MAPQ chimera. With the implemented
+calls, no reference junction's row changed there or on read-backed sets without Hi-C. One of the two
+chimeras is reviewed (it lies in a tandem array, where reads are uninformative); at the other, about
+as many reads run through the drop as split there, so the read rules keep it, as they would a
+reference junction with the same reads.
 
 ## Phase 3: scaffold (second round)
 

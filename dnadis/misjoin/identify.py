@@ -6,7 +6,8 @@ Per target assembly:
    switches between two copies of one chromosome (a reference stretch that
    occurs twice along the contig), from ``<asm>.macro_blocks.tsv``
    (``junctions.py``; ``junction_type`` ``chromosome_switch`` or
-   ``copy_switch``).
+   ``copy_switch``); with Hi-C, also drops of cis contacts inside a contig
+   (``drops.py``; ``hic_drop``, called apart from the others).
 2. Sister evidence (when the results folder, or ``--sister-results``, holds
    other assemblies): the junction neighbourhoods are aligned against every
    other assembly's chromosome contigs (``sisters.py``).
@@ -53,6 +54,8 @@ Calls (``call`` column) and the default ``action``:
     No sister evidence: the reference alone cannot tell a misjoin from a
     structural variant, or from a segment whose location differs between
     the reference's lineage and the assembly's.
+``hic_only`` (review)
+    A ``hic_drop`` candidate without sister evidence.
 
 A telomere repeat array of ``telomere_min_bp`` or more near the break whose
 chromosome end faces the break (``telomere_side``) means a chromosome end
@@ -146,11 +149,14 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from dnadis.detection.telomere import DEFAULT_TELOMERE_MOTIF, telomere_arrays
+from dnadis.misjoin import drops
 from dnadis.misjoin import hic as mh
 from dnadis.misjoin import reads as rd
 from dnadis.misjoin import sisters as sis
 from dnadis.misjoin.junctions import (
     COPY_SWITCH,
+    HIC_DROP,
+    Block,
     Junction,
     find_junctions,
     find_partners,
@@ -211,6 +217,7 @@ class IdentifyParams:
     ref_span_gate: bool = True
     read_partners: bool = True
     read_partner_max_ref_dist: int = 200_000
+    hic_candidates: bool = True
     # precaution (see apply_read_power)
     break_scaffold_gaps: bool = False
     keep_scaffold_gaps: bool = False
@@ -242,6 +249,9 @@ def check_params(p: IdentifyParams) -> None:
         raise ValueError(f"--min-expected-reads ({p.min_expected_reads}) must not be negative")
     if p.power_reach <= 0:
         raise ValueError(f"--power-reach ({p.power_reach}) must be positive")
+    if p.hic.evidence.drop_min_side < 2 * p.hic.index.fine_bin:
+        raise ValueError(f"--hic-candidate-min-side ({p.hic.evidence.drop_min_side:,}) must be "
+                         f"at least two Hi-C bins ({2 * p.hic.index.fine_bin:,} bp)")
     if 0 < p.min_copy_repeat_bp <= p.sisters.carry_tol:
         # a sister holding one copy would chain the two flanks as one
         raise ValueError(
@@ -283,6 +293,7 @@ class JunctionCall:
     power: List[Optional[rd.ReadPower]] = field(default_factory=list)   # per break
     hic: List = field(default_factory=list)       # per break: hic.evidence.PointEvidence
     agp_edit: str = ""                             # curator_join | curator_break
+    hic_drop: object = None                        # hic.evidence.Drop of a hic_drop junction
 
 
 # ---------------------------------------------------------------------------
@@ -993,6 +1004,8 @@ def _fmt(v) -> str:
 def _evidence_text(jc: JunctionCall) -> str:
     parts = []
     j = jc.junction
+    if j.kind == HIC_DROP:
+        parts.append(drops.evidence_text(jc.hic_drop))
     if j.kind == COPY_SWITCH and j.repeat is not None:
         r = j.repeat
         ident = ""
@@ -1015,7 +1028,7 @@ def _evidence_text(jc: JunctionCall) -> str:
             f"{n['absent']} absent"
         )
     else:
-        parts.append("reference only")
+        parts.append("no sister evidence" if j.kind == HIC_DROP else "reference only")
     if "same_genotype_lacks_sequence" in jc.flags:
         parts.append("a same-genotype contradiction not counted: one side stops short "
                      "of the other sisters' chains")
@@ -1337,7 +1350,8 @@ def _query_files(
     plan = []
     for name in sorted(sisters):
         sgs = sisters[name].subgenomes
-        mine = [r for r in regions if r.assembly != name and sgs.intersection(r.subgenomes)
+        mine = [r for r in regions if r.assembly != name
+                and sis.holds_subgenome(sgs, r.subgenomes)
                 and name not in (derived or {}).get(r.assembly, ())]
         if not mine:
             continue
@@ -1605,6 +1619,24 @@ def _copy_switch_hits(
     return {name: sis.parse_sister_paf(paf, by_name) for name, paf in pafs.items()}
 
 
+
+def _with_drops(calls: List[JunctionCall], dcalls: List[JunctionCall]) -> List[JunctionCall]:
+    """*calls* in their order, each contig's Hi-C drop calls (by position)
+    after its last one; drops of contigs without a reference junction last."""
+    by_contig: Dict[str, List[JunctionCall]] = {}
+    for jc in sorted(dcalls, key=lambda jc: (jc.junction.contig, jc.junction.start)):
+        by_contig.setdefault(jc.junction.contig, []).append(jc)
+    last = {jc.junction.contig: i for i, jc in enumerate(calls)}
+    out: List[JunctionCall] = []
+    for i, jc in enumerate(calls):
+        out.append(jc)
+        if last[jc.junction.contig] == i:
+            out.extend(by_contig.pop(jc.junction.contig, []))
+    for c in sorted(by_contig):
+        out.extend(by_contig[c])
+    return out
+
+
 def identify(
     inputs: IdentifyInputs,
     work_dir: Path,
@@ -1631,21 +1663,27 @@ def identify(
     gaps, junctions at curator joins are kept, and Hi-C verdicts apply
     (``hic.py``); ``<name>.hic_joins.tsv``, ``<name>.hic_ends.tsv`` and
     ``<name>.agp_edits.tsv`` go to *out_dirs* (default: each assembly's
-    folder).
+    folder).  With a Hi-C BAM and ``params.hic_candidates``, drops of cis
+    contacts inside contigs are proposed as junctions too (``drops.py``);
+    their calls follow their contig's others (``_with_drops()``).
     """
     check_params(params)
     junctions: Dict[str, List[Junction]] = {}
     partners: Dict[str, Dict[str, str]] = {}
     matches: Dict[str, Dict[str, List[Tuple[int, str, str]]]] = {}
+    blocks_of: Dict[str, Dict[str, List[Block]]] = {}
+    scanned: Dict[str, Optional[Set[str]]] = {}
     for name in sorted(inputs.targets):
         a = inputs.targets[name]
         _, chromosomes = read_reference_lengths(a.directory.parent)
-        js = find_junctions(read_macro_blocks(a.macro_blocks, chromosomes),
+        blocks_of[name] = read_macro_blocks(a.macro_blocks, chromosomes)
+        js = find_junctions(blocks_of[name],
                             params.min_block_bp, params.min_side_bp, params.ref_span_gate,
                             params.min_copy_repeat_bp, params.min_copy_side_bp,
                             params.min_copy_repeat_frac, params.max_insert_bp)
         joins = (matching_joins(js, params.read_partner_max_ref_dist)
                 if params.read_partners and name in inputs.bams else {})
+        scanned[name] = None
         if contigs is not None:
             keep = set(contigs.get(name, set()))
             by_id = {j.junction_id: j for j in js}
@@ -1656,12 +1694,43 @@ def identify(
             keep |= {by_id[pid].contig for jid, pid in find_partners(
                 js, params.partner_max_ref_dist).items() if by_id[jid].contig in keep}
             js = [j for j in js if j.contig in keep]
+            scanned[name] = keep
         junctions[name] = js
         partners[name] = find_partners(js, params.partner_max_ref_dist)
         matches[name] = joins
         n_copy = sum(j.kind == COPY_SWITCH for j in js)
         logger.info(f"{name}: {len(js)} junctions ({n_copy} copy switches) in "
                     f"{len({j.contig for j in js})} contigs")
+
+    gaps = {name: read_gaps(inputs.targets[name].path("gaps.bed")) for name in junctions}
+    gaps_bed = {name: {c: list(g) for c, g in gs.items()} for name, gs in gaps.items()}
+    hic: Dict[str, mh.AssemblyHic] = {}
+    for name in junctions:
+        hi = inputs.hic.get(name)
+        if hi is None or (hi.bam is None and hi.agp is None):
+            continue
+        out_dir = (out_dirs or {}).get(name, inputs.targets[name].directory)
+        hic[name] = mh.prepare(name, inputs.targets[name].directory, hi, params.hic, threads,
+                               executor, cluster_config, out_dir=out_dir, work_dir=work_dir)
+        for c, gs in hic[name].join_gaps().items():
+            gaps[name].setdefault(c, []).extend(gs)
+
+    # Hi-C drops inside contigs: junctions of their own
+    drop_js: Dict[str, List[Junction]] = {}
+    drop_of: Dict[str, Dict[str, object]] = {}
+    if params.hic_candidates:
+        for name in sorted(hic):
+            ah = hic[name]
+            if ah.evidence is None:
+                continue
+            scan = drops.scan_contigs(
+                sis.read_contig_summary(inputs.targets[name].contig_summary), scanned[name])
+            drop_js[name], drop_of[name] = drops.propose(
+                ah.evidence, ah.lengths, blocks_of[name], junctions[name], gaps[name],
+                params.repeat_edge_tol, scan)
+            n_low = sum(d.pairs == "any_mapq" for d in drop_of[name].values())
+            logger.info(f"{name}: {len(drop_js[name])} Hi-C contact drops inside contigs "
+                        f"away from reference junctions ({n_low} from pairs at any MAPQ)")
 
     sister_asms: Dict[str, sis.SisterAssembly] = {}
     if use_sisters:
@@ -1675,16 +1744,20 @@ def identify(
     repeats: Dict[Tuple[str, str], List[Tuple[int, int, int]]] = {}
     shared: Dict[Tuple[str, str], Tuple[int, int]] = {}
     seqs: Dict[Tuple[str, str], str] = {}
-    for name, js in junctions.items():
-        if js:
-            got = load_contig_sequences(inputs.targets[name], {j.contig for j in js},
-                                        inputs.fastas.get(name))
+    for name in junctions:
+        wanted = {j.contig for j in junctions[name] + drop_js.get(name, [])}
+        if wanted:
+            got = load_contig_sequences(inputs.targets[name], wanted, inputs.fastas.get(name))
             seqs.update({(name, c): s for c, s in got.items()})
-    if has_sisters and any(junctions.values()):
+
+    def sister_pass(js_by: Dict[str, List[Junction]], stem: str, probe_stem: str,
+                    what: str, with_partners: bool) -> None:
+        """Sister units of every junction of *js_by*, and the repeat copies
+        (and, *with_partners*, partner segments) around their breaks."""
         sp = params.sisters
-        regions = sis.build_regions(junctions, sp.flank)
-        plan = _query_files(sister_asms, regions, seqs, work_dir, "regions", inputs.derived)
-        logger.info(f"Aligning {len(regions)} junction regions to {len(plan)} sister assemblies")
+        regions = sis.build_regions(js_by, sp.flank)
+        plan = _query_files(sister_asms, regions, seqs, work_dir, stem, inputs.derived)
+        logger.info(f"Aligning {len(regions)} {what} to {len(plan)} sister assemblies")
         pafs = _run_alignments(plan, sister_asms, threads, jobs, copies=False,
                                executor=executor, cluster_config=cluster_config)
         # a sister whose alignment failed would count as absent everywhere
@@ -1692,14 +1765,14 @@ def identify(
             sister_asms.pop(failed, None)
         by_name = {r.name: r for r in regions}
         hits = {name: sis.parse_sister_paf(paf, by_name) for name, paf in pafs.items()}
-        copy_hits = _copy_switch_hits(junctions, regions, sister_asms, seqs, work_dir,
+        copy_hits = _copy_switch_hits(js_by, regions, sister_asms, seqs, work_dir,
                                       threads, jobs, inputs.derived, executor, cluster_config)
 
         # sister units per junction; probes around the break for repeat copies
         probes: List[sis.Region] = []
         probe_of: Dict[Tuple[str, str], str] = {}
         interval_of: Dict[Tuple[str, str], Tuple[int, int]] = {}
-        for name, js in junctions.items():
+        for name, js in js_by.items():
             for j in js:
                 region = sis.region_for(regions, name, j)
                 rh = {s: hits[s].get(region.name, []) for s in hits} if region else {}
@@ -1724,7 +1797,7 @@ def identify(
                     probes.append(r)
                 probe_of[key] = r.name
         if probes:
-            plan = _query_files(sister_asms, probes, seqs, work_dir, "probes", inputs.derived)
+            plan = _query_files(sister_asms, probes, seqs, work_dir, probe_stem, inputs.derived)
             logger.info(f"Counting sister copies around {len(probes)} breaks")
             pafs = _run_alignments(plan, sister_asms, threads, jobs, copies=True,
                                    executor=executor, cluster_config=cluster_config)
@@ -1734,25 +1807,24 @@ def identify(
                 pr = by_name[pname]
                 skip = {key[0]} | inputs.derived.get(key[0], set())
                 per_sister = {s: h.get(pname, []) for s, h in probe_hits.items()
-                              if s not in skip and set(pr.subgenomes) & sister_asms[s].subgenomes}
+                              if s not in skip and sis.holds_subgenome(
+                                  sister_asms[s].subgenomes, pr.subgenomes)}
                 prof = sis.copy_profile(per_sister, pr.start, pr.end, sp)
                 repeats[key] = sis.repeat_runs(prof, params.repeat_min_copies,
                                                params.shared_min_bp, sp.profile_bin)
-            shared.update(_partner_segments(junctions, partners, probe_of, interval_of,
-                                            by_name, seqs, work_dir, params))
+            if with_partners:
+                shared.update(_partner_segments(js_by, partners, probe_of, interval_of,
+                                                by_name, seqs, work_dir, params))
 
-    gaps = {name: read_gaps(inputs.targets[name].path("gaps.bed")) for name in junctions}
-    gaps_bed = {name: {c: list(g) for c, g in gs.items()} for name, gs in gaps.items()}
-    hic: Dict[str, mh.AssemblyHic] = {}
-    for name in junctions:
-        hi = inputs.hic.get(name)
-        if hi is None or (hi.bam is None and hi.agp is None):
-            continue
-        out_dir = (out_dirs or {}).get(name, inputs.targets[name].directory)
-        hic[name] = mh.prepare(name, inputs.targets[name].directory, hi, params.hic, threads,
-                               executor, cluster_config, out_dir=out_dir, work_dir=work_dir)
-        for c, gs in hic[name].join_gaps().items():
-            gaps[name].setdefault(c, []).extend(gs)
+    if has_sisters and any(junctions.values()):
+        sister_pass(junctions, "regions", "probes", "junction regions", True)
+    if has_sisters and any(drop_js.values()):
+        try:
+            sister_pass(drop_js, "hic_regions", "hic_probes", "Hi-C drop regions", False)
+        except RuntimeError as e:
+            logger.warning(f"Sister alignments of the Hi-C drops failed; they are called "
+                           f"without sisters: {e}")
+
     read_params = junction_read_params(params)
     out: Dict[str, List[JunctionCall]] = {}
     for name, js in junctions.items():
@@ -1766,7 +1838,8 @@ def identify(
         if bam is not None:
             # reads aligned to another assembly can share contig names
             # (hifiasm ptg000001l...); its lengths tell them apart
-            wrong = sorted({j.contig for j in js if j.contig in bam.references
+            wrong = sorted({j.contig for j in js + drop_js.get(name, [])
+                            if j.contig in bam.references
                             and bam.get_reference_length(j.contig) != j.contig_len})
             if wrong:
                 logger.warning(f"{name}: {inputs.bams[name]} was not aligned to this "
@@ -1786,8 +1859,18 @@ def identify(
             calls.append(jc)
         mark_short_inserts(calls, params.max_insert_bp)
         mark_nested_edges(calls)
+        dcalls = []
+        for j in drop_js.get(name, []):
+            key = (name, j.junction_id)
+            jc = decide(name, j, units.get(key, []), params, repeats.get(key, []),
+                        None, gaps[name].get(j.contig, []))
+            jc.hic_drop = drop_of[name].get(j.junction_id)
+            drops.mark(jc, jc.hic_drop)
+            mark_tandem(jc, seqs.get((name, j.contig)), params.reads)
+            mark_telomere(jc, seqs.get((name, j.contig)), params)
+            dcalls.append(jc)
         if bam is not None:
-            for jc in calls:
+            for jc in calls + dcalls:
                 evs = _call_read_evidence(bam, jc, repeats.get((name, jc.junction.junction_id), []),
                                           read_params, name)
                 if evs is not None:
@@ -1807,25 +1890,48 @@ def identify(
                         bam, jc, seqs.get((name, jc.junction.contig)),
                         gaps[name].get(jc.junction.contig, []),
                         _other_intervals(jc, calls), params, name)
-            for jc in calls:
+            for jc in dcalls:
+                if _needs_power(jc, False):
+                    jc.power = break_power(
+                        bam, jc, seqs.get((name, jc.junction.contig)),
+                        gaps[name].get(jc.junction.contig, []),
+                        _other_intervals(jc, calls + dcalls), params, name)
+            for jc in calls + dcalls:
                 mark_low_mapq_span(jc, params)
-            _warn_low_mapq(name, calls, haplotypes=_haplotypes_in_one_alignment(bam))
+            _warn_low_mapq(name, calls + dcalls, haplotypes=_haplotypes_in_one_alignment(bam))
             bam.close()
         ah = hic.get(name)
         if ah is not None and ah.evidence is not None:
             rows = mh.test_points(calls, ah, gaps_bed[name], params.repeat_edge_tol)
             for jc in calls:
                 mh.apply_hic(jc, params.keep_scaffold_gaps)
-            out_dir = (out_dirs or {}).get(name, inputs.targets[name].directory)
-            mh.write_joins_tsv(name, rows, ah, out_dir / f"{name}.hic_joins.tsv")
-            mh.write_ends_tsv(name, ah, out_dir / f"{name}.hic_ends.tsv")
             n = {v: sum(r.evidence is not None and r.evidence.verdict == v for r in rows)
                  for v in ("supports", "contradicts", "uninformative")}
-            logger.info(f"{name}: Hi-C at {len(rows)} input joins: {n['supports']} supported, "
+            n_rows = len(rows)
+            if dcalls:
+                # Hi-C proposed these: its verdicts are reported, not applied
+                mh.test_points(dcalls, ah, gaps_bed[name], params.repeat_edge_tol, joins=False)
+                rows = sorted(rows + mh.call_rows_of(dcalls, HIC_DROP),
+                              key=lambda r: (r.seq, r.start))
+            logger.info(f"{name}: Hi-C at {n_rows} input joins: {n['supports']} supported, "
                         f"{n['contradicts']} contradicted, {n['uninformative']} uninformative")
         for jc in calls:
             apply_read_power(jc, with_reads, params)
             mh.apply_curator(jc, ah, params.repeat_edge_tol)
             mh.mark_curator_breaks(jc, ah, params.repeat_edge_tol)
-        out[name] = calls
+        for jc in dcalls:
+            apply_read_power(jc, with_reads, params)
+            drops.apply_precaution(jc)
+            mh.apply_curator(jc, ah, params.repeat_edge_tol)
+            mh.mark_curator_breaks(jc, ah, params.repeat_edge_tol)
+        if ah is not None and ah.evidence is not None:
+            # after the read rules and curator edits: rows show the final calls
+            out_dir = (out_dirs or {}).get(name, inputs.targets[name].directory)
+            mh.write_joins_tsv(name, rows, ah, out_dir / f"{name}.hic_joins.tsv")
+            mh.write_ends_tsv(name, ah, out_dir / f"{name}.hic_ends.tsv")
+        if dcalls:
+            n_break = sum(jc.action == "break" for jc in dcalls)
+            logger.info(f"{name}: {len(dcalls)} Hi-C drop calls, {n_break} broken on read "
+                        f"evidence")
+        out[name] = _with_drops(calls, dcalls)
     return out
