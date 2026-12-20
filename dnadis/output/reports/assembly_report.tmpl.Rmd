@@ -1104,9 +1104,9 @@ y_tbl <- y_tbl %>%
   mutate(slot_mm = slot_mm,
          y_index = cumsum(slot_mm) - slot_mm / 2,
          y_pills = y_index - ref_block_mm(pill_mm) / 2)
+# (the color key below the panel adds its rows, after the key is known)
 comp_height_in <- max(3.5, panel_in(pill_mm))
 lower_height_in <- 2.2    # identity and chromosome-set support panels
-fig_height_in <- comp_height_in + lower_height_in
 pdf_width_in <- 7.2
 # The y axis is in mm: one data unit per mm of the panel (the HTML and PDF
 # versions are drawn at the same height)
@@ -1401,12 +1401,11 @@ if (nzchar(params$gaps_bed) && file.exists(params$gaps_bed)) {
 
 # Pills are mid grey inside a dark grey border (with subgenomes, the border
 # and telomere caps take the assigned subgenome's color), and alignments are
-# drawn light on them: blocks on the
-# contig's own chromosome light grey (blocks on a homeolog in that
-# subgenome's color), segments beside the macro blocks a grey between the
-# two, so blocks of other chromosomes in a rearrangement call, rDNA and gaps
-# stand out; blocks of other chromosomes outside the calls are drawn muted,
-# below the others.
+# drawn light on them: segments and macro blocks on the contig's own
+# chromosome light grey (on a homeolog in that subgenome's color), so blocks
+# of other chromosomes in a rearrangement call, rDNA and gaps stand out;
+# blocks of other chromosomes outside the calls are drawn muted, below the
+# others.
 #
 # The pill, its contents and the telomere caps are segments of one line
 # width centered on the pill's axis (contents narrower by the border on each
@@ -1421,12 +1420,27 @@ pill_col <- "grey62"   # unaligned stretches (the border stays grey30)
 pill_border_lw <- min(0.4, max(0.35, pill_lw * 0.14), pill_lw * 0.25)
 own_cols <- c(own = "grey88")
 block_cols <- c(own_cols, if (has_subgenomes) lighten(col_dark, 0.3))
-seg_cols <- c(own = "grey74",
-              if (has_subgenomes) lighten(lighten(col_dark, 0.3), 0.45))
 offtarget_col <- "red"
 offcall_col <- "#9C6B6B"
 rdna_col <- "#7B2D8E"
 gap_col <- "#EE8030"
+# Color key of what lies on the pills (homeologs, rDNA and gaps only where
+# drawn)
+key_homeologs <- sort(setdiff(unique(c(
+  as.character(seg_plot$fill_key[!seg_plot$off_target]),
+  as.character(macro_plot$fill_key[!macro_plot$off_target]))), "own"))
+pill_key_cols <- c("No hit" = pill_col, "Assigned chromosome" = own_cols[["own"]],
+                   setNames(block_cols[key_homeologs],
+                            paste("Homeolog", key_homeologs, recycle0 = TRUE)),
+                   "Other chr., in rearrangement call" = offtarget_col,
+                   "Other chr." = offcall_col,
+                   "rDNA" = if (nrow(rdna_plot) > 0) rdna_col,
+                   "Gap" = if (nrow(gap_plot) > 0) gap_col)
+# Two rows (one row of eight is wider than the PDF page); the panel is taller
+# by the key
+pill_key_rows <- 2
+comp_height_in <- comp_height_in + 0.42
+fig_height_in <- comp_height_in + lower_height_in
 
 # Build composition panel (interactive version for both PDF + girafe), in a
 # plot width_in wide
@@ -1479,11 +1493,8 @@ comp_plot <- function(width_in) {
                         macro_plot %>% filter(off_target, !in_call)),
               color = I(offcall_col)) +
   ggnewscale::new_scale_color() +
-  # Segments (own chromosome)
+  # Segments, then macro blocks over them (own chromosome)
   block_layer(seg_plot %>% filter(!off_target), color = fill_key) +
-  scale_color_manual(values = seg_cols, guide = "none", drop = FALSE) +
-  ggnewscale::new_scale_color() +
-  # Macro blocks (own chromosome)
   block_layer(macro_plot %>% filter(!off_target), color = fill_key) +
   scale_color_manual(values = block_cols, guide = "none", drop = FALSE) +
   # Segments and macro blocks of other chromosomes in a call
@@ -1494,6 +1505,16 @@ comp_plot <- function(width_in) {
   { if (nrow(rdna_plot) > 0) block_layer(rdna_plot, color = I(rdna_col)) } +
   # Scaffold gaps
   { if (nrow(gap_plot) > 0) block_layer(gap_plot, color = I(gap_col)) } +
+  # Color key: invisible squares at a pill's start carry the fill legend
+  geom_point(data = tibble(key = factor(names(pill_key_cols), levels = names(pill_key_cols)),
+                           x = 0, y = y_tbl$y_pills[1]),
+             aes(x = x, y = y, fill = key), shape = 22, alpha = 0) +
+  scale_fill_manual(name = NULL, values = pill_key_cols,
+    guide = guide_legend(position = "bottom", nrow = pill_key_rows, byrow = TRUE,
+      override.aes = list(alpha = 1, size = 2.6, colour = NA),
+      theme = theme(legend.key.width = grid::unit(9, "pt"),
+                    legend.key.height = grid::unit(9, "pt"),
+                    legend.key.spacing.x = grid::unit(8, "pt")))) +
   # Contigs not drawn: five short dashes, then their count and length
   { if (nrow(summary_rows) > 0) {
       dash_mm <- 0.9; gap_mm <- 0.7; n_dash <- 5
