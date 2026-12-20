@@ -284,8 +284,12 @@ class ContigClassification:
     # "footprint" (the only set whose copies do not already cover the
     # fragment's reference region), "score" (nearest cluster score),
     # "extra_copy" (every set already covers the fragment's region; left
-    # without a set).  None when the reference is not split.
+    # without a set; with --contig-sets: a copy of its own set covers it),
+    # "contig_set" (the set given by --contig-sets), "no_contig_set" (in no
+    # given set).  None when the reference is not split.
     subgenome_basis: Optional[str] = None
+    # Label of the contig's set in --contig-sets (None: no sets, or in none).
+    contig_set: Optional[str] = None
     # Copy of the assigned reference chromosome this chrom_assigned contig
     # belongs to (classifier.assign_ref_copies): contigs with the same value
     # tile the reference as pieces of one copy, contigs with different values

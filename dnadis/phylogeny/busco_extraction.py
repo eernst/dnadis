@@ -282,6 +282,12 @@ def _leaves_from_hits(pairs: Iterable[Tuple[LeafId, BuscoHit]],
     return list(leaves_by_id.values())
 
 
+# Contigs that belong to no query set: extra copies of a region every set
+# already holds, and chromosome contigs in no given contig set
+# (--contig-sets), whose lineage is unknown.
+_NO_QUERY_SET_BASES = frozenset({"extra_copy", "no_contig_set"})
+
+
 def _query_set_labels(
     classifications: List[ContigClassification],
 ) -> Dict[str, Optional[str]]:
@@ -298,7 +304,7 @@ def _query_set_labels(
             multi_set_sgs.add(split_chrom_subgenome(clf.assigned_ref_id)[1])
     labels: Dict[str, Optional[str]] = {}
     for clf in classifications:
-        if not clf.assigned_ref_id or clf.subgenome_basis == "extra_copy":
+        if not clf.assigned_ref_id or clf.subgenome_basis in _NO_QUERY_SET_BASES:
             continue
         ref_sg = split_chrom_subgenome(clf.assigned_ref_id)[1]
         labels[clf.original_name] = (
@@ -346,8 +352,9 @@ def build_assembly_leaves(
     for clf in classifications:
         if clf.classification not in ("chrom_assigned", "chrom_fragment"):
             continue
-        # Extra copies of a region belong to no query set.
-        if clf.subgenome_basis == "extra_copy":
+        # Extra copies of a region and contigs of no given set belong to no
+        # query set.
+        if clf.subgenome_basis in _NO_QUERY_SET_BASES:
             continue
         ref_sg: Optional[str] = None
         if clf.assigned_ref_id:
@@ -614,7 +621,7 @@ def build_outgroup_leaves(
     for clf in classifications:
         if clf.classification not in ("chrom_assigned", "chrom_fragment") or not clf.assigned_ref_id:
             continue
-        if clf.subgenome_basis == "extra_copy":
+        if clf.subgenome_basis in _NO_QUERY_SET_BASES:
             continue
         _, ref_sg = split_chrom_subgenome(clf.assigned_ref_id)
         if ref_sg == "NA":

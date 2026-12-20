@@ -203,6 +203,30 @@ def test_build_assembly_leaves_skips_extra_copy_fragments(tmp_path):
     assert by_label["asm1_A_s1"].single_copy_genes() == {"g1"}
 
 
+def test_build_assembly_leaves_skips_contigs_of_no_given_set(tmp_path):
+    """With --contig-sets, a chromosome contig in no given set joins no leaf
+    (its group is None, which must not read as set 1)."""
+    ft = _write_full_table(
+        tmp_path / "full_table.tsv",
+        [
+            ("g1", "Complete", "ctg_s1", 1, 100, "+", 90.0, 99),
+            ("g1", "Duplicated", "ctg_s2", 1, 100, "+", 90.0, 99),
+            ("g1", "Duplicated", "ctg_unset", 1, 100, "+", 90.0, 99),
+        ],
+    )
+    unset = _mk_classification("ctg_unset", "chr1A")
+    unset.subgenome_basis = "no_contig_set"
+    classifications = [
+        _mk_classification("ctg_s1", "chr1A", subgenome="s1"),
+        _mk_classification("ctg_s2", "chr1A", subgenome="s2"),
+        unset,
+    ]
+    leaves = {lb.leaf.label: lb for lb in
+              build_assembly_leaves("asm1", classifications, _mk_compleasm(ft))}
+    assert set(leaves) == {"asm1_A_s1", "asm1_A_s2"}
+    assert leaves["asm1_A_s1"].single_copy_genes() == {"g1"}
+
+
 def test_build_assembly_leaves_pools_unsplit_chromosomes_into_set_1(tmp_path):
     """An unsplit chromosome joins set s1 when its reference subgenome has
     more than one query set; a single-set reference subgenome stays bare."""
