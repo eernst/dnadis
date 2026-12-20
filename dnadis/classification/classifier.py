@@ -18,7 +18,7 @@ import statistics
 
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Set, Tuple, Union
+from typing import Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 
 from dnadis.alignment.external_tools import get_minimap2_exe, run_minimap2
 from dnadis.detection.rearrangements import mark_fission_pieces
@@ -34,7 +34,11 @@ from dnadis.models import (
     TelomereResult,
 )
 from dnadis.utils.io_utils import file_exists_and_valid, merge_intervals, open_maybe_gzip
-from dnadis.utils.reference_utils import normalize_ref_id, split_chrom_subgenome
+from dnadis.utils.reference_utils import (
+    is_nuclear_chromosome,
+    normalize_ref_id,
+    split_chrom_subgenome,
+)
 from dnadis.utils.sequence_utils import write_filtered_fasta
 
 logger = get_logger("classifier")
@@ -1449,12 +1453,19 @@ def infer_query_subgenomes(
             clf.query_subgenome = f"s{cluster + 1}"
 
 
+# A contig set counts toward a reference subgenome's set numbering (and its
+# _s<k> suffixes) when its chromosome contigs lie on at least this fraction of
+# the subgenome's reference chromosomes (apply_contig_sets()).
+CONTIG_SET_MIN_REF_FRACTION = 0.5
+
+
 def apply_contig_sets(
     classifications: List[ContigClassification],
     contig_sets: Mapping[str, str],
     set_labels: List[str],
     qr_best_chain_ident: Dict[Tuple[str, str], float],
     ref_footprints: Optional[Dict[Tuple[str, str], List[Tuple[int, int]]]] = None,
+    ref_ids: Optional[Iterable[str]] = None,
 ) -> None:
     """Query subgenome sets from a given contig set assignment (``--contig-sets``).
 
@@ -1462,11 +1473,18 @@ def apply_contig_sets(
     copies of each chromosome (two lineage sets of one subgenome, or two
     haplotypes) do not separate by identity to the reference.  Every contig
     gets ``contig_set`` (its label, or None).  Chromosome contigs of a set
-    get ``subgenome_basis`` ``contig_set``; on a reference subgenome holding
-    chromosome contigs of two or more sets, sets are numbered in
-    *set_labels* order (``query_subgenome`` ``s<k>``,
-    ``query_subgenome_grp`` k), and with one set they stay unsuffixed
-    (group 1).  A chromosome contig of no set gets no group (basis
+    get ``subgenome_basis`` ``contig_set``.  On each reference subgenome the
+    sets whose chromosome contigs lie on at least
+    ``CONTIG_SET_MIN_REF_FRACTION`` of its nuclear reference chromosomes
+    (*ref_ids*, plus any reference a contig is assigned to) are numbered
+    first, then the other sets with chromosome contigs there, each in
+    *set_labels* order (``query_subgenome_grp`` k).  With two or more sets of
+    the first kind every set is named ``s<k>``; otherwise set 1 stays
+    unsuffixed and the others keep ``s<k>``, so contigs of another set placed
+    on that subgenome (a few contigs assigned to homeologs) do not rename the
+    one set it holds.  Reference coverage rather than chromosome-scale
+    contigs decides, since a fragmented or broken set has none of the latter
+    and still holds the subgenome.  A chromosome contig of no set gets no group (basis
     ``no_contig_set``; scaffolding does not join it).  A fragment whose
     reference region a copy of its own set already covers keeps its set
     name but is an ``extra_copy``, as in :func:`infer_query_subgenomes`.
@@ -1482,20 +1500,43 @@ def apply_contig_sets(
         if ident > 0:
             clf.seq_identity_vs_ref = ident
 
-    # Sets present on each reference subgenome, numbered in the given order.
-    sg_sets: Dict[Optional[str], Set[str]] = defaultdict(set)
+    # Reference chromosomes of each subgenome, and those each set's
+    # chromosome contigs lie on.
+    sg_refs: Dict[Optional[str], Set[str]] = defaultdict(set)
+    for ref_id in ref_ids or ():
+        if is_nuclear_chromosome(ref_id):
+            sg_refs[split_chrom_subgenome(ref_id)[1]].add(ref_id)
+    set_refs: Dict[Tuple[Optional[str], str], Set[str]] = defaultdict(set)
     for clf in chrom_clfs:
+        sg = split_chrom_subgenome(clf.assigned_ref_id)[1]
+        sg_refs[sg].add(clf.assigned_ref_id)
         if clf.contig_set is not None:
-            sg_sets[split_chrom_subgenome(clf.assigned_ref_id)[1]].add(clf.contig_set)
+            set_refs[(sg, clf.contig_set)].add(clf.assigned_ref_id)
+    # Sets present on each reference subgenome: those covering it first,
+    # then the rest, each in the given order.
+    sg_sets: Dict[Optional[str], Set[str]] = defaultdict(set)
+    sg_full_sets: Dict[Optional[str], Set[str]] = defaultdict(set)
+    for (sg, label), refs in set_refs.items():
+        sg_sets[sg].add(label)
+        if len(refs) >= CONTIG_SET_MIN_REF_FRACTION * len(sg_refs[sg]):
+            sg_full_sets[sg].add(label)
     number: Dict[Tuple[Optional[str], str], int] = {}
+    suffixed: Dict[Tuple[Optional[str], str], bool] = {}
     for sg, present in sg_sets.items():
-        ordered = [s for s in set_labels if s in present]
+        full = sg_full_sets[sg]
+        ordered = ([s for s in set_labels if s in full]
+                   + [s for s in set_labels if s in present and s not in full])
         for k, label in enumerate(ordered, start=1):
             number[(sg, label)] = k
+            suffixed[(sg, label)] = len(full) > 1 or k > 1
         if len(ordered) > 1:
             logger.info(
                 f"Contig sets on reference subgenome {sg or 'default'}: "
-                + ", ".join(f"{label} = s{k}" for k, label in enumerate(ordered, start=1))
+                + ", ".join(
+                    f"{label} = " + (f"s{k}" if suffixed[(sg, label)] else "unsuffixed")
+                    + f" ({len(set_refs[(sg, label)])}/{len(sg_refs[sg])} chromosomes)"
+                    for k, label in enumerate(ordered, start=1)
+                )
             )
 
     by_ref_set: Dict[Tuple[str, Optional[str]], List[ContigClassification]] = defaultdict(list)
@@ -1513,12 +1554,12 @@ def apply_contig_sets(
             continue
         sg = split_chrom_subgenome(ref_id)[1]
         k = number[(sg, label)]
-        split = len(sg_sets[sg]) > 1
+        split = suffixed[(sg, label)]
         copies = _subgenome_copies(clfs, ref_footprints)
         copy_ids = {id(c) for c in copies}
         for clf in clfs:
             clf.query_subgenome = f"s{k}" if split else None
-            clf.query_subgenome_grp = k if split else 1
+            clf.query_subgenome_grp = k
             clf.subgenome_basis = "contig_set"
             if id(clf) in copy_ids or clf.ref_piece is not None or ref_footprints is None:
                 continue
@@ -2542,6 +2583,7 @@ def classify_all_contigs(
             classifications, contig_sets,
             contig_set_labels or list(dict.fromkeys(contig_sets.values())),
             ev.qr_best_chain_ident or {}, ref_footprints=ref_footprints,
+            ref_ids=ref_lengths,
         )
     elif ev.qr_best_chain_ident:
         cluster_scores, fit_pairs = subgenome_cluster_scores(ev, query_lengths)
