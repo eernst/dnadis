@@ -51,6 +51,29 @@ CHROM_STATE_LEVELS = [
     "T2T", "gapped", "single", "split", "fragments_only", "absent",
 ]
 
+# Contig classes that make up the chromosomes: an rDNA array on one of them is
+# chromosome-placed (a NOR).  Mirrors chromosomal_classes in reports/common.R.
+CHROMOSOMAL_CLASSES = ("chrom_assigned", "chrom_fragment")
+
+
+def rdna_array_bp(
+    arrays: List[RdnaArray], classifications: List[ContigClassification]
+) -> Tuple[int, int]:
+    """Summed span of the rDNA arrays on chromosome contigs and on all others.
+
+    An array is on a chromosome when its contig (an original contig name, as
+    in rdna_arrays.tsv) is classified in CHROMOSOMAL_CLASSES; reports/common.R
+    rdna_arrays_on_chr() makes the same split for the reports.
+    """
+    clf_by_name = {c.original_name: c.classification for c in classifications}
+    chr_bp = other_bp = 0
+    for arr in arrays:
+        if clf_by_name.get(arr.contig) in CHROMOSOMAL_CLASSES:
+            chr_bp += arr.span
+        else:
+            other_bp += arr.span
+    return chr_bp, other_bp
+
 
 def _chrom_contiguity_state(
     anchors: List[ContigClassification], n_fragment: int
@@ -125,7 +148,7 @@ def build_assembly_result(
     cobionts_filtered: Dict,
     chrC_contig: Optional[str],
     chrM_contig: Optional[str],
-    rdna_arrays: List[RdnaArray],
+    rdna_arrays: Optional[List[RdnaArray]],
     depth_stats: Dict[str, DepthStats],
     chimera_primary_frac: float,
     chimera_secondary_frac: float,
@@ -168,7 +191,8 @@ def build_assembly_result(
             (OrganelleCalls.ref_name).
         single_copy_depth: Read depth of one copy
             (copy_number.annotate_copy_number); None without read depth.
-        rdna_arrays: List of detected rDNA arrays.
+        rdna_arrays: The rDNA arrays of the consensus step (phase 14); None
+            when the step did not run, which leaves the array spans unknown.
         depth_stats: Dict mapping contig name -> DepthStats.
         chimera_primary_frac: Primary fraction threshold for chimera detection.
         chimera_secondary_frac: Secondary fraction threshold for chimera detection.
@@ -293,8 +317,14 @@ def build_assembly_result(
     # --- rDNA ---
     rdna_contigs = [c for c in classifications if c.classification == "rDNA"]
     n_rdna_contigs = len(rdna_contigs)
-    total_rdna_bp = sum(c.contig_len for c in rdna_contigs)
+    rdna_contig_bp = sum(c.contig_len for c in rdna_contigs)
     n_rdna_arrays_count = len(rdna_arrays) if rdna_arrays else 0
+    # Arrays on chromosome contigs (NORs) count too: the more of an array an
+    # assembly places in a chromosome, the less is left in rDNA contigs.
+    rdna_chr_bp: Optional[int] = None
+    rdna_other_bp: Optional[int] = None
+    if rdna_arrays is not None:
+        rdna_chr_bp, rdna_other_bp = rdna_array_bp(rdna_arrays, classifications)
 
     # --- Organelles ---
     organelle_found: Dict[str, str] = {}
@@ -325,7 +355,7 @@ def build_assembly_result(
 
     # Chromosome-set bp at collapsed depth (None without read depth)
     chrom_set = [c for c in classifications
-                 if c.classification in ("chrom_assigned", "chrom_fragment")]
+                 if c.classification in CHROMOSOMAL_CLASSES]
     collapsed_total: Optional[int] = None
     if any(c.collapsed_bp is not None for c in chrom_set):
         collapsed_total = sum(c.collapsed_bp or 0 for c in chrom_set)
@@ -461,8 +491,10 @@ def build_assembly_result(
         total_cobiont_bp=total_cobiont_bp,
         n_unique_cobiont_species=n_unique_cobiont_species,
         n_rdna_contigs=n_rdna_contigs,
-        total_rdna_bp=total_rdna_bp,
+        rdna_contig_bp=rdna_contig_bp,
         n_rdna_arrays=n_rdna_arrays_count,
+        rdna_chr_bp=rdna_chr_bp,
+        rdna_other_bp=rdna_other_bp,
         chrC_found=organelle_found["chrC"],
         chrM_found=organelle_found["chrM"],
         chrC_n_contigs=organelle_n_contigs["chrC"],
@@ -550,8 +582,10 @@ def write_comparison_summary_tsv(
         "cobiont_bp",
         "n_cobiont_species",
         "n_rdna",
-        "rdna_bp",
+        "rdna_contig_bp",
         "n_rdna_arrays",
+        "rdna_chr_bp",
+        "rdna_other_bp",
         "chrC_found",
         "chrM_found",
         "chrC_n_contigs",
@@ -656,8 +690,11 @@ def write_comparison_summary_tsv(
                 str(r.total_cobiont_bp),
                 str(r.n_unique_cobiont_species),
                 str(r.n_rdna_contigs),
-                str(r.total_rdna_bp),
+                str(r.rdna_contig_bp),
                 str(r.n_rdna_arrays),
+                # Empty when the rDNA consensus step (the arrays) did not run
+                "" if r.rdna_chr_bp is None else str(r.rdna_chr_bp),
+                "" if r.rdna_other_bp is None else str(r.rdna_other_bp),
                 r.chrC_found,
                 r.chrM_found,
                 str(r.chrC_n_contigs),

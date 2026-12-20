@@ -2349,9 +2349,12 @@ has_other_rdna_ann <- nrow(other_df) > 0
 cat('\n## 45S rDNA Arrays\n')
 ```
 
-```{r rdna_arrays_table, eval=has_rdna_arrays}
-# Map original contig names to new names for arrays
-arrays_show <- rdna_arrays_df %>%
+```{r rdna_arrays_prep, eval=has_rdna_arrays, include=FALSE}
+# Map original contig names to new names for arrays; on_chr splits the arrays
+# on chromosome contigs (NORs) from the rest, as comparison_summary
+# rdna_chr_bp / rdna_other_bp do
+name_map <- summary_df %>% select(original_name, contig) %>% distinct()
+arrays_show <- rdna_arrays_on_chr(rdna_arrays_df, summary_df) %>%
   rename(original_name = contig) %>%
   left_join(name_map, by = "original_name") %>%
   mutate(contig = if_else(!is.na(contig), contig, original_name)) %>%
@@ -2368,6 +2371,7 @@ if (has_rdna_ann) {
   id_by_array <- tibble(array_id = character(), id_dist = list())
 }
 
+# One bar scale for both tables
 max_span <- max(arrays_show$span_kb, na.rm = TRUE)
 
 arrays_tbl <- arrays_show %>%
@@ -2383,26 +2387,40 @@ arrays_tbl <- arrays_show %>%
     coords = sprintf("%.2f\u2013%.2f Mb", start / 1e6, end / 1e6),
     copies_text = paste0(n_total, " (", n_full, "F / ", n_partial, "P / ", n_fragment, "Fr)")
   )
+arrays_chr_tbl   <- arrays_tbl %>% filter(on_chr)
+arrays_other_tbl <- arrays_tbl %>% filter(!on_chr)
 
-arrays_tbl %>%
-  arrange(desc(span_kb)) %>%
-  select(array_id, contig, original_name, coords, span_bar, span_text,
-         copies_text, id_dist, id_text) %>%
-  gt() %>%
-  cols_label(
-    array_id = "Array", contig = "Contig", original_name = "Original Name",
-    coords = "Coordinates",
-    span_bar = "", span_text = "Span",
-    copies_text = "Copies (F/P/Fr)",
-    id_dist = "", id_text = "Identity"
-  ) %>%
-  fmt(columns = span_bar, fns = function(x) x) %>%
-  gt_plt_dist(id_dist, type = "boxplot", line_color = "steelblue",
-              fill_color = "lightsteelblue") %>%
-  cols_move(columns = id_text, after = id_dist) %>%
-  tab_header(title = md("**45S rDNA Arrays**"),
-    subtitle = md(paste0(nrow(arrays_show), " tandem repeat arrays detected"))) %>%
-  gt_theme()
+.render_rdna_arrays_gt <- function(df, title) {
+  n <- nrow(df)
+  subtitle <- sprintf("%d tandem repeat array%s, %s total span",
+                      n, if (n == 1) "" else "s", fmt_length(sum(df$span_bp)))
+  df %>%
+    arrange(desc(span_kb)) %>%
+    select(array_id, contig, original_name, coords, span_bar, span_text,
+           copies_text, id_dist, id_text) %>%
+    gt() %>%
+    cols_label(
+      array_id = "Array", contig = "Contig", original_name = "Original Name",
+      coords = "Coordinates",
+      span_bar = "", span_text = "Span",
+      copies_text = "Copies (F/P/Fr)",
+      id_dist = "", id_text = "Identity"
+    ) %>%
+    fmt(columns = span_bar, fns = function(x) x) %>%
+    gt_plt_dist(id_dist, type = "boxplot", line_color = "steelblue",
+                fill_color = "lightsteelblue") %>%
+    cols_move(columns = id_text, after = id_dist) %>%
+    tab_header(title = md(paste0("**", title, "**")), subtitle = md(subtitle)) %>%
+    gt_theme()
+}
+```
+
+```{r rdna_arrays_chr_table, eval=has_rdna_arrays && nrow(arrays_chr_tbl) > 0}
+.render_rdna_arrays_gt(arrays_chr_tbl, "45S rDNA Arrays on Chromosomes")
+```
+
+```{r rdna_arrays_other_table, eval=has_rdna_arrays && nrow(arrays_other_tbl) > 0}
+.render_rdna_arrays_gt(arrays_other_tbl, "45S rDNA Arrays on Other Contigs")
 ```
 
 <div class="legend-box">

@@ -2220,6 +2220,9 @@ def _run_assembly_phases(
     rdna_arrays_tsv_path = None
     rdna_ref = ref_ctx.rdna_ref
     rdna_rerouted = False
+    # Whether rdna_arrays lists every array: no seed hits means no arrays
+    rdna_arrays_known = (not args.skip_rdna_consensus and not args.skip_rdna
+                         and not rdna_hit_intervals)
     if not args.skip_rdna_consensus and not args.skip_rdna and rdna_hit_intervals:
         logger.phase("Phase 14: Building rDNA consensus from query assembly")
         from dnadis.detection.rdna import rdna_features_path, rdna_period_bounds
@@ -2241,6 +2244,7 @@ def _run_assembly_phases(
             classifications=clf_lookup,
             period_bounds=rdna_period_bounds(rdna_ref, getattr(args, "rdna_unit_range", None)),
         )
+        rdna_arrays_known = rdna_consensus_obj is not None
 
         if rdna_consensus_obj:
             # Write consensus FASTA
@@ -2617,7 +2621,9 @@ def _run_assembly_phases(
         cobionts_filtered=cobionts_filtered,
         chrC_contig=chrC_contig,
         chrM_contig=chrM_contig,
-        rdna_arrays=rdna_arrays,
+        # None leaves the array spans unknown: the consensus step did not run
+        # (skipped, or it built no consensus from the seed hits)
+        rdna_arrays=rdna_arrays if rdna_arrays_known else None,
         depth_stats=depth_stats,
         chimera_primary_frac=args.chimera_primary_frac,
         chimera_secondary_frac=args.chimera_secondary_frac,
