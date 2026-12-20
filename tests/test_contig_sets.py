@@ -166,6 +166,107 @@ def test_apply_contig_sets_numbers_sets_per_reference_subgenome():
     assert by["a1"].seq_identity_vs_ref == pytest.approx(0.95)
 
 
+def _set_contigs(spec):
+    """Chromosome contigs from ``{set: [ref, ...]}``, none chromosome-scale
+    (a broken or fragmented input), one per set and reference."""
+    clfs, sets = [], {}
+    for label, refs in spec.items():
+        for ref in refs:
+            name = f"{label}_{ref}"
+            clfs.append(_clf(name, "chrom_fragment", ref=ref, is_chromosome_scale=False))
+            sets[name] = label
+    return clfs, sets
+
+
+def _names(clfs):
+    """(query_subgenome, query_subgenome_grp) per set and reference subgenome."""
+    got = {}
+    for c in clfs:
+        sg = c.assigned_ref_id[-1]
+        assert got.setdefault((c.contig_set, sg), (c.query_subgenome, c.query_subgenome_grp)) == (
+            c.query_subgenome, c.query_subgenome_grp)
+    return got
+
+
+_A = [f"chr{i}A" for i in range(1, 5)]
+_P = [f"chr{i}P" for i in range(1, 5)]
+_REFS = _A + _P + ["chrC", "scaffold_9"]
+
+
+def test_sets_covering_a_subgenome_are_suffixed_without_chromosome_scale_contigs():
+    """Two sets each on every A chromosome, in pieces only (no contig is
+    chromosome-scale): both count, so they are s1 and s2 in the given order."""
+    clfs, sets = _set_contigs({"x": _A, "y": _A})
+    apply_contig_sets(clfs, sets, ["y", "x"], {}, ref_ids=_REFS)
+    assert _names(clfs) == {("y", "A"): ("s1", 1), ("x", "A"): ("s2", 2)}
+
+
+def test_stray_contigs_of_another_set_do_not_suffix_a_subgenome():
+    """The P chromosomes hold set z on all four and a few contigs of set y,
+    assigned to one P homeolog: z stays unsuffixed (group 1, numbered before
+    y whatever the given order) and y is s2.  On A both sets count."""
+    clfs, sets = _set_contigs({"y": _A + ["chr2P"], "z": _P, "x": _A})
+    apply_contig_sets(clfs, sets, ["x", "y", "z"], {}, ref_ids=_REFS)
+    assert _names(clfs) == {
+        ("x", "A"): ("s1", 1), ("y", "A"): ("s2", 2),
+        ("z", "P"): (None, 1), ("y", "P"): ("s2", 2),
+    }
+
+
+@pytest.mark.parametrize("h2_refs, h1_name", [(_A[:2], "s1"), (_A[:1], None)])
+def test_two_haplotypes_count_from_half_the_chromosomes(h2_refs, h1_name):
+    """Haplotype 2 assembled on half the A chromosomes still counts, so both
+    haplotypes are suffixed; on one of four it does not, and haplotype 1
+    keeps the unsuffixed name.  Organelles and unplaced reference sequences
+    are not chromosomes of the subgenome."""
+    clfs, sets = _set_contigs({"h1": _A, "h2": h2_refs})
+    apply_contig_sets(clfs, sets, ["h1", "h2"], {}, ref_ids=_REFS)
+    assert _names(clfs) == {("h1", "A"): (h1_name, 1), ("h2", "A"): ("s2", 2)}
+
+
+def test_reference_chromosomes_without_contigs_count_toward_the_subgenome():
+    """Both sets lie on one of four A chromosomes: neither covers the
+    subgenome, so set 1 stays unsuffixed.  Without the reference list only
+    the chromosomes contigs are assigned to are known, and both count."""
+    clfs, sets = _set_contigs({"x": _A[:1], "y": _A[:1]})
+    apply_contig_sets(clfs, sets, ["x", "y"], {}, ref_ids=_REFS)
+    assert _names(clfs) == {("x", "A"): (None, 1), ("y", "A"): ("s2", 2)}
+    apply_contig_sets(clfs, sets, ["x", "y"], {})
+    assert _names(clfs) == {("x", "A"): ("s1", 1), ("y", "A"): ("s2", 2)}
+
+
+def test_scaffold_names_follow_each_sets_suffix(tmp_path, monkeypatch):
+    """An unsuffixed set and a suffixed set on one reference: the scaffold
+    of each carries its own contigs' name, chr1P and chr1P_s2."""
+    monkeypatch.setattr(scaffolding, "have_exe", lambda exe: False)
+    names = ["za", "zb", "ya", "yb"]
+    seqs = {n: _seq(300 + 10 * i, i + 20) for i, n in enumerate(names)}
+    qfa = tmp_path / "q.fa"
+    qfa.write_text("".join(f">{k}\n{v}\n" for k, v in seqs.items()))
+    rfa = tmp_path / "r.fa"
+    rfa.write_text(">chr1P\n" + "A" * 3000 + "\n")
+    halves = {"a": (0, 6_000_000), "b": (6_000_000, 12_000_000)}
+    rows, ranges, clfs = [], {}, []
+    for n in names:
+        rs, re_ = halves[n[-1]]
+        rows.append(_row(n, "chr1P", 0, len(seqs[n]), rs, re_))
+        ranges[(n, "chr1P")] = (rs, re_)
+        sub, grp = (None, 1) if n[0] == "z" else ("s2", 2)
+        stem = "chr1P" if sub is None else "chr1P_s2"
+        clfs.append(_clf(n, "chrom_assigned", ref="chr1P", new_name=f"{stem}_f{n[-1]}",
+                         contig_set=n[0], query_subgenome=sub,
+                         query_subgenome_grp=grp, seq_identity_vs_ref=0.95))
+    scaffolded, _, _ = scaffold_chromosomes(
+        query_fasta=qfa, classifications=clfs, contig_orientations={},
+        qr_ref_ranges=ranges, ref_fasta=rfa, ref_lengths={"chr1P": 12_000_000},
+        best_ref={n: "chr1P" for n in names}, contig_refs={n: {"chr1P"} for n in names},
+        work_dir=tmp_path / "s", qr_best_chain_ident={}, gap_size=5,
+        macro_block_rows=rows,
+    )
+    assert scaffolded["chr1P"] == seqs["za"] + "N" * 5 + seqs["zb"]
+    assert scaffolded["chr1P_s2"] == seqs["ya"] + "N" * 5 + seqs["yb"]
+
+
 def test_ref_copies_form_within_a_set():
     """Pieces of two sets that tile a reference are two copies, not one."""
     fps = {("h1a", "chr1A"): [(0, 6_000_000)], ("h2b", "chr1A"): [(6_000_000, 12_000_000)]}
@@ -209,7 +310,9 @@ def _classify(contig_sets=None):
 
 def test_fragment_is_redundant_only_with_its_own_set():
     """Without sets, a near-identical piece inside a longer contig's
-    footprint is chromosome debris; in another set it is that set's fragment."""
+    footprint is chromosome debris; in another set it is that set's fragment,
+    and both sets lie on the reference's one chromosome, so both are
+    suffixed."""
     assert _classify()["h2frag"].classification == "chrom_debris"
     by = _classify({"h1chr": "h1", "h2frag": "h2"})
     assert by["h2frag"].classification == "chrom_fragment"

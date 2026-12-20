@@ -2023,8 +2023,16 @@ def scaffold_chromosomes(
 
     # References whose contigs were split into query subgenome sets; their
     # scaffolds carry the set suffix (_s1, _s2, …) like the contig names.
+    # Given contig sets are named per set (one set of a reference
+    # subgenome can stay unsuffixed beside suffixed ones), so there the
+    # suffix follows the group's own contigs.
     split_refs = {
         clf.assigned_ref_id for clf in clf_lookup.values()
+        if clf.query_subgenome and clf.assigned_ref_id
+    }
+    by_set = any(clf.contig_set for clf in clf_lookup.values())
+    split_groups = {
+        (clf.assigned_ref_id, clf.query_subgenome_grp) for clf in clf_lookup.values()
         if clf.query_subgenome and clf.assigned_ref_id
     }
 
@@ -2035,7 +2043,8 @@ def scaffold_chromosomes(
 
         # Determine scaffold name
         base_name = ref_norm_to_orig.get(ref_id, ref_id) if ref_norm_to_orig else ref_id
-        if ref_id in split_refs or grp > 1:
+        split = (ref_id, grp) in split_groups if by_set else ref_id in split_refs
+        if split or grp > 1:
             scaffold_name = f"{base_name}_s{grp}"
         else:
             scaffold_name = base_name
