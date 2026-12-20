@@ -61,6 +61,10 @@ from dnadis.utils.reference_utils import normalize_organelle_id
 
 CHROMOSOME_SWITCH = "chromosome_switch"
 COPY_SWITCH = "copy_switch"
+# a drop of Hi-C cis contacts inside a contig (``misjoin/drops.py``)
+HIC_DROP = "hic_drop"
+# the subgenome of a junction side without macro blocks: any
+ANY_SUBGENOME = "*"
 
 
 @dataclass(frozen=True)
@@ -120,7 +124,9 @@ def weighted_identity(blocks: Iterable[Block]) -> Optional[float]:
 
 @dataclass
 class Side:
-    """One side of a junction."""
+    """One side of a junction.  A side of a Hi-C drop (``HIC_DROP``) with no
+    macro block has no reference: ``ref_id`` is empty, ``subgenome`` is
+    ``ANY_SUBGENOME`` and the reference positions are None."""
 
     ref_id: str
     subgenome: str
@@ -165,7 +171,7 @@ class Junction:
 
     @property
     def junction_id(self) -> str:
-        return f"{self.contig}:j{self.index}"
+        return f"{self.contig}:{'h' if self.kind == HIC_DROP else 'j'}{self.index}"
 
     @property
     def subgenomes(self) -> Tuple[str, ...]:

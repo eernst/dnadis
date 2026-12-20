@@ -41,6 +41,24 @@ together).
 ``min_end_seq`` the same way, with each pair's percentile among all pairs and
 whether the two are each other's best partner: the table phase 3 scores
 proposed joins with.
+
+**Drops.**  ``scan_drops()`` proposes misjoin candidates where cis contacts
+drop inside a sequence, as YaHS contig error correction finds them: every
+fine-bin boundary at least ``drop_min_side`` from the ends of its stretch
+(a sequence, or the part of it between gaps), with the smallest window
+clipped to the room on each side.  A boundary drops when the window
+contradicts, by the rule above (``unique`` pairs); or, where a unique flank
+is below ``anchor_min_ratio`` of the controls' (sequence placed at low
+MAPQ), when pairs at any MAPQ cross at fewer than ``contradict_ratio`` of
+the controls' median at any MAPQ times the two flanks' coverage at any MAPQ
+relative to the controls', each flank at ``drop_min_flank`` or more
+(``any_mapq``).  Adjacent dropping boundaries form one drop, placed at the
+lowest ratio, and the drop is kept when it holds at the largest window too
+(clipped to the room; halved, down to twice the smallest, while the
+controls are too few: sequences shorter than twice the window give none),
+since a missing stretch of sequence or a local hole in mappability lowers
+the near contacts only, and a misjoin the far ones as well (with no more
+room than the smallest window, that window is the largest).
 """
 from __future__ import annotations
 
@@ -72,6 +90,8 @@ class HicParams:
     partner_min_pairs: int = 10
     flank_bp: int = 100_000
     strong_percentile: float = 99.0
+    drop_min_side: int = 100_000
+    drop_min_flank: float = 0.2
 
 
 @dataclass
@@ -122,6 +142,35 @@ class PointEvidence:
 
     def window(self, w: int) -> Optional[WindowEvidence]:
         return next((x for x in self.windows if x.window == w), None)
+
+
+@dataclass
+class Drop:
+    """Cis contacts dropping inside *seq* at *pos* (over [lo, hi]); counts
+    of the ``pairs`` class (``unique``, or ``any_mapq`` with the expected
+    counts scaled by the flanks' coverage) at the smallest window (*h*) and
+    the largest (*h_long*)."""
+
+    seq: str
+    pos: int
+    lo: int
+    hi: int
+    pairs: str
+    h: int
+    n: int
+    expected: float
+    h_long: int
+    n_long: int
+    expected_long: float
+    flank_ratio: float
+
+    @property
+    def ratio(self) -> float:
+        return self.n / self.expected if self.expected else 0.0
+
+    @property
+    def ratio_long(self) -> float:
+        return self.n_long / self.expected_long if self.expected_long else 0.0
 
 
 @dataclass
@@ -331,6 +380,165 @@ class HicEvidence:
         else:
             we.verdict = "weak"
         return we
+
+    # --------------------------------------------------------------- drops
+    def _drop_controls(self, seq: str, k: int, exclude: Dict[str, List[Tuple[int, int]]],
+                       cache: Dict) -> Optional[Tuple[float, ...]]:
+        """(unique median, unique 5th percentile, any-MAPQ median, any-MAPQ
+        5th percentile, lower unique flank median, lower any-MAPQ flank
+        median) of the control boundaries at *k* bins, as ``_window`` takes
+        them (anchor-filtered, pooled from every sequence when the
+        sequence's own are too few), or None."""
+        f = self._flank_bins(k)
+
+        def stats(s: Optional[str]):
+            key = ("drop", s, k)
+            if key in cache:
+                return cache[key]
+            cn, ca, cf = self._controls(s, k, exclude)
+            ctrl_f = float(np.median(cf)) if len(cf) else 0.0
+            ok = cf >= self.p.anchor_min_ratio * ctrl_f
+            out = None
+            if ok.sum() >= self.p.min_controls:
+                flanks_any = []
+                for q in ([s] if s is not None else self.idx.names):
+                    c = self._control_bins(q, k, exclude.get(q, []))
+                    if len(c):
+                        lu, ru = self.flanks(q, c, f)
+                        la, ra = self.flanks(q, c, f, "low")
+                        flanks_any.append(np.minimum(lu + la, ru + ra))
+                fa = float(np.median(np.concatenate(flanks_any))) if flanks_any else 0.0
+                out = (float(np.median(cn[ok])), float(np.percentile(cn[ok], 5)),
+                       float(np.median(ca[ok])), float(np.percentile(ca[ok], 5)), ctrl_f, fa)
+            cache[key] = out
+            return out
+
+        return stats(seq) or stats(None)
+
+    def _drop_test(self, seq: str, bx: np.ndarray, k: int, exclude, cache):
+        """Per boundary (class: 0 none, 1 unique, 2 any MAPQ; count;
+        expected; flank ratio) at *k* bins."""
+        z = np.zeros(len(bx))
+        ctrl = self._drop_controls(seq, k, exclude, cache)
+        if ctrl is None:
+            return z.astype(int), z, z, z
+        med, p05, med_all, p05_all, ctrl_f, ctrl_fa = ctrl
+        p = self.p
+        n = self.crossing(seq, bx, k)
+        nl = self.crossing(seq, bx, k, "low")
+        f = self._flank_bins(k)
+        lu, ru = self.flanks(seq, bx, f)
+        la, ra = self.flanks(seq, bx, f, "low")
+        low = np.minimum(lu, ru)
+        informative = low >= p.anchor_min_ratio * ctrl_f if ctrl_f > 0 else z.astype(bool)
+        unique = (informative & (p05 >= p.min_expected) & (n < p.contradict_ratio * med)
+                  & (n < p05) & (n + nl < p.support_ratio * med_all))
+        if ctrl_fa > 0:
+            fl = np.minimum(1.0, (lu + la) / ctrl_fa)
+            fr = np.minimum(1.0, (ru + ra) / ctrl_fa)
+        else:
+            fl = fr = z
+        scale = fl * fr
+        any_mapq = (~informative & (fl >= p.drop_min_flank) & (fr >= p.drop_min_flank)
+                    & (p05_all * scale >= p.min_expected)
+                    & (n + nl < p.contradict_ratio * med_all * scale))
+        cls = np.where(unique, 1, np.where(any_mapq, 2, 0))
+        count = np.where(cls == 1, n, n + nl)
+        expected = np.where(cls == 1, med, med_all * scale)
+        ratio = np.where(cls == 1, low / ctrl_f if ctrl_f > 0 else 0.0, np.minimum(fl, fr))
+        return cls, count, expected, ratio
+
+    def scan_drops(self, seq: str, gaps: Sequence[Tuple[int, int]] = (), edge_tol: int = 0,
+                   exclude: Optional[Dict[str, List[Tuple[int, int]]]] = None,
+                   cache: Optional[Dict] = None) -> List[Drop]:
+        """Drops of cis contacts inside *seq* (see the module docstring).
+        *gaps* (sequence gaps and joins) bound the stretches scanned; no
+        boundary within *edge_tol* of one is scanned.  *exclude* keeps
+        controls out of gaps (sequence -> intervals); *cache* is shared
+        across the sequences of one assembly."""
+        if seq not in self.idx.names:
+            return []
+        cache = {} if cache is None else cache
+        exclude = exclude or {}
+        b = self.b
+        length = self.idx.lengths[self.idx.seq_index(seq)]
+        n_bins = len(self.prefix(seq, "unique")) - 1
+        bx = np.arange(1, n_bins, dtype=np.int64)
+        pos = bx * b
+        start = np.zeros(len(pos), dtype=np.int64)       # stretch bounds
+        end = np.full(len(pos), length, dtype=np.int64)
+        near_gap = np.zeros(len(pos), dtype=bool)
+        for s, e in gaps:
+            start = np.where(pos >= e, np.maximum(start, e), start)
+            end = np.where(pos <= s, np.minimum(end, s), end)
+            near_gap |= (pos > s - edge_tol) & (pos < e + edge_tol)
+        left, right = pos - start, end - pos
+        side = self.p.drop_min_side
+        ok = (left >= side) & (right >= side) & ~near_gap
+        w0, w1 = self.p.windows[0], self.p.windows[-1]
+        k0 = np.minimum(w0, np.minimum(left, right)) // b
+        ok &= k0 >= 2
+        cls = np.zeros(len(pos), dtype=int)
+        count = np.zeros(len(pos))
+        expected = np.zeros(len(pos))
+        flank = np.zeros(len(pos))
+        for k in np.unique(k0[ok]):
+            sel = np.nonzero(ok & (k0 == k))[0]
+            c, n, e, f = self._drop_test(seq, bx[sel], int(k), exclude, cache)
+            cls[sel], count[sel], expected[sel], flank[sel] = c, n, e, f
+        hits = np.nonzero(cls > 0)[0]
+        groups: List[List[int]] = []
+        for i in hits:
+            # adjacent boundaries (one bin apart at most) of one stretch
+            if groups and i - groups[-1][-1] <= 2 and start[i] == start[groups[-1][-1]]:
+                groups[-1].append(int(i))
+            else:
+                groups.append([int(i)])
+        out: List[Drop] = []
+        for g in groups:
+            mid = (g[0] + g[-1]) / 2
+            i = min(g, key=lambda j: (count[j] / expected[j] if expected[j] else 0.0,
+                                      abs(j - mid), j))
+            # the largest window with enough controls, halved down to about
+            # twice the smallest (none: not told from a local drop)
+            k_long, e_long = int(min(w1, left[i], right[i]) // b), None
+            while k_long >= k0[i]:
+                e_long = self._expected_long(seq, int(bx[i]), k_long, int(cls[i]), exclude,
+                                             cache)
+                if e_long is not None or k_long < 4 * k0[i]:
+                    break
+                k_long //= 2
+            if e_long is None:
+                continue
+            n_long = int(self.crossing(seq, bx[i:i + 1], k_long)[0])
+            if cls[i] == 2:
+                n_long += int(self.crossing(seq, bx[i:i + 1], k_long, "low")[0])
+            if n_long >= self.p.contradict_ratio * e_long:
+                continue
+            out.append(Drop(seq, int(pos[i]), int(pos[g[0]]), int(pos[g[-1]]),
+                            "unique" if cls[i] == 1 else "any_mapq", int(k0[i]) * b,
+                            int(count[i]), float(expected[i]), k_long * b, n_long,
+                            float(e_long), float(flank[i])))
+        return out
+
+    def _expected_long(self, seq: str, x: int, k: int, cls: int, exclude, cache
+                       ) -> Optional[float]:
+        """Expected crossing pairs at boundary *x* at *k* bins: the controls'
+        median of the class, for ``any_mapq`` times the flanks' coverage."""
+        ctrl = self._drop_controls(seq, k, exclude, cache)
+        if ctrl is None:
+            return None
+        med, _, med_all, _, _, ctrl_fa = ctrl
+        if cls == 1:
+            return med
+        if ctrl_fa <= 0:
+            return None
+        f = self._flank_bins(k)
+        bx = np.array([x], dtype=np.int64)
+        lu, ru = self.flanks(seq, bx, f)
+        la, ra = self.flanks(seq, bx, f, "low")
+        scale = min(1.0, float(lu[0] + la[0]) / ctrl_fa) * min(1.0, float(ru[0] + ra[0]) / ctrl_fa)
+        return med_all * scale
 
     # ---------------------------------------------------------- coarse bins
     def coarse(self):

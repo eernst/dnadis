@@ -270,6 +270,8 @@ CONFIG_SCHEMA: Dict[str, Dict[str, str]] = {
         "hic_support_ratio": "misjoin_hic_support_ratio",
         "hic_contradict_ratio": "misjoin_hic_contradict_ratio",
         "agp_snap_bp": "misjoin_agp_snap_bp",
+        "hic_candidates": "misjoin_hic_candidates",
+        "hic_candidate_min_side": "misjoin_hic_candidate_min_side",
     },
     "distributed": {
         "cluster": "cluster",

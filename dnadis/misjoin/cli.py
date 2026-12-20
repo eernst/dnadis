@@ -333,6 +333,14 @@ def add_identify_parameter_arguments(p, prefix: str = "", telomere_motif: bool =
                         "5th percentile), that contradict a join")
     g.add_argument(o("agp-snap-bp"), dest=k("agp_snap_bp"), type=int, default=h.agp_snap_bp,
                    help="an end of a curator edit this close to a baseline join is that join")
+    g.add_argument(o("no-hic-candidates"), dest=k("hic_candidates"), action="store_false",
+                   help="do not propose junctions where Hi-C cis contacts drop inside a contig "
+                        "(junction_type hic_drop; by default proposed with --hic, tested by "
+                        "sisters and reads, and broken only on read evidence)")
+    g.add_argument(o("hic-candidate-min-side"), dest=k("hic_candidate_min_side"), type=int,
+                   default=h.evidence.drop_min_side,
+                   help="contig sequence a Hi-C contact drop needs on each side, up to the "
+                        "contig end or a gap")
 
 
 def _break_parser(sub) -> None:
@@ -421,6 +429,7 @@ def identify_params_from_args(args, telomere_motif: str, prefix: str = "") -> id
         min_side_density=a("min_side_density"), ref_span_gate=a("ref_span_gate"),
         read_partners=a("read_partners"),
         read_partner_max_ref_dist=a("read_partner_max_ref_dist"),
+        hic_candidates=a("hic_candidates"),
         break_scaffold_gaps=a("break_scaffold_gaps"),
         keep_scaffold_gaps=a("keep_scaffold_gaps"), low_mapq_hold=a("low_mapq_hold"),
         min_expected_reads=a("min_expected_reads"), absence_max_p=a("absence_max_p"),
@@ -444,6 +453,7 @@ def identify_params_from_args(args, telomere_motif: str, prefix: str = "") -> id
     params.hic.evidence.support_ratio = a("hic_support_ratio")
     params.hic.evidence.contradict_ratio = a("hic_contradict_ratio")
     params.hic.agp_snap_bp = a("agp_snap_bp")
+    params.hic.evidence.drop_min_side = a("hic_candidate_min_side")
     try:
         idf.check_params(params)
     except ValueError as e:
