@@ -451,6 +451,18 @@ def estimate_compleasm_resources(
     return clamp_resources(spec, config)
 
 
+def estimate_busco_selection_resources(n_groups: int, config: ClusterConfig) -> ResourceSpec:
+    """BUSCO hits of contig subsets chosen again from a compleasm run
+    (``compleasm analyze``, one process per subset, each holding its share of
+    the miniprot alignments: ~0.9 GB and ~10 min for a 0.7 GB GFF)."""
+    from dnadis.detection.compleasm import MAX_SELECT_WORKERS
+
+    cores = max(1, min(n_groups, MAX_SELECT_WORKERS))
+    spec = ResourceSpec(cores=cores, memory_gb=2.0 + 1.5 * cores, time_minutes=120,
+                        job_name="busco_selection")
+    return clamp_resources(spec, config)
+
+
 def estimate_read_test_resources(config: ClusterConfig) -> ResourceSpec:
     """Resources for the copy read test on the depth alignment (phase 12;
     pysam, one core)."""

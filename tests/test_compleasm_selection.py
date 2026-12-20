@@ -33,6 +33,10 @@ from dnadis.detection.compleasm import (
     select_compleasm,
 )
 from dnadis.models import ContigClassification
+from dnadis.phylogeny.busco_extraction import (
+    LeafSelector,
+    build_assembly_leaves,
+)
 
 LINEAGE = "testlin_odb12"
 
@@ -363,6 +367,18 @@ def test_table_split_rewrites_status(tmp_path):
     assert _table(non)[B1] == [["Complete", "htg1"]]
 
 
+def test_leaf_selector_one_leaf_holding_every_contig_uses_run_table(tmp_path, fake_compleasm):
+    exe, calls = fake_compleasm
+    full = _make_run(tmp_path, RUN_TABLE)
+    full.compleasm_exe = exe
+    select = LeafSelector(tmp_path / "busco_leaves")
+    clfs = [_clf(n, "chrom_assigned", ref_id=f"chr{i}")
+            for i, n in enumerate(("chr1", "chr2", "htg1"), 1)]
+    leaves = build_assembly_leaves("asm", clfs, full, select=select)
+    assert calls() == []
+    assert {b for lb in leaves for b in lb.hits_by_busco} == {B1, B2, B3}
+
+
 # ---------------------------------------------------------------------------
 # compleasm itself
 # ---------------------------------------------------------------------------
@@ -450,3 +466,53 @@ def test_reference_job_splits_by_names_given(tmp_path, fake_compleasm, monkeypat
     rc = cm.ReferenceCompleasm(lambda: Done(), ref_dir, "Ref")
     assert rc.result() is full and rc.tsv().exists()
     assert len(calls()) == 2  # the job's selections, not again here
+
+
+# ---------------------------------------------------------------------------
+# Species-tree leaves
+# ---------------------------------------------------------------------------
+
+SUBGENOME_CLASSES = [_clf("chr1", "chrom_assigned", ref_id="chr1A"),
+                     _clf("chr2", "chrom_assigned", ref_id="chr1B"),
+                     _clf("htg1", "haplotypic_duplication")]
+
+
+def _leaf_contigs(leaves):
+    return {lb.leaf.label: sorted({h.contig for hs in lb.hits_by_busco.values() for h in hs})
+            for lb in leaves}
+
+
+def test_leaf_selector_chooses_hits_per_leaf(tmp_path, fake_compleasm):
+    exe, calls = fake_compleasm
+    full = _make_run(tmp_path, RUN_TABLE)
+    full.compleasm_exe = exe
+    select = LeafSelector(tmp_path / "busco_leaves")
+    leaves = build_assembly_leaves("asm", SUBGENOME_CLASSES, full, select=select)
+    # the stand-in reports one hit per contig of the leaf
+    assert _leaf_contigs(leaves) == {"asm_A": ["chr1"], "asm_B": ["chr2"]}
+    assert sorted(c["contigs"] for c in calls()) == [["chr1"], ["chr2"]]
+    # without the selector: the run's table, where the leaves hold one BUSCO
+    leaves = build_assembly_leaves("asm", SUBGENOME_CLASSES, full)
+    assert _leaf_contigs(leaves) == {"asm_A": ["chr1"]}
+
+
+def test_leaf_selector_submits_one_job_per_run(tmp_path, fake_compleasm):
+    from dnadis.utils.distributed import ClusterConfig, LocalExecutor
+    exe, _ = fake_compleasm
+    full = _make_run(tmp_path, RUN_TABLE)
+    full.compleasm_exe = exe
+    submitted = []
+
+    class Recording(LocalExecutor):
+        def submit(self, fn, /, *args, resource_spec=None, **kwargs):
+            submitted.append((fn.__name__, args[1], resource_spec))
+            return super().submit(fn, *args, **kwargs)
+
+    select = LeafSelector(tmp_path / "busco_leaves", Recording(), ClusterConfig(enabled=True))
+    leaves = build_assembly_leaves("asm", SUBGENOME_CLASSES, full, select=select)
+    assert _leaf_contigs(leaves) == {"asm_A": ["chr1"], "asm_B": ["chr2"]}
+    [(name, groups, spec)] = submitted
+    assert name == "select_compleasm"
+    # contigs outside every leaf are left out of the job's groups
+    assert groups == {"chr1": "asm_A", "chr2": "asm_B"}
+    assert spec.cores == 2
