@@ -36,8 +36,8 @@ sisters and reads like any other.
 
 Candidates are kept apart from the reference junctions throughout (their
 own sister query files, Hi-C pass and read-power windows), so the calls of
-the reference junctions do not change; partners, borrowed read verdicts,
-short inserts and nested runs concern reference junctions only.
+the reference junctions do not change; partners, short inserts and nested
+runs concern reference junctions only.
 """
 from __future__ import annotations
 

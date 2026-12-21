@@ -196,7 +196,7 @@ HIC_CONFIRMED = "hic_contradicts"
 # precautions that sisters cannot settle and an independent contradiction
 # from Hi-C can: a private duplication or SV, a repeat-dense side, a nested run
 HIC_LIFTS = ("copy_unconfirmed", "sparse_sides", "piled_side", "nested_runs")
-_READS_JOINED = ("reads_span", "reads_mixed", "reads_span_low_mapq", "reads_from_partner")
+_READS_JOINED = ("reads_span", "reads_mixed", "reads_span_low_mapq")
 
 
 def junction_verdict(evs: Sequence[Optional[he.PointEvidence]]) -> str:
