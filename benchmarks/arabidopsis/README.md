@@ -275,7 +275,7 @@ chromosome and strand, in order, with no other part of the query between
 them. It writes `OUT_DIR/misjoin_report.tsv`,
 `OUT_DIR/misjoin_false_calls.tsv` and `OUT_DIR/scaffold_joins_report.tsv`.
 
-Results on 3068f20 with the scaffold fixes of `fix/scaffold-ragtag-fragment-orientation`
+Results on 3068f20 with the scaffold fixes of PR #144
 (read-split breaks within 6 bp of the planted junction):
 
 | Kind | Reads + sisters | Reads only | Sisters only |
