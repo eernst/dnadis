@@ -82,6 +82,24 @@ A bare value applies to every assembly; `NAME=FILE` or `NAME=haplotypes` to one 
 - Scaffolds are built per set (see [Scaffolding options](#scaffolding-options)), and the misjoin calls use the sets as sister units.
 - Chromosome contigs of no set get no set (`subgenome_basis` `no_contig_set`), are not joined in scaffolds and are left out of the species-tree set leaves.
 
+The option changes `dnadis assess` as well as `dnadis scaffold` (copy grouping, names, copy classes, per-subgenome FASTAs, species-tree leaves, misjoin sister units). Give it to `assess`: `scaffold` takes it from the run record.
+
+**When to give sets.** Sets are for one FASTA that holds more than one copy of each chromosome by design, where the reference cannot tell the copies apart:
+
+- Both haplotypes of one line in one FASTA (a phased diploid kept as one file, or haplotypes joined before Hi-C scaffolding), with haplotype names on the contigs: `--contig-sets haplotypes`. Each haplotype gets its own chromosome set, and a fragment of one haplotype is tested as a copy only against chromosomes of its own haplotype; without sets, a fragment lying within the other haplotype's chromosome on the reference is taken for a copy of it and leaves `chrs`.
+- Two lineages of one subgenome against a reference with one copy of it (a hybrid of two related lines of one subgenome): a set table from whatever assigned the lineages (k-mer subgenome assignment, Hi-C phasing, a curated list). Lineage sets cut across haplotype names, so `haplotypes` does not give them.
+- Copies that subgenome inference lumps (`_c1`/`_c2` where you know the grouping from other evidence), in a polyploid too.
+
+**When not to.**
+
+- One copy per chromosome (haploid, collapsed or purged primary assemblies): there is one set, and the option is ignored.
+- A polyploid whose subgenomes inference already separates: sets only replace the inferred grouping.
+- Purged assemblies that keep haplotype names (`h1tg`/`h2tg`) with each region once: the names do not describe two whole haplotypes, so `haplotypes` splits one mosaic set into two partial ones, and duplicates in different sets are never compared with each other.
+- Haplotypes in separate FASTA files: run them as separate assemblies (`--fofn`), which needs no sets (see the recommended workflow below).
+- Sets you are not confident of, or a table that leaves many chromosome contigs out: a contig in the wrong set escapes the copy tests against its real partner, and a chromosome contig of no set has no subgenome group, is scaffolded alone and is left out of the species tree.
+
+The per-haplotype read alignment still follows contig names (`--haplotype-pattern`), not the sets.
+
 ### Limitations and expectations
 
 **Identity divergence requirement**: The method relies on a detectable difference in alignment identity between subgenomes. Separation is validated by per-chromosome pairing consistency (each chromosome's copies should land in different clusters) and, in nucleotide mode, by Ashman's D, which scales the gap between cluster means by the cluster widths rather than using a fixed identity threshold. Small identity gaps are detected when each set is tight and the pattern is consistent across chromosomes. Subgenomes that are nearly equidistant from the reference (e.g., two closely related diploid progenitors) may not produce a consistent pairing signal, and contigs will be labeled `_c1`/`_c2` instead.
