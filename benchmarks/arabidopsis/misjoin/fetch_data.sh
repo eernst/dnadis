@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Download and verify the inputs of the Arabidopsis misjoin benchmark, and
-# build the fragmented query.
+# Download and verify the Col-0 assembly of the Arabidopsis misjoin
+# benchmark, and build the fragmented query.
 #
 #   benchmarks/arabidopsis/misjoin/fetch_data.sh DEST_DIR
 #
-# The HiFi reads are 14 GB; run it as a job (sbatch -c 1 --mem 4G -t 12:00:00).
+# The HiFi reads are fetched by fetch_reads.sh.
 # See benchmarks/fetch_data.sh for how files are checked and resumed.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

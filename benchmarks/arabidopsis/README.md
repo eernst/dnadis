@@ -241,11 +241,16 @@ junction).
 
 ```bash
 benchmarks/arabidopsis/misjoin/fetch_data.sh MISJOIN_DIR
+sbatch -c 8 --mem 16G -t 12:00:00 --wrap "benchmarks/arabidopsis/misjoin/fetch_reads.sh MISJOIN_DIR sra"
 ```
 
-The reads are 14 GB, and ENA's FTP may serve them at about 1 MB/s; the SRA
-file on the AWS mirror (`https://sra-pub-run-odp.s3.amazonaws.com/sra/ERR8666127/ERR8666127`)
-converted with `fasterq-dump` holds the same reads.
+`fetch_data.sh` fetches the Col-0 assembly and builds the query;
+`fetch_reads.sh` fetches the 14 GB of reads, from ENA (`ena`, the default:
+ENA's file, checked by size and md5) or from the SRA file on its AWS mirror
+(`sra`: checked with `vdb-validate`, converted with `fasterq-dump`, needs
+sra-tools and pigz). ENA's FTP may serve them at about 1 MB/s, the AWS
+mirror about 20 times faster. The two give the same reads in different
+files, and each route leaves the other's file alone.
 
 ```bash
 sbatch -c 4 --mem 32G -t 1-0 --wrap "benchmarks/arabidopsis/misjoin/run_dnadis.sh DATA_DIR SISTERS_DIR MISJOIN_DIR OUT_DIR --cluster --partition cpuq --max-threads-dist 16 --max-mem-dist 64"
