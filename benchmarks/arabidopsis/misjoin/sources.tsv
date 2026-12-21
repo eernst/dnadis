@@ -1,0 +1,12 @@
+# Inputs of the Arabidopsis misjoin benchmark. fetch_data.sh downloads each row
+# to DEST_DIR/<file> and checks its size and md5 (see benchmarks/fetch_data.sh).
+# The Col-0 assembly and the HiFi reads it was assembled from come from one
+# study (Rabanal et al. 2022 NAR doi:10.1093/nar/gkac1115, ENA PRJEB50694),
+# so the reads match the assembly the fragmented query is cut from. The
+# sister assemblies are the queries of the main Arabidopsis benchmark.
+# role: component (downloaded, not a query) | derived (built by the script
+# named in url)
+name	role	file	url	md5	size_bytes	description
+col0_hifi	component	GCA_946499705.1_Col-0.6909.PacbioHiFiAssembly_genomic.fna.gz	https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/946/499/705/GCA_946499705.1_Col-0.6909.PacbioHiFiAssembly/GCA_946499705.1_Col-0.6909.PacbioHiFiAssembly_genomic.fna.gz	46c38706fd3cdcddf5d1b94fd86330f9	38535222	Col-0 (1001 Genomes 6909) PacBio HiFi assembly, five chromosomes from 14 contigs, 100 bp gaps, no organelles (Rabanal et al. 2022)
+col0_hifi_reads	component	ERR8666127.fastq.gz	https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR866/007/ERR8666127/ERR8666127.fastq.gz	e969dc4862fe5940049f647b88ef8797	14044296938	The HiFi reads of that assembly (Sequel II, Q20; 17.7 Gb, about 130x)
+col0_frag	derived	col0_frag.fa	make_fragmented.py	-	-	col0_hifi cut into contigs of a few Mb with planted joins; truth in col0_frag.fa.parts.tsv and col0_frag.fa.joins.tsv

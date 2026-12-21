@@ -206,3 +206,87 @@ with it measured on alignment blocks as well, #108), `run_dnadis.sh
 - **Ler outside its inversions.** Translocations and copy-number
   differences between Ler and Col-0 are not inventoried; Ler's calls that
   match no inversion row are listed in `unmatched_calls.tsv`.
+
+## Misjoin benchmark
+
+The assemblies above are chromosome-level, so their misjoin calls can only
+be false. `misjoin/` holds a query with planted joins, to test the calls of
+`dnadis assess`, the breaks of `--break` and `dnadis scaffold` on the broken
+contigs. It is cut from the Col-0 HiFi assembly of Rabanal et al. 2022
+(GCA_946499705.1, five chromosomes with 100 bp gaps), whose HiFi reads
+(ENA ERR8666127, about 130x) are in the same study, so read evidence is
+for the sequence the query is made of.
+
+`misjoin/make_fragmented.py` (seeded) cuts the chromosomes at their gaps
+and at random positions, at least 300 kb apart, into 55 contigs, then joins
+some of the pieces:
+
+| Kind | Junctions | Planted join |
+|---|---|---|
+| `between_chromosomes` | 4 | ends of pieces of two chromosomes |
+| `scaffold_gap` | 2 | the same, across a 100 bp N run |
+| `centromere` | 2 | the left arm of one chromosome to the right arm of another, inside their CEN180 arrays (Chr1/Chr3, Chr4/Chr5) |
+| `insertion` | 4 | a 50–300 kb piece of one chromosome inside a contig of another (two junctions each) |
+| `within_chromosome` | 2 | two pieces of one chromosome at least 5 Mb apart |
+| `inversion` | 2 | two neighboring pieces, the second reversed |
+
+`dnadis misjoin` examines junctions between reference chromosomes and
+between copies of one chromosome (a jump back of at least 1 Mb over shared
+reference), so it does not call the last two kinds: they measure what
+`--break` leaves joined, and what `dnadis scaffold` does with it. Contigs
+are reversed at random and shuffled. The truth is written beside
+the query: `col0_frag.fa.parts.tsv` (each contig's parts and their places
+in the Col-0 assembly) and `col0_frag.fa.joins.tsv` (one row per planted
+junction).
+
+```bash
+benchmarks/arabidopsis/misjoin/fetch_data.sh MISJOIN_DIR
+```
+
+The reads are 14 GB, and ENA's FTP may serve them at about 1 MB/s; the SRA
+file on the AWS mirror (`https://sra-pub-run-odp.s3.amazonaws.com/sra/ERR8666127/ERR8666127`)
+converted with `fasterq-dump` holds the same reads.
+
+```bash
+sbatch -c 4 --mem 32G -t 1-0 --wrap "benchmarks/arabidopsis/misjoin/run_dnadis.sh DATA_DIR SISTERS_DIR MISJOIN_DIR OUT_DIR --cluster --partition cpuq --max-threads-dist 16 --max-mem-dist 64"
+python benchmarks/arabidopsis/misjoin/evaluate.py OUT_DIR MISJOIN_DIR
+```
+
+`SISTERS_DIR` is an output folder of the main benchmark: its Col-0
+assemblies and Ler are the sisters (TAIR10 is left out, as the reference).
+The Col-0 assemblies are of the query's genotype, so their carriers of a
+join do not count, while their contradictions do. `run_dnadis.sh` runs the
+calls with three kinds of evidence: `dnadis assess --break` with the reads
+(sampled to 40x) and the sisters (`OUT_DIR/run`), then `dnadis misjoin
+identify` with the reads only (`OUT_DIR/reads_only`) and with the sisters
+only (`OUT_DIR/sisters_only`), and finally `dnadis scaffold` on the broken
+query (`OUT_DIR/run/scaffold`).
+
+`evaluate.py` gives each planted junction the call whose break interval
+holds it (within 20 kb), lists every other call as false, and traces the
+scaffold AGP through the break AGP to the Col-0 assembly: a join between
+two consecutive places of a scaffold is correct when they are on one
+chromosome and strand, in order, with no other part of the query between
+them. It writes `OUT_DIR/misjoin_report.tsv`,
+`OUT_DIR/misjoin_false_calls.tsv` and `OUT_DIR/scaffold_joins_report.tsv`.
+
+Results on 3068f20 with the scaffold fixes of `fix/scaffold-ragtag-fragment-orientation`
+(read-split breaks within 6 bp of the planted junction):
+
+| Kind | Reads + sisters | Reads only | Sisters only |
+|---|---|---|---|
+| `between_chromosomes` (4) | 4 break | 3 break, 1 review | 4 break (medium) |
+| `insertion` (4) | 4 break | 4 break | 4 review |
+| `centromere` (2) | 2 review | 2 review | 2 review |
+| `scaffold_gap` (2) | 2 review | 2 review | 2 review |
+| `within_chromosome`, `inversion` (4) | no call | no call | no call |
+| other calls | 13 keep, 1 review | 2 keep, 11 review | 13 keep, 1 review |
+
+No mode breaks a contig where nothing was planted; the other calls are at
+repeat arrays (`piled_side`, tandem repeats). Sisters alone break at most
+at `medium`, which `--break` does not apply by default, and sisters stop
+read-only `review` calls at arrays from becoming candidates. Of the 50
+joins `dnadis scaffold` makes, 37 are correct; the 13 others carry the
+planted joins left unbroken (the `review` calls and the last two kinds).
+Before the fixes, RagTag did not run against TAIR10's `Chr` names and
+fragments kept their input strand: 11 of 50 were correct.
