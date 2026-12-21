@@ -9,7 +9,9 @@ examined around each break:
   break position.  It is evidence of a break only when its reads are at least
   ``min_split_share`` of the reads there (those ending in it plus those
   running through its position): in repeats, reads from other copies end
-  where their copy differs while most reads run through.  What the clipped
+  where their copy differs while most reads run through.  A smaller group
+  that is still at least ``min_mixed_share`` of them (``split_mixed()``)
+  keeps spanning reads from keeping the join.  What the clipped
   part of the read does (from the ``SA`` tag, ``clip_kind()``) decides
   whether an end counts.  One that rejoins the contig collinearly (same
   strand, in read order) within ``rejoin_max_gap`` bp of where it left,
@@ -70,6 +72,7 @@ class ReadParams:
     min_split: int = 3
     min_spanning: int = 3
     min_split_share: float = 0.5
+    min_mixed_share: float = 0.25
     tandem_k: int = 21
     tandem_bin: int = 1_000
     tandem_window: int = 10_000
@@ -101,6 +104,13 @@ class ReadEvidence:
         """Whether the clipped-end cluster is evidence of a break."""
         n = self.split_reads
         return n >= p.min_split and n >= p.min_split_share * (n + self.split_through)
+
+    def split_mixed(self, p: "ReadParams") -> bool:
+        """Whether the clipped-end cluster, below ``min_split_share`` or not,
+        is too large a share of the reads at its position
+        (``min_mixed_share``) for spanning reads to keep the join."""
+        n = self.split_reads
+        return n >= p.min_split and n >= p.min_mixed_share * (n + self.split_through)
 
 
 def _clip_ends(aln) -> List[Tuple[int, int]]:

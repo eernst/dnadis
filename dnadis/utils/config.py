@@ -245,6 +245,7 @@ CONFIG_SCHEMA: Dict[str, Dict[str, str]] = {
         "min_clip": "misjoin_min_clip",
         "min_split": "misjoin_min_split",
         "min_split_share": "misjoin_min_split_share",
+        "min_mixed_share": "misjoin_min_mixed_share",
         "min_spanning": "misjoin_min_spanning",
         "rejoin_max_gap": "misjoin_rejoin_max_gap",
         "break_scaffold_gaps": "misjoin_break_scaffold_gaps",
