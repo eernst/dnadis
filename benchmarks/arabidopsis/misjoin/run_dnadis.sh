@@ -7,7 +7,7 @@
 # for the reference. SISTERS_DIR: a results folder of the main benchmark
 # (benchmarks/arabidopsis/run_dnadis.sh), whose assemblies are the sisters
 # (TAIR10 left out: it is the reference). MISJOIN_DIR: this benchmark's
-# inputs (fetch_data.sh here), for the fragmented query and its reads.
+# inputs (fetch_data.sh and fetch_reads.sh here): the fragmented query and its reads.
 #
 # 1. dnadis assess --break on the fragmented query with its reads, sampled
 #    to 40x, and the sisters (OUT_DIR/run): misjoin calls with sister and read

@@ -1,0 +1,4 @@
+# The HiFi reads of the Col-0 assembly (sources.tsv col0_hifi), for
+# fetch_reads.sh ena (see benchmarks/fetch_data.sh for the columns).
+name	role	file	url	md5	size_bytes	description
+col0_hifi_reads	component	ERR8666127.fastq.gz	https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR866/007/ERR8666127/ERR8666127.fastq.gz	e969dc4862fe5940049f647b88ef8797	14044296938	The HiFi reads of that assembly (Sequel II, Q20; 17.7 Gb, about 130x)
