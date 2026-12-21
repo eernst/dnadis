@@ -80,7 +80,7 @@ class ReadParams:
     rejoin_min_past: int = 1_000
     rejoin_max_overlap: int = 1_000     # on the read, between joined pieces
     # count secondary alignments too: reads whose primary alignment is on
-    # another copy of the sequence (``borrow_partner_reads``)
+    # another copy of the sequence (``read_power()``'s reads at any MAPQ)
     secondary: bool = False
 
 

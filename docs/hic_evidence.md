@@ -251,7 +251,7 @@ split it.
 
 **Separation.** Candidates are kept apart from reference junctions throughout: their own sister
 query and probe files (`hic_regions.*`, `hic_probes.*` in the work folder), Hi-C pass and appended
-rows. Partners, borrowed read verdicts, short inserts and nested runs concern reference junctions
+rows. Partners, short inserts and nested runs concern reference junctions
 only. A candidate's read-power controls stay out of every junction's interval; a reference
 junction's ignore the candidates. The calls of reference junctions are the same with and without
 candidates. `--no-hic-candidates`

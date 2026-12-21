@@ -274,15 +274,6 @@ def add_identify_parameter_arguments(p, prefix: str = "", telomere_motif: bool =
                    help="a clipped read that rejoins the contig collinearly within this many "
                         "bp (an insertion or deletion in the read) runs through; kept below "
                         "--min-side-bp")
-    g.add_argument(o("read-partner-max-ref-dist"), dest=k("read_partner_max_ref_dist"), type=int, default=d.read_partner_max_ref_dist,
-                   help="a junction without uniquely placed reads (sequence shared by two "
-                        "contigs) is kept when its reads at any MAPQ run through it and another "
-                        "contig's junction, the same join or its reciprocal product with "
-                        "junction positions within this distance on the reference, is kept by "
-                        "its own reads")
-    g.add_argument(o("no-read-partners"), dest=k("read_partners"), action="store_false",
-                   help="do not take read verdicts from the same join or its reciprocal "
-                        "product on other contigs")
     g = p.add_argument_group(
         t("precaution"),
         "A break that rests on sister assemblies alone is medium confidence at most, "
@@ -427,8 +418,6 @@ def identify_params_from_args(args, telomere_motif: str, prefix: str = "") -> id
         telomere_window=a("telomere_window"),
         min_genotype_carriers=a("min_genotype_carriers"), max_insert_bp=a("max_insert_bp"),
         min_side_density=a("min_side_density"), ref_span_gate=a("ref_span_gate"),
-        read_partners=a("read_partners"),
-        read_partner_max_ref_dist=a("read_partner_max_ref_dist"),
         hic_candidates=a("hic_candidates"),
         break_scaffold_gaps=a("break_scaffold_gaps"),
         keep_scaffold_gaps=a("keep_scaffold_gaps"), low_mapq_hold=a("low_mapq_hold"),
