@@ -59,7 +59,7 @@ The main output file containing classification results and quality metrics for e
 | `classification` | string | Classification category (see [Categories](#classification-categories)) |
 | `classification_confidence` | string | Confidence level: `high`, `medium`, or `low` (see [Confidence](#classification-confidence)) |
 | `insdc_role` | string | INSDC role of the class: `chromosome` (chromosome-scale `chrom_assigned`), `unlocalized` (other `chrom_assigned`, `chrom_fragment`), `organelle` (`organelle_complete`, `organelle_partial`), `removed` (`haplotypic_duplication`, `false_duplication`, `cobiont`, `organelle_fragment`), `unplaced` (all others) |
-| `reversed` | yes/no | Whether the contig was reverse-complemented to match reference orientation |
+| `reversed` | yes/no | Whether the contig was reverse-complemented to match reference orientation: `chrom_assigned` and `chrom_fragment` contigs are written on the strand most of their aligned bp on their reference lie on (in a scaffold run, the orientation in the scaffold); contigs of other classes are written as assembled (`no`) |
 | `cobiont_taxid` | integer | NCBI taxonomy ID (only for `cobiont` classification) |
 | `cobiont_sci` | string | Scientific name of cobiont organism |
 
