@@ -619,3 +619,80 @@ def test_organelles_written_with_their_layout(tmp_path):
     rc = reverse_complement(circ)
     assert read_fasta_sequences(paths["organelles"]) == {
         "chrC": rc[7:] + rc[:7], "chrM_1": reverse_complement(part)}
+
+
+def _named_ragtag(calls, orients):
+    """A stand-in for _run_ragtag_scaffold that places the contigs in file
+    order on the reference sequence it is given (named as in that FASTA)."""
+    def run(ref_chr_fasta, contigs_fasta, work_dir, threads):
+        (ref_name,) = read_fasta_sequences(ref_chr_fasta)
+        calls.append(ref_name)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        rows, pos = [], 1
+        for i, (contig, seq) in enumerate(read_fasta_sequences(contigs_fasta).items()):
+            if i:
+                rows.append(f"{ref_name}_RagTag\t{pos}\t{pos + 99}\t{2 * i}\tU\t100\tscaffold\tyes\talign_genus")
+                pos += 100
+            rows.append(f"{ref_name}_RagTag\t{pos}\t{pos + len(seq) - 1}\t{2 * i + 1}\tW\t{contig}"
+                        f"\t1\t{len(seq)}\t{orients.get(contig, '+')}")
+            pos += len(seq)
+        agp = work_dir / "ragtag.scaffold.agp"
+        agp.write_text("\n".join(rows) + "\n")
+        return agp
+    return run
+
+
+def test_ragtag_scaffolds_against_reference_names_unlike_the_normalized(
+    tmp_path, monkeypatch, caplog,
+):
+    """A reference whose FASTA names differ from the normalized ids (Chr1
+    for chr1) is still given to RagTag, and RagTag's orientations are
+    kept; a reference sequence not in the FASTA falls back to the built-in
+    scaffolder with a warning."""
+    import logging
+
+    from dnadis.output import scaffolding
+
+    seqs = {"a": "ACGTT" * 100, "b": "GGCAT" * 60}
+    calls = []
+    monkeypatch.setattr(scaffolding, "_run_ragtag_scaffold", _named_ragtag(calls, {"b": "-"}))
+
+    def run(ref_seqs):
+        return scaffolding._scaffold_group(
+            scaffold_name="Chr1", ref_id="chr1", contig_names=["a", "b"],
+            query_seqs=seqs, ref_seqs=ref_seqs, contig_orientations={},
+            qr_ref_ranges={("a", "chr1"): (0, 500), ("b", "chr1"): (600, 900)},
+            ref_norm_to_orig={"chr1": "Chr1"}, have_ragtag=True,
+            work_dir=tmp_path / "w", threads=1, gap_size=10)
+
+    res = run({"Chr1": "A" * 2000})
+    assert calls == ["Chr1"]
+    w = [ln.split("\t") for ln in res.agp_lines if ln.split("\t")[4] == "W"]
+    assert [(f[5], f[8]) for f in w] == [("a", "+"), ("b", "-")]
+    assert res.scaffold_seq.endswith(reverse_complement(seqs["b"]))
+
+    with caplog.at_level(logging.WARNING):
+        res = run({"Chr2": "A" * 2000})
+    assert calls == ["Chr1"]                          # RagTag not run
+    assert res.scaffold_seq and not res.confidences   # built-in scaffolder
+    assert "reference sequence chr1 not found" in caplog.text
+
+
+def test_fragments_are_oriented_and_other_classes_stay_as_assembled():
+    """Phase 10 orients every contig with a reference assignment by its
+    block strands; before writing, only chromosome classes keep theirs."""
+    from dnadis.classification.classifier import determine_contig_orientations
+    from dnadis.cli import _chromosomal_orientations
+
+    rows = [macro_row("chrom", 0, 9000, strand="-"), macro_row("frag", 0, 500, strand="-"),
+            macro_row("frag", 600, 700, strand="+"), macro_row("copy", 0, 800, strand="-")]
+    best_ref = {"chrom": "chr1A", "frag": "chr1A", "copy": "chr1A", "none": ""}
+    orients = determine_contig_orientations(rows, best_ref, {c for c, r in best_ref.items() if r})
+    assert orients == {"chrom": True, "frag": True, "copy": True}
+
+    clfs = [_clf("chrom", "chr1A", "chrom_assigned", "chr1A"),
+            _clf("frag", "chr1A_f1", "chrom_fragment", "chr1A"),
+            _clf("copy", "contig_1", "redundant", "chr1A")]
+    _chromosomal_orientations(clfs, orients)
+    assert orients == {"chrom": True, "frag": True}
+    assert [c.reversed for c in clfs] == [True, True, False]

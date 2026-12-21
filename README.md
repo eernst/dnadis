@@ -17,7 +17,7 @@
 - **Cobiont screening** via centrifuger taxonomic classification
 - **Copy classes** for contigs that duplicate assembled chromosomes (haplotypic duplication, false duplication, extra copy), told apart by read depth and by the reads at the bases where the copies differ, with an INSDC role per contig and the sample's heterozygosity
 - **Chimera flagging** for contigs with evidence from multiple chromosomes
-- **Orientation determination** for chromosome-assigned contigs
+- **Orientation determination** for chromosome-assigned contigs and chromosome fragments
 - **Contig renaming** to reference-based names following the scheme `chr<ref>(_s<set>)?(_c<copy>)?(_p<piece>)?` for chromosome-scale contigs and `chr<ref>(_s<set>)?_f<frag>` for fragments — for example: `chr1A` (chromosome-scale, single copy), `chr1A_s1`/`chr1A_s2` (chromosome-scale, query subgenome sets 1 and 2), `chr1A_f1`/`chr1A_f2` (chromosome fragments by descending length), `chr1A_c1`/`chr1A_c2` (rare duplicate chromosome-scale copies), `chr1A_p1`/`chr1A_p2` (the two complete chromosomes of a fission), `chr1A_s2_f1` (fragment from set 2); non-chromosome contigs are named `contig_1`, `contig_2`, etc. by descending length (see [Contig Naming Scheme](#contig-naming-scheme))
 - **BUSCO completeness evaluation** (optional) via compleasm, reported separately for chromosome-length contigs and all other contigs
 - **Misjoin calls** (`dnadis assess`): contigs that join two reference chromosomes, or two copies of one, are tested against the other assemblies of the run and against reads; with `--break` they are split at the confirmed breaks

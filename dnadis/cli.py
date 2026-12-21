@@ -207,7 +207,7 @@ from dnadis.output.tsv_output import (
     write_rdna_arrays_tsv,
 )
 from dnadis.output.plotting import run_assembly_report
-from dnadis.models import AssemblyResult, OrganelleCalls, ReferenceContext
+from dnadis.models import AssemblyResult, ContigClassification, OrganelleCalls, ReferenceContext
 
 
 class _RemovedOrganelleTolerance(argparse.Action):
@@ -860,6 +860,28 @@ def _gc_without_rdna_arrays(
 # ---------------------------------------------------------------------------
 # run_assembly: per-assembly analysis pipeline
 # ---------------------------------------------------------------------------
+def _chromosomal_orientations(
+    classifications: List[ContigClassification],
+    contig_orientations: Dict[str, bool],
+) -> None:
+    """Keep the orientations (phase 10) of chromosome contigs only
+    (``chrom_assigned``, ``chrom_fragment``), in *contig_orientations* and
+    each classification's ``reversed``: phase 10 orients every contig with a
+    reference assignment, and contigs classified otherwise since (copies,
+    rDNA, debris) stay as assembled."""
+    from dnadis.output.comparison import CHROMOSOMAL_CLASSES
+    from dnadis.utils.logging_config import get_logger
+    logger = get_logger("cli")
+    for clf in classifications:
+        if clf.classification not in CHROMOSOMAL_CLASSES:
+            contig_orientations.pop(clf.original_name, None)
+            clf.reversed = False
+        else:
+            clf.reversed = contig_orientations.get(clf.original_name, False)
+    n = sum(1 for v in contig_orientations.values() if v)
+    logger.info(f"{n} chromosome contig(s) written reverse-complemented to the reference strand")
+
+
 def run_assembly(
     args,
     ref_ctx: ReferenceContext,
@@ -1864,10 +1886,13 @@ def _run_assembly_phases(
 
     # --- Phase 10: Orientation determination ---
     logger.phase("Phase 10: Orientation determination")
+    # Every contig with a reference assignment: chromosome fragments too,
+    # which phase 12 classifies (orientations of other classes are dropped
+    # before scaffolding, _chromosomal_orientations()).
     contig_orientations = determine_contig_orientations(
         macro_block_rows=ev.macro_block_rows,
         best_ref=best_ref,
-        chromosome_contigs=chromosome_contigs,
+        chromosome_contigs={c for c, r in best_ref.items() if r},
         query_lengths=qry_lengths,
     )
     # Sister-placed contigs have few or no reference blocks to vote on
@@ -2520,6 +2545,10 @@ def _run_assembly_phases(
             logger.info("Phase 15: Skipping compleasm (--skip-compleasm)")
         else:
             logger.info("Phase 15: Skipping compleasm (no --compleasm-lineage specified)")
+
+    # Only chromosome contigs (fragments included) are written on the
+    # reference's strand; contigs of the other classes stay as assembled.
+    _chromosomal_orientations(classifications, contig_orientations)
 
     # --- Phase 16: Scaffolding (optional) ---
     scaffolded_seqs: Dict[str, str] = {}

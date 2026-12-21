@@ -1511,6 +1511,20 @@ class _ScaffoldGroupResult:
     hic_excluded: Dict[str, str] = field(default_factory=dict)
 
 
+def _ref_seq_key(
+    ref_id: str,
+    ref_seqs: Dict[str, str],
+    ref_norm_to_orig: Optional[Dict[str, str]],
+) -> Optional[str]:
+    """Name of reference sequence *ref_id* (normalized) in *ref_seqs* (keyed
+    by the FASTA's names), or None."""
+    orig = ref_norm_to_orig.get(ref_id, ref_id) if ref_norm_to_orig else ref_id
+    for key in (orig, ref_id):
+        if key in ref_seqs:
+            return key
+    return None
+
+
 def _scaffold_group(
     scaffold_name: str,
     ref_id: str,
@@ -1579,113 +1593,102 @@ def _scaffold_group(
     n_contigs = len(contig_names)
     logger.info(f"{scaffold_name}: scaffolding {n_contigs} contigs")
 
-    if have_ragtag and ref_id in ref_seqs:
-        # Extract reference chromosome to temp FASTA
+    # The reference sequence under its name in the FASTA: ref_id is the
+    # normalized name (chr1), which differs from the FASTA's (Chr1, 1, ...)
+    # for most references.
+    ref_seq_key = _ref_seq_key(ref_id, ref_seqs, ref_norm_to_orig)
+    if have_ragtag and ref_seq_key is None:
+        logger.warning(f"{scaffold_name}: reference sequence {ref_id} not found for RagTag, "
+                       f"using the built-in scaffolder")
+    if have_ragtag and ref_seq_key is not None:
         chr_work = work_dir / scaffold_name
         chr_work.mkdir(parents=True, exist_ok=True)
         ref_chr_fasta = chr_work / "ref_chr.fa"
-        # Find original ref ID in ref_seqs
-        ref_seq_key = None
-        for key in ref_seqs:
-            orig = ref_norm_to_orig.get(ref_id, ref_id) if ref_norm_to_orig else ref_id
-            if key == orig or key == ref_id:
-                ref_seq_key = key
-                break
-        if ref_seq_key is None:
-            # Try to find by iterating ref_norm_to_orig
-            if ref_norm_to_orig:
-                orig_id = ref_norm_to_orig.get(ref_id, ref_id)
-                if orig_id in ref_seqs:
-                    ref_seq_key = orig_id
+        write_fasta({ref_seq_key: ref_seqs[ref_seq_key]}, ref_chr_fasta)
+        # Remove stale .fai so pysam/samtools re-indexes
+        ref_fai = Path(str(ref_chr_fasta) + ".fai")
+        if ref_fai.exists():
+            ref_fai.unlink()
 
-        if ref_seq_key and ref_seq_key in ref_seqs:
-            write_fasta({ref_seq_key: ref_seqs[ref_seq_key]}, ref_chr_fasta)
-            # Remove stale .fai so pysam/samtools re-indexes
-            ref_fai = Path(str(ref_chr_fasta) + ".fai")
-            if ref_fai.exists():
-                ref_fai.unlink()
+        # Extract contigs to temp FASTA
+        contigs_fasta = chr_work / "contigs.fa"
+        contig_seqs_subset = {}
+        for cn in contig_names:
+            if cn in (composites or {}):
+                contig_seqs_subset[cn] = _render_parts(
+                    cn, composites[cn], query_seqs, gap_size,
+                )[0]
+            elif cn in query_seqs:
+                contig_seqs_subset[cn] = query_seqs[cn]
+        write_fasta(contig_seqs_subset, contigs_fasta)
+        # Remove stale .fai so pysam/samtools re-indexes
+        contigs_fai = Path(str(contigs_fasta) + ".fai")
+        if contigs_fai.exists():
+            contigs_fai.unlink()
 
-            # Extract contigs to temp FASTA
-            contigs_fasta = chr_work / "contigs.fa"
-            contig_seqs_subset = {}
-            for cn in contig_names:
-                if cn in (composites or {}):
-                    contig_seqs_subset[cn] = _render_parts(
-                        cn, composites[cn], query_seqs, gap_size,
-                    )[0]
-                elif cn in query_seqs:
-                    contig_seqs_subset[cn] = query_seqs[cn]
-            write_fasta(contig_seqs_subset, contigs_fasta)
-            # Remove stale .fai so pysam/samtools re-indexes
-            contigs_fai = Path(str(contigs_fasta) + ".fai")
-            if contigs_fai.exists():
-                contigs_fai.unlink()
+        # Run RagTag (we use only its AGP; see _scaffold_from_ragtag_agp)
+        ragtag_dir = chr_work / "ragtag_out"
+        agp_path = _run_ragtag_scaffold(
+            ref_chr_fasta, contigs_fasta, ragtag_dir, threads,
+        )
 
-            # Run RagTag (we use only its AGP; see _scaffold_from_ragtag_agp)
-            ragtag_dir = chr_work / "ragtag_out"
-            agp_path = _run_ragtag_scaffold(
-                ref_chr_fasta, contigs_fasta, ragtag_dir, threads,
+        if agp_path:
+            gh = hic.group(scaffold_name) if hic is not None else None
+            (scaffold_seq, agp_lines, unplaced, out_of_order,
+             telomere_inward, telomere_reversed) = _scaffold_from_ragtag_agp(
+                agp_path, query_seqs, scaffold_name, gap_size, ref_seq_key,
+                composites=composites, fragments=fragments, footprints=footprints,
+                telomeres=telomeres, contig_ends=contig_ends, hic=gh,
             )
-
-            if agp_path:
-                gh = hic.group(scaffold_name) if hic is not None else None
-                (scaffold_seq, agp_lines, unplaced, out_of_order,
-                 telomere_inward, telomere_reversed) = _scaffold_from_ragtag_agp(
-                    agp_path, query_seqs, scaffold_name, gap_size, ref_seq_key,
-                    composites=composites, fragments=fragments, footprints=footprints,
-                    telomeres=telomeres, contig_ends=contig_ends, hic=gh,
+            conf_path = ragtag_dir / "ragtag.scaffold.confidence.txt"
+            confidences = _parse_ragtag_confidence(conf_path)
+            # At least one component always stays, since a fragment is
+            # left out only beside a neighbour that stays.  The fallback
+            # below orders every contig afresh, so this branch's left-out
+            # fragments are recorded only when its scaffold is used.
+            if scaffold_seq and agp_lines:
+                _log_out_of_order(scaffold_name, out_of_order, footprints, confidences)
+                result.out_of_order = out_of_order
+                # A fragment left out has no position in the scaffold;
+                # its location confidence is in the log above.
+                for frag in out_of_order:
+                    confidences.pop(frag, None)
+                _log_telomere_layout(
+                    scaffold_name, telomere_inward, telomere_reversed,
+                    telomeres or {}, confidences, ragtag=True,
                 )
-                conf_path = ragtag_dir / "ragtag.scaffold.confidence.txt"
-                confidences = _parse_ragtag_confidence(conf_path)
-                # At least one component always stays, since a fragment is
-                # left out only beside a neighbour that stays.  The fallback
-                # below orders every contig afresh, so this branch's left-out
-                # fragments are recorded only when its scaffold is used.
-                if scaffold_seq and agp_lines:
-                    _log_out_of_order(scaffold_name, out_of_order, footprints, confidences)
-                    result.out_of_order = out_of_order
-                    # A fragment left out has no position in the scaffold;
-                    # its location confidence is in the log above.
-                    for frag in out_of_order:
-                        confidences.pop(frag, None)
-                    _log_telomere_layout(
-                        scaffold_name, telomere_inward, telomere_reversed,
-                        telomeres or {}, confidences, ragtag=True,
-                    )
-                    result.telomere_inward = telomere_inward
-                    for contig in telomere_inward:
+                result.telomere_inward = telomere_inward
+                for contig in telomere_inward:
+                    confidences.pop(contig, None)
+                if gh is not None:
+                    _log_hic_excluded(scaffold_name, gh)
+                    _log_orientation(scaffold_name, gh)
+                    result.hic_excluded = dict(gh.excluded)
+                    gh.commit()
+                    for contig in gh.excluded:
                         confidences.pop(contig, None)
-                    if gh is not None:
-                        _log_hic_excluded(scaffold_name, gh)
-                        _log_orientation(scaffold_name, gh)
-                        result.hic_excluded = dict(gh.excluded)
-                        gh.commit()
-                        for contig in gh.excluded:
-                            confidences.pop(contig, None)
-                    # RagTag's orientation confidence is the share of aligned
-                    # bp supporting the orientation it chose; a reversed
-                    # contig gets the share supporting the one written.
-                    for contig in telomere_reversed:
-                        if contig in confidences:
-                            g, loc, o = confidences[contig]
-                            confidences[contig] = (g, loc, 1.0 - o)
-                    if unplaced:
-                        logger.warning(
-                            f"{scaffold_name}: RagTag could not place "
-                            f"{len(unplaced)} contig(s): {', '.join(unplaced)} "
-                            f"(emitted as separate scaffolds)"
-                        )
-                    result.unplaced = unplaced
-                    result.scaffold_seq = scaffold_seq
-                    result.agp_lines = agp_lines
-                    result.confidences = confidences
-                    return result
-                else:
-                    logger.warning(f"{scaffold_name}: RagTag AGP had no placed components, falling back")
+                # RagTag's orientation confidence is the share of aligned
+                # bp supporting the orientation it chose; a reversed
+                # contig gets the share supporting the one written.
+                for contig in telomere_reversed:
+                    if contig in confidences:
+                        g, loc, o = confidences[contig]
+                        confidences[contig] = (g, loc, 1.0 - o)
+                if unplaced:
+                    logger.warning(
+                        f"{scaffold_name}: RagTag could not place "
+                        f"{len(unplaced)} contig(s): {', '.join(unplaced)} "
+                        f"(emitted as separate scaffolds)"
+                    )
+                result.unplaced = unplaced
+                result.scaffold_seq = scaffold_seq
+                result.agp_lines = agp_lines
+                result.confidences = confidences
+                return result
             else:
-                logger.warning(f"{scaffold_name}: RagTag failed, falling back to built-in scaffolder")
+                logger.warning(f"{scaffold_name}: RagTag AGP had no placed components, falling back")
         else:
-            logger.warning(f"{scaffold_name}: reference sequence not found, falling back")
+            logger.warning(f"{scaffold_name}: RagTag failed, falling back to built-in scaffolder")
 
     # Fallback: built-in scaffolder (no RagTag confidences)
     gh = hic.group(scaffold_name) if hic is not None else None

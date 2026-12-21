@@ -92,17 +92,18 @@ def determine_contig_orientations(
     chromosome_contigs: Set[str],
     query_lengths: Optional[Dict[str, int]] = None,
 ) -> Dict[str, bool]:
-    """Determine which chromosome contigs need to be reverse-complemented.
+    """Determine which contigs need to be reverse-complemented.
 
-    Only chromosome-assigned contigs are subject to reorientation based on synteny
-    block strand votes. Non-chromosome contigs (debris, cobionts, unclassified)
-    are left in their original orientation since they lack reliable synteny evidence.
+    Each contig of *chromosome_contigs* (the contigs with a reference
+    assignment, chromosome fragments included) is oriented by the strand
+    votes of its synteny blocks on that reference. Contigs left out keep
+    their original orientation.
 
     Returns:
         Dict[str, bool]: Mapping of contig name to orientation flag.
             True = contig should be reverse-complemented to match reference orientation.
             False = contig is already in correct orientation.
-            Only chromosome contigs are included in the returned dict.
+            Only contigs of *chromosome_contigs* are included.
     """
     orientations: Dict[str, bool] = {}
 
@@ -120,7 +121,7 @@ def determine_contig_orientations(
 
         if should_reverse:
             contig_len = query_lengths.get(contig, 0) if query_lengths else 0
-            logger.info(f"Contig {contig} ({contig_len:,} bp) will be reverse-complemented (fwd={fwd_bp:,} bp, rev={rev_bp:,} bp)")
+            logger.debug(f"Contig {contig} ({contig_len:,} bp) will be reverse-complemented (fwd={fwd_bp:,} bp, rev={rev_bp:,} bp)")
 
     return orientations
 
