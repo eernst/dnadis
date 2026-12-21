@@ -109,8 +109,13 @@ Reads override the action when they are clear (``reads.py``).  A clipped-end
 cluster of ``min_split`` or more reads that are at least ``min_split_share``
 of the reads at its position, with fewer than two spanning reads, gives
 ``break``, except that a ``sister_supported`` join goes to ``review``;
-``min_spanning`` spanning reads without such a cluster give ``keep``; such a
-cluster with two or more spanning reads turns a ``break`` into ``review``.
+``min_spanning`` spanning reads give ``keep`` when no break has a cluster of
+``min_split`` or more reads that are at least ``min_mixed_share`` of the
+reads there, with a confidence from the reads: ``high`` with no cluster of
+``min_split`` reads at any break, ``medium`` with a smaller share.  Such a
+cluster with spanning reads (two or more for a cluster above
+``min_split_share``, ``min_spanning`` for a smaller one) turns a ``break``
+into ``review`` (flag ``reads_mixed``).
 When reads leave a shared segment at one edge only, while ``min_spanning``
 run through the other edge and fewer than two cover the segment, the
 segment belongs to the side the reads run into: only the split edge is
@@ -238,6 +243,10 @@ def check_params(p: IdentifyParams) -> None:
                     ("--anchor-min-ratio", p.anchor_min_ratio)):
         if not 0 <= v <= 1:
             raise ValueError(f"{flag} ({v}) must be between 0 and 1")
+    r = p.reads
+    if not 0 <= r.min_mixed_share <= r.min_split_share <= 1:
+        raise ValueError(f"--min-mixed-share ({r.min_mixed_share}) must be between 0 and "
+                         f"--min-split-share ({r.min_split_share}), which must be at most 1")
     if p.min_expected_reads < 0:
         raise ValueError(f"--min-expected-reads ({p.min_expected_reads}) must not be negative")
     if p.power_reach <= 0:
@@ -726,9 +735,10 @@ def apply_reads(jc: JunctionCall, evs: List[Optional[rd.ReadEvidence]], p: rd.Re
         return
     split = all(e.split_supported(p) for e in seen)
     span = max(e.spanning for e in seen)
-    if split and span >= 2:
+    if (split and span >= 2) or (span >= p.min_spanning and any(e.split_mixed(p) for e in seen)):
         # reads both leave and cross the junction (two haplotypes, or reads
-        # from another copy of a repeat): the break is not confirmed
+        # from another copy of a repeat): the break is not confirmed, and
+        # neither is the join
         if jc.action == "break":
             jc.action = "review"
             jc.confidence = "low"
@@ -742,6 +752,11 @@ def apply_reads(jc: JunctionCall, evs: List[Optional[rd.ReadEvidence]], p: rd.Re
         _confirmed(jc)
         jc.flags.append("reads_split")
     elif span >= p.min_spanning:
+        if jc.action != "keep":
+            # the reads decide the join, so they set the confidence: lower
+            # where a few reads leave it (below min_mixed_share)
+            jc.confidence = ("medium" if any(e.split_reads >= p.min_split for e in seen)
+                             else "high")
         jc.action = "keep"
         jc.flags.append("reads_span")
 

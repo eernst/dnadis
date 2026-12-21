@@ -1358,6 +1358,74 @@ def test_apply_reads_overrides_action():
     assert jc.action == "keep" and "reads_mixed" in jc.flags
 
 
+def test_cluster_below_the_split_share_withholds_a_read_keep():
+    p = rd.ReadParams()
+    # a cluster just below min_split_share, with as many reads spanning
+    near = rd.ReadEvidence(split_reads=14, split_pos=2_955_000, split_through=16, spanning=15)
+    assert not near.split_supported(p) and near.split_mixed(p)
+    jc = idf.decide("asm", _junction(), _units(["contradicts"] * 3), idf.IdentifyParams(), [])
+    assert (jc.action, jc.confidence) == ("break", "high")
+    pos = jc.breaks[0].pos
+    idf.apply_reads(jc, [near], p)
+    assert (jc.action, jc.confidence) == ("review", "low")
+    assert "reads_mixed" in jc.flags and "reads_span" not in jc.flags
+    assert jc.breaks[0].pos == pos
+    # a join the sisters carry stays kept
+    jc = idf.decide("asm", _junction(), _units(["carries"] * 2), idf.IdentifyParams(), [])
+    idf.apply_reads(jc, [near], p)
+    assert (jc.action, jc.confidence) == ("keep", "high") and "reads_mixed" in jc.flags
+    # below min_mixed_share (or fewer than min_split reads) the spanning reads keep it
+    for ev in (rd.ReadEvidence(split_reads=5, split_pos=1, split_through=20, spanning=15),
+               rd.ReadEvidence(split_reads=2, split_pos=1, split_through=0, spanning=15)):
+        assert not ev.split_mixed(p)
+        jc = idf.decide("asm", _junction(), _units(["contradicts"] * 3), idf.IdentifyParams(), [])
+        idf.apply_reads(jc, [ev], p)
+        assert jc.action == "keep" and "reads_span" in jc.flags
+    # min_mixed_share at min_split_share: only a supported cluster withholds the keep
+    jc = idf.decide("asm", _junction(), _units(["contradicts"] * 3), idf.IdentifyParams(), [])
+    idf.apply_reads(jc, [near], rd.ReadParams(min_mixed_share=0.5))
+    assert jc.action == "keep" and "reads_span" in jc.flags
+    # fewer than min_spanning spanning reads: the reads decide nothing
+    jc = idf.decide("asm", _junction(), _units(["contradicts"] * 3), idf.IdentifyParams(), [])
+    idf.apply_reads(jc, [rd.ReadEvidence(split_reads=14, split_pos=1, split_through=16,
+                                         spanning=2)], p)
+    assert (jc.action, jc.confidence) == ("break", "high") and not jc.flags
+
+
+def test_mixed_cluster_at_one_edge_withholds_a_read_keep():
+    # a shared segment whose edges both have spanning reads: one edge's
+    # cluster above min_split_share is not enough to break, but no keep
+    p = rd.ReadParams()
+    jc = idf.decide("asm", _junction(), _units(["contradicts"] * 3), idf.IdentifyParams(), [])
+    b = jc.breaks[0]
+    jc.breaks = [idf.Break(b.pos - 5_000, b.lo, b.pos - 5_000, "shared_left_edge"),
+                 idf.Break(b.pos + 5_000, b.pos + 5_000, b.hi, "shared_right_edge")]
+    jc.core = ("partner_shared", b.pos - 5_000, b.pos + 5_000)
+    idf.apply_reads(jc, [rd.ReadEvidence(split_reads=10, split_pos=b.pos - 5_000,
+                                         split_through=5, spanning=6),
+                         rd.ReadEvidence(spanning=6)], p)
+    assert (jc.action, jc.confidence) == ("review", "low") and "reads_mixed" in jc.flags
+
+
+def test_read_keep_takes_its_confidence_from_the_reads():
+    p = rd.ReadParams()
+    clean = rd.ReadEvidence(spanning=12)
+    few = rd.ReadEvidence(split_reads=4, split_pos=1, split_through=36, spanning=30)
+    for statuses, before in ((["contradicts"] * 2, ("break", "medium")),
+                             (["contradicts"] * 3, ("break", "high")),
+                             ([], ("review", "low"))):
+        for ev, conf in ((clean, "high"), (few, "medium")):
+            jc = idf.decide("asm", _junction(), _units(statuses), idf.IdentifyParams(), [])
+            assert (jc.action, jc.confidence) == before
+            idf.apply_reads(jc, [ev], p)
+            assert (jc.action, jc.confidence) == ("keep", conf) and "reads_span" in jc.flags
+    # a join the sisters keep keeps the sisters' confidence
+    jc = idf.decide("asm", _junction(), _units(["carries"]), idf.IdentifyParams(), [])
+    assert (jc.action, jc.confidence) == ("keep", "medium")
+    idf.apply_reads(jc, [clean], p)
+    assert (jc.action, jc.confidence) == ("keep", "medium")
+
+
 def _array_contig(seed=7):
     """30 kb unique, a 40,160 bp array of a 251 bp unit (1% substitutions), 30 kb unique."""
     rng = random.Random(seed)
@@ -2423,6 +2491,12 @@ def test_check_params_refuses_unsound_read_power_settings():
                {"min_expected_reads": -1}, {"power_reach": 0}):
         with pytest.raises(ValueError):
             idf.check_params(idf.IdentifyParams(**kw))
+    for mixed, split in ((0.6, 0.5), (-0.1, 0.5), (0.5, 1.2)):
+        with pytest.raises(ValueError):
+            idf.check_params(idf.IdentifyParams(
+                reads=rd.ReadParams(min_mixed_share=mixed, min_split_share=split)))
+    for mixed in (0.0, 0.5):
+        idf.check_params(idf.IdentifyParams(reads=rd.ReadParams(min_mixed_share=mixed)))
 
 
 def test_read_power_expects_reads_where_none_cross(tmp_path):

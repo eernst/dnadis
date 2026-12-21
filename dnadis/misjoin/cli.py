@@ -268,6 +268,10 @@ def add_identify_parameter_arguments(p, prefix: str = "", telomere_motif: bool =
     g.add_argument(o("min-split-share"), dest=k("min_split_share"), type=float, default=r.min_split_share,
                    help="share of the reads at a split-read cluster that must end there "
                         "(the rest run through its position)")
+    g.add_argument(o("min-mixed-share"), dest=k("min_mixed_share"), type=float, default=r.min_mixed_share,
+                   help="share of the reads at a split-read cluster of at least --min-split "
+                        "reads above which spanning reads do not keep the join (reads_mixed); "
+                        "at most --min-split-share")
     g.add_argument(o("min-spanning"), dest=k("min_spanning"), type=int, default=r.min_spanning,
                    help="spanning reads that refute a break")
     g.add_argument(o("rejoin-max-gap"), dest=k("rejoin_max_gap"), type=int, default=r.rejoin_max_gap,
@@ -436,6 +440,7 @@ def identify_params_from_args(args, telomere_motif: str, prefix: str = "") -> id
     params.reads.min_split = a("min_split")
     params.reads.min_spanning = a("min_spanning")
     params.reads.min_split_share = a("min_split_share")
+    params.reads.min_mixed_share = a("min_mixed_share")
     params.reads.rejoin_max_gap = a("rejoin_max_gap")
     params.hic.index.min_mapq = a("hic_min_mapq")
     params.hic.evidence.min_expected = a("hic_min_expected")
