@@ -788,35 +788,60 @@ def _overlap(a0: int, a1: int, b0: int, b1: int) -> int:
 _MIN_INSERT_SHARE = 0.8
 
 
-def _split_at_inserts(h: Hit, flanks: Sequence[Tuple[int, int]], min_bp: int) -> List[Hit]:
-    """*h*, or its pieces when its insertions empty a flank.
+def _part(h: Hit, start: int, end: int) -> Optional[Hit]:
+    """The part of *h* over contig[start:end], None when empty.
+
+    Sister positions are counted from the nearest end of the hit or of one
+    of its insertions, leaving out smaller indels in between."""
+    start, end = max(start, h.rstart), min(end, h.rend)
+    if start >= end:
+        return None
+    known = [(h.rstart, h.sister_at_left()), (h.rend, h.sister_at_right())]
+    known += [(x, s) for a, b, s in h.inserts for x in (a, b)]
+
+    def sister_at(pos: int) -> int:
+        x, s = min(known, key=lambda k: abs(k[0] - pos))
+        s += pos - x if h.strand == "+" else x - pos
+        return min(max(s, h.sstart), h.send)
+
+    s0, s1 = sorted((sister_at(start), sister_at(end)))
+    return replace(h, rstart=start, rend=end, sstart=s0, send=s1,
+                   inserts=tuple(i for i in h.inserts if start <= i[0] and i[1] <= end))
+
+
+def _split_at_inserts(
+    h: Hit, flanks: Tuple[Tuple[int, int], Tuple[int, int]], min_bp: int,
+) -> List[Hit]:
+    """*h*, or its parts on either side of a flank its insertions empty.
 
     A hit can run across contig sequence the sister lacks (an insertion in
     its CIGAR).  Where insertions are at least ``_MIN_INSERT_SHARE`` of what
     the hit spans of a flank and leave less than *min_bp* of it aligned, the
-    hit is split at them, as if the aligner had ended one hit there and begun
-    another.  Other insertions (a transposon in the contig) do not split it.
-    A hit need not reach the other flank: one crossing a run the sister lacks
-    can start a little inside it.
+    hit is split there.  The part on the junction's side ends at the first
+    insertion.  The other begins at the flank's far end: what the hit aligns
+    of the flank past the insertions is dropped, since a chain that took it
+    in would end there rather than at the switch.  Other insertions (a
+    transposon in the contig) do not split a hit.  A hit need not reach the
+    other flank: one crossing a run the sister lacks can start a little
+    inside it.
     """
-    cuts = set()
-    for lo, hi in flanks:
-        spanned = _overlap(h.rstart, h.rend, lo, hi)
-        inside = [i for i in h.inserts if _overlap(i[0], i[1], lo, hi)]
-        lacking = sum(_overlap(i[0], i[1], lo, hi) for i in inside)
-        if spanned >= min_bp > spanned - lacking and lacking >= _MIN_INSERT_SHARE * spanned:
-            cuts.update(inside)
-    if not cuts:
-        return [h]
-    pieces = []
-    rstart, at_left = h.rstart, h.sister_at_left()
-    for a, b, s in sorted(cuts) + [(h.rend, h.rend, h.sister_at_right())]:
-        if a > rstart:
-            pieces.append(replace(
-                h, rstart=rstart, rend=a, sstart=min(at_left, s), send=max(at_left, s),
-                inserts=tuple(i for i in h.inserts if rstart <= i[0] and i[1] <= a)))
-        rstart, at_left = b, s
-    return pieces
+    parts = [h]
+    for (lo, hi), is_right in zip(flanks, (False, True)):
+        out: List[Hit] = []
+        for x in parts:
+            spanned = _overlap(x.rstart, x.rend, lo, hi)
+            inside = [i for i in x.inserts if _overlap(i[0], i[1], lo, hi)]
+            lacking = sum(_overlap(i[0], i[1], lo, hi) for i in inside)
+            if not (spanned >= min_bp > spanned - lacking
+                    and lacking >= _MIN_INSERT_SHARE * spanned):
+                out.append(x)
+                continue
+            first, last = inside[0][0], inside[-1][1]
+            before = _part(x, x.rstart, first if is_right else min(first, lo))
+            after = _part(x, max(last, hi) if is_right else last, x.rend)
+            out.extend(y for y in (before, after) if y is not None)
+        parts = out
+    return parts
 
 
 def _best_contig(hits: List[Hit], lo: int, hi: int, min_bp: int) -> Optional[str]:

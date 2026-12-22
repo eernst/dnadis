@@ -1313,11 +1313,43 @@ def test_transposon_does_not_split_a_hit():
     # a hit inside one flank with two insertions
     assert pieces(h(400_000, 418_000, (401_000, 4_000), (408_000, 6_000))) == [(400_000, 418_000)]
     # almost nothing but insertion in the flank: the sister lacks that sequence
-    assert pieces(h(0, 340_000, (302_000, 36_000))) == [(0, 302_000), (338_000, 340_000)]
-    assert pieces(h(260_000, 600_000, (262_000, 36_000))) == [(260_000, 262_000), (298_000, 600_000)]
+    assert pieces(h(0, 340_000, (302_000, 36_000))) == [(0, 302_000)]
+    assert pieces(h(260_000, 600_000, (262_000, 36_000))) == [(298_000, 600_000)]
     # also where the hit starts a little inside the run
     assert pieces(h(300_200, 420_000, (300_500, 80_000)), (left, (300_000, 381_000))) == [
-        (300_200, 300_500), (380_500, 420_000)]
+        (300_200, 300_500), (381_000, 420_000)]
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_split_hit_does_not_rejoin_past_the_switch(strand):
+    # chr7A, a 50 kb run of chr9A, chr7A; the sister lacks 42 kb of the run,
+    # near enough on its contig for the parts to chain
+    j1, j2 = find_junctions({"q": [
+        blk("q", "chr7A", "+", 0, 1_200_000, 0, 1_200_000, length=2_450_000),
+        blk("q", "chr9A", "+", 1_200_000, 1_250_000, 5_000_000, 5_050_000, length=2_450_000),
+        blk("q", "chr7A", "+", 1_250_000, 2_450_000, 1_200_000, 2_400_000, length=2_450_000),
+    ]})
+
+    def h(end, a, b):
+        """A hit from 900 kb to *end* with the insertion [a, b)."""
+        n = end - 900_000 - (b - a)
+        s = 3_000_000 + a - 900_000 if strand == "+" else 3_000_000 + end - b
+        return sis.Hit(900_000, end, "s7", 3_000_000, 3_000_000 + n, 9_000_000, strand, 0.99,
+                       True, inserts=((a, b, s),))
+
+    # the last, or the first, 8 kb of the run aligned
+    for x in (h(1_550_000, 1_200_000, 1_242_000), h(1_550_000, 1_208_000, 1_250_000)):
+        for j in (j1, j2):
+            assert sis.evaluate_unit(j, [x], "u", {"s7"}, P).status == "spans"
+    # the hit ends inside the run: the left chain ends at the switch, not there
+    ev = sis.evaluate_unit(j1, [h(1_240_200, 1_200_000, 1_234_000)], "u", {"s7"}, P)
+    assert (ev.status, ev.x_left) == ("contradicts", 1_200_000)
+    # the parts keep the hit's sister coordinates
+    x = h(1_550_000, 1_200_000, 1_242_000)
+    a, b = sis._split_at_inserts(x, sis.junction_flanks(j1, P.flank), P.min_flank_bp)
+    assert (a.rstart, a.rend, b.rstart, b.rend) == (900_000, 1_200_000, 1_250_000, 1_550_000)
+    assert (a.sister_at_left(), b.sister_at_right()) == (x.sister_at_left(), x.sister_at_right())
+    assert abs(b.sister_at_left() - a.sister_at_right()) == 8_000
 
 
 @pytest.mark.parametrize("ins", [7_000, 10_500])
