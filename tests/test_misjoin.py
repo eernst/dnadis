@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import gzip
 import random
+import re
 import shutil
 from pathlib import Path
 
@@ -1242,6 +1243,132 @@ def test_sister_spanning_an_inserted_run():
     ]
     ev = sis.evaluate_unit(j1, hits, "u", {"s16", "s14"}, P)
     assert ev.status == "spans"
+
+
+def test_cigar_inserts_in_query_order():
+    # query from 100; two insertions of 1 kb or more, and a 40 bp one left out
+    cg = "3000M2000I1000M500D40I5000M1500I2000M"
+    q0, q1 = 100, 100 + 3000 + 2000 + 1000 + 40 + 5000 + 1500 + 2000
+    assert sis.cigar_inserts(cg, q0, q1, 7000, "+") == (
+        (3_100, 5_100, 10_000), (11_140, 12_640, 16_500))
+    # on the minus strand the CIGAR walks the query from its end
+    assert sis.cigar_inserts(cg, q0, q1, 7000, "-") == (
+        (2_100, 3_600, 16_500), (9_640, 11_640, 10_000))
+    assert sis.cigar_inserts("5000M900I5000M", 0, 10_900, 0, "+") == ()
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+@pytest.mark.parametrize("ident", [0.99, 1.0])
+def test_hit_across_an_inserted_run_does_not_carry_it(tmp_path, strand, ident):
+    # contig: chr7A, 80 kb of chr9A, chr7A.  The sister lacks the chr9A run,
+    # and the aligner crosses it inside one hit, as an insertion
+    j1, j2 = find_junctions({"q": [
+        blk("q", "chr7A", "+", 0, 1_200_000, 0, 1_200_000, length=2_480_000),
+        blk("q", "chr9A", "+", 1_200_000, 1_280_000, 5_000_000, 5_080_000, length=2_480_000),
+        blk("q", "chr7A", "+", 1_280_000, 2_480_000, 1_200_000, 2_400_000, length=2_480_000),
+    ]})
+    region = sis.Region("a|q|900000", "a", "q", 900_000, 1_580_000)
+
+    def status(j, *ops):
+        """Unit status with one hit over the region, the CIGAR *ops* in contig order."""
+        cg = "".join(ops if strand == "+" else ops[::-1])
+        t = sum(int(n) for n, op in re.findall(r"([0-9]+)([MID])", cg) if op != "I")
+        paf = tmp_path / "s.paf"
+        paf.write_text("\t".join(map(str, [
+            region.name, 680_000, 0, 680_000, strand, "s7", 9_000_000, 3_000_000, 3_000_000 + t,
+            600_000, 680_000, 60, "tp:A:P", f"de:f:{1 - ident:.4f}", f"cg:Z:{cg}"])) + "\n")
+        hits = sis.parse_sister_paf(paf, {region.name: region})[region.name]
+        return sis.evaluate_unit(j, hits, "u", {"s7"}, P).status
+
+    carries = "carries_same_genotype" if ident == 1.0 else "carries"
+    for j in (j1, j2):
+        assert status(j, "300000M", "80000I", "300000M") == "spans"
+        # two insertions with a short stretch of the run aligned between them
+        assert status(j, "300000M", "40000I", "4000M", "36000I", "300000M") == "spans"
+        # the sister holds the run, less a transposon in it
+        assert status(j, "310000M", "12000I", "358000M") == carries
+        # or lacks sequence elsewhere in the flank
+        assert status(j, "100000M", "60000I", "520000M") == carries
+
+
+def test_transposon_does_not_split_a_hit():
+    left, right = (0, 300_000), (300_000, 600_000)
+
+    def h(rstart, rend, *ins):
+        """A hit whose insertions *ins* are (contig start, length)."""
+        inserts, at = [], 0
+        for a, n in ins:
+            inserts.append((a, a + n, a - rstart - at))
+            at += n
+        return sis.Hit(rstart, rend, "s", 0, rend - rstart - at, 1_000_000, "+", 0.99, True,
+                       inserts=tuple(inserts))
+
+    def pieces(x, flanks=(left, right)):
+        return [(y.rstart, y.rend) for y in sis._split_at_inserts(x, flanks, 10_000)]
+
+    # a hit ending 13 kb into the flank, with a 7 kb insertion there
+    assert pieces(h(0, 313_000, (302_000, 7_000))) == [(0, 313_000)]
+    # a short (refined) flank with the same insertion
+    assert pieces(h(0, 600_000, (302_000, 7_000)), (left, (300_000, 314_000))) == [(0, 600_000)]
+    # a hit inside one flank with two insertions
+    assert pieces(h(400_000, 418_000, (401_000, 4_000), (408_000, 6_000))) == [(400_000, 418_000)]
+    # almost nothing but insertion in the flank: the sister lacks that sequence
+    assert pieces(h(0, 340_000, (302_000, 36_000))) == [(0, 302_000)]
+    assert pieces(h(260_000, 600_000, (262_000, 36_000))) == [(298_000, 600_000)]
+    # also where the hit starts a little inside the run
+    assert pieces(h(300_200, 420_000, (300_500, 80_000)), (left, (300_000, 381_000))) == [
+        (300_200, 300_500), (381_000, 420_000)]
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_split_hit_does_not_rejoin_past_the_switch(strand):
+    # chr7A, a 50 kb run of chr9A, chr7A; the sister lacks 42 kb of the run,
+    # near enough on its contig for the parts to chain
+    j1, j2 = find_junctions({"q": [
+        blk("q", "chr7A", "+", 0, 1_200_000, 0, 1_200_000, length=2_450_000),
+        blk("q", "chr9A", "+", 1_200_000, 1_250_000, 5_000_000, 5_050_000, length=2_450_000),
+        blk("q", "chr7A", "+", 1_250_000, 2_450_000, 1_200_000, 2_400_000, length=2_450_000),
+    ]})
+
+    def h(end, a, b):
+        """A hit from 900 kb to *end* with the insertion [a, b)."""
+        n = end - 900_000 - (b - a)
+        s = 3_000_000 + a - 900_000 if strand == "+" else 3_000_000 + end - b
+        return sis.Hit(900_000, end, "s7", 3_000_000, 3_000_000 + n, 9_000_000, strand, 0.99,
+                       True, inserts=((a, b, s),))
+
+    # the last, or the first, 8 kb of the run aligned
+    for x in (h(1_550_000, 1_200_000, 1_242_000), h(1_550_000, 1_208_000, 1_250_000)):
+        for j in (j1, j2):
+            assert sis.evaluate_unit(j, [x], "u", {"s7"}, P).status == "spans"
+    # the hit ends inside the run: the left chain ends at the switch, not there
+    ev = sis.evaluate_unit(j1, [h(1_240_200, 1_200_000, 1_234_000)], "u", {"s7"}, P)
+    assert (ev.status, ev.x_left) == ("contradicts", 1_200_000)
+    # the parts keep the hit's sister coordinates
+    x = h(1_550_000, 1_200_000, 1_242_000)
+    a, b = sis._split_at_inserts(x, sis.junction_flanks(j1, P.flank), P.min_flank_bp)
+    assert (a.rstart, a.rend, b.rstart, b.rend) == (900_000, 1_200_000, 1_250_000, 1_550_000)
+    assert (a.sister_at_left(), b.sister_at_right()) == (x.sister_at_left(), x.sister_at_right())
+    assert abs(b.sister_at_left() - a.sister_at_right()) == 8_000
+
+
+@pytest.mark.parametrize("ins", [7_000, 10_500])
+def test_transposon_beside_the_junction_keeps_a_carrier(ins):
+    j = _junction()
+    (l0, l1), (r0, r1) = sis.junction_flanks(j, P.flank)
+    at = l1 - l0 + 1_500          # aligned sister bp before the insertion
+    first = sis.Hit(l0, r0 + 13_000, "s7", 3_000_000, 3_000_000 + r0 + 13_000 - l0 - ins,
+                    9_000_000, "+", 0.99, True,
+                    inserts=((r0 + 1_500, r0 + 1_500 + ins, 3_000_000 + at),))
+    # the sister's alignment goes on in a second hit
+    a = first.send + 5_000
+    second = hit(r0 + 18_000, r1, "s7", a, a + r1 - r0 - 18_000, 9_000_000)
+    assert sis.evaluate_unit(j, [first, second], "u", {"s7"}, P).status == "carries"
+    if ins < 10_000:
+        # or the hit is the only one on that side
+        assert sis.evaluate_unit(j, [first], "u", {"s7"}, P).status == "carries"
+        assert sis.evaluate_unit(j, [first], "u", {"s7"}, P,
+                                 ((l0, l1), (r0, r0 + 14_000))).status == "carries"
 
 
 def _nested_junction():

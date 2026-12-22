@@ -40,7 +40,11 @@ flank is followed along the junction contig as a chain of collinear hits
 ``spans``
     The sister contig of one side continues collinearly across the whole run
     of the other side, which is therefore an insertion relative to the
-    sister (a short run between two runs of one chromosome).
+    sister (a short run between two runs of one chromosome).  The aligner may
+    also cross such a run inside one hit, as an insertion in its CIGAR; a hit
+    with almost nothing but insertions in a flank is split at them
+    (``_split_at_inserts``), since it does not show that the sister holds
+    that flank.
 ``contradicts``
     The two flanks lie on different sister contigs (or far apart on one),
     and at least one of them continues in the sister for ``min_extend`` bp
@@ -100,7 +104,7 @@ from __future__ import annotations
 import csv
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from itertools import combinations
 from statistics import median_low
@@ -646,6 +650,9 @@ class Hit:
     strand: str
     identity: float
     primary: bool
+    # contig sequence the sister lacks inside the hit, in contig order:
+    # (start, end, sister position)
+    inserts: Tuple[Tuple[int, int, int], ...] = ()
 
     def diag(self) -> int:
         """Sister position at contig position 0 along the alignment's line."""
@@ -666,6 +673,36 @@ def _tag(tokens: Sequence[str], prefix: str) -> Optional[str]:
         if t.startswith(prefix):
             return t[len(prefix):]
     return None
+
+
+_MIN_INSERT = 1_000
+_LONG_INSERT_RE = re.compile(r"[0-9]{4,}I")
+_CIGAR_RE = re.compile(r"([0-9]+)([MIDNSHP=X])")
+
+
+def cigar_inserts(
+    cigar: str, qstart: int, qend: int, tstart: int, strand: str, min_bp: int = _MIN_INSERT,
+) -> Tuple[Tuple[int, int, int], ...]:
+    """Insertions of at least *min_bp* in a PAF ``cg`` CIGAR, in query order:
+    (query start, query end, target position).
+
+    The CIGAR runs along the target's forward strand, so on the ``-`` strand
+    it walks the query from its end.
+    """
+    if not _LONG_INSERT_RE.search(cigar):
+        return ()
+    out = []
+    q, t = 0, tstart
+    for n, op in _CIGAR_RE.findall(cigar):
+        bp = int(n)
+        if op == "I" and bp >= min_bp:
+            out.append((qstart + q, qstart + q + bp, t) if strand == "+"
+                       else (qend - q - bp, qend - q, t))
+        if op in "MI=X":
+            q += bp
+        if op in "MDN=X":
+            t += bp
+    return tuple(sorted(out))
 
 
 def parse_sister_paf(paf_gz: Path, regions: Dict[str, Region]) -> Dict[str, List[Hit]]:
@@ -691,6 +728,8 @@ def parse_sister_paf(paf_gz: Path, regions: Dict[str, Region]) -> Dict[str, List
                 strand=t[4],
                 identity=ident,
                 primary=_tag(t, "tp:A:") in (None, "P"),
+                inserts=cigar_inserts(_tag(t, "cg:Z:") or "", region.start + int(t[2]),
+                                      region.start + int(t[3]), int(t[7]), t[4]),
             ))
     for hits in out.values():
         hits.sort(key=lambda h: (h.rstart, h.rend, h.sister, h.sstart))
@@ -741,6 +780,68 @@ class UnitEvidence:
 
 def _overlap(a0: int, a1: int, b0: int, b1: int) -> int:
     return max(0, min(a1, b1) - max(a0, b0))
+
+
+# Share of what a hit spans of a flank that insertions take up before the hit is
+# split at them.  At runs a sister lacks it is 0.84 or more; insertions of a few
+# kb (transposons) in a hit that ends 10-20 kb into a flank stay below 0.8.
+_MIN_INSERT_SHARE = 0.8
+
+
+def _part(h: Hit, start: int, end: int) -> Optional[Hit]:
+    """The part of *h* over contig[start:end], None when empty.
+
+    Sister positions are counted from the nearest end of the hit or of one
+    of its insertions, leaving out smaller indels in between."""
+    start, end = max(start, h.rstart), min(end, h.rend)
+    if start >= end:
+        return None
+    known = [(h.rstart, h.sister_at_left()), (h.rend, h.sister_at_right())]
+    known += [(x, s) for a, b, s in h.inserts for x in (a, b)]
+
+    def sister_at(pos: int) -> int:
+        x, s = min(known, key=lambda k: abs(k[0] - pos))
+        s += pos - x if h.strand == "+" else x - pos
+        return min(max(s, h.sstart), h.send)
+
+    s0, s1 = sorted((sister_at(start), sister_at(end)))
+    return replace(h, rstart=start, rend=end, sstart=s0, send=s1,
+                   inserts=tuple(i for i in h.inserts if start <= i[0] and i[1] <= end))
+
+
+def _split_at_inserts(
+    h: Hit, flanks: Tuple[Tuple[int, int], Tuple[int, int]], min_bp: int,
+) -> List[Hit]:
+    """*h*, or its parts on either side of a flank its insertions empty.
+
+    A hit can run across contig sequence the sister lacks (an insertion in
+    its CIGAR).  Where insertions are at least ``_MIN_INSERT_SHARE`` of what
+    the hit spans of a flank and leave less than *min_bp* of it aligned, the
+    hit is split there.  The part on the junction's side ends at the first
+    insertion.  The other begins at the flank's far end: what the hit aligns
+    of the flank past the insertions is dropped, since a chain that took it
+    in would end there rather than at the switch.  Other insertions (a
+    transposon in the contig) do not split a hit.  A hit need not reach the
+    other flank: one crossing a run the sister lacks can start a little
+    inside it.
+    """
+    parts = [h]
+    for (lo, hi), is_right in zip(flanks, (False, True)):
+        out: List[Hit] = []
+        for x in parts:
+            spanned = _overlap(x.rstart, x.rend, lo, hi)
+            inside = [i for i in x.inserts if _overlap(i[0], i[1], lo, hi)]
+            lacking = sum(_overlap(i[0], i[1], lo, hi) for i in inside)
+            if not (spanned >= min_bp > spanned - lacking
+                    and lacking >= _MIN_INSERT_SHARE * spanned):
+                out.append(x)
+                continue
+            first, last = inside[0][0], inside[-1][1]
+            before = _part(x, x.rstart, first if is_right else min(first, lo))
+            after = _part(x, max(last, hi) if is_right else last, x.rend)
+            out.extend(y for y in (before, after) if y is not None)
+        parts = out
+    return parts
 
 
 def _best_contig(hits: List[Hit], lo: int, hi: int, min_bp: int) -> Optional[str]:
@@ -871,9 +972,10 @@ def evaluate_unit(
 
     *flanks* replaces ``junction_flanks(j, p.flank)`` (see ``refined_flanks``).
     """
-    use = [h for h in hits if h.primary and h.sister in contigs
-           and h.identity >= p.min_identity and h.rend - h.rstart >= p.min_aln]
     (l0, l1), (r0, r1) = flanks or junction_flanks(j, p.flank)
+    use = [x for h in hits if h.primary and h.sister in contigs and h.identity >= p.min_identity
+           for x in _split_at_inserts(h, ((l0, l1), (r0, r1)), p.min_flank_bp)
+           if x.rend - x.rstart >= p.min_aln]
     lc = _best_contig(use, l0, l1, p.min_flank_bp)
     rc = _best_contig(use, r0, r1, p.min_flank_bp)
     ev = UnitEvidence(unit, "absent", lc or "", rc or "")
