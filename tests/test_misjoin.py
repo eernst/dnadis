@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import gzip
 import random
+import re
 import shutil
 from pathlib import Path
 
@@ -1242,6 +1243,59 @@ def test_sister_spanning_an_inserted_run():
     ]
     ev = sis.evaluate_unit(j1, hits, "u", {"s16", "s14"}, P)
     assert ev.status == "spans"
+
+
+def test_cigar_inserts_in_query_order():
+    # query from 100; two insertions of 1 kb or more, and a 40 bp one left out
+    cg = "3000M2000I1000M500D40I5000M1500I2000M"
+    q0, q1 = 100, 100 + 3000 + 2000 + 1000 + 40 + 5000 + 1500 + 2000
+    assert sis.cigar_inserts(cg, q0, q1, 7000, "+") == (
+        (3_100, 5_100, 10_000), (11_140, 12_640, 16_500))
+    # on the minus strand the CIGAR walks the query from its end
+    assert sis.cigar_inserts(cg, q0, q1, 7000, "-") == (
+        (2_100, 3_600, 16_500), (9_640, 11_640, 10_000))
+    assert sis.cigar_inserts("5000M900I5000M", 0, 10_900, 0, "+") == ()
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+@pytest.mark.parametrize("ident", [0.99, 1.0])
+def test_hit_across_an_inserted_run_does_not_carry_it(tmp_path, strand, ident):
+    # contig: chr7A, 80 kb of chr9A, chr7A.  The sister lacks the chr9A run,
+    # and the aligner crosses it inside one hit, as an insertion
+    j1, j2 = find_junctions({"q": [
+        blk("q", "chr7A", "+", 0, 1_200_000, 0, 1_200_000, length=2_480_000),
+        blk("q", "chr9A", "+", 1_200_000, 1_280_000, 5_000_000, 5_080_000, length=2_480_000),
+        blk("q", "chr7A", "+", 1_280_000, 2_480_000, 1_200_000, 2_400_000, length=2_480_000),
+    ]})
+    region = sis.Region("a|q|900000", "a", "q", 900_000, 1_580_000)
+
+    def status(j, *ops):
+        """Unit status with one hit over the region, the CIGAR *ops* in contig order."""
+        cg = "".join(ops if strand == "+" else ops[::-1])
+        t = sum(int(n) for n, op in re.findall(r"([0-9]+)([MID])", cg) if op != "I")
+        paf = tmp_path / "s.paf"
+        paf.write_text("\t".join(map(str, [
+            region.name, 680_000, 0, 680_000, strand, "s7", 9_000_000, 3_000_000, 3_000_000 + t,
+            600_000, 680_000, 60, "tp:A:P", f"de:f:{1 - ident:.4f}", f"cg:Z:{cg}"])) + "\n")
+        hits = sis.parse_sister_paf(paf, {region.name: region})[region.name]
+        return sis.evaluate_unit(j, hits, "u", {"s7"}, P).status
+
+    carries = "carries_same_genotype" if ident == 1.0 else "carries"
+    for j in (j1, j2):
+        assert status(j, "300000M", "80000I", "300000M") == "spans"
+        # two insertions with a short stretch of the run aligned between them
+        assert status(j, "300000M", "40000I", "4000M", "36000I", "300000M") == "spans"
+        # the sister holds the run, less a transposon in it
+        assert status(j, "310000M", "12000I", "358000M") == carries
+        # or lacks sequence elsewhere in the flank
+        assert status(j, "100000M", "60000I", "520000M") == carries
+
+
+def test_small_insertion_in_a_barely_aligned_flank_does_not_split_a_hit():
+    h = sis.Hit(0, 111_000, "s", 0, 109_000, 1_000_000, "+", 0.99, True,
+                inserts=((105_000, 107_000, 105_000),))
+    # 11 kb of the flank spanned, 9 kb aligned: the hit still covers most of it
+    assert sis._split_at_inserts(h, [(0, 100_000), (100_000, 180_000)], 10_000) == [h]
 
 
 def _nested_junction():
