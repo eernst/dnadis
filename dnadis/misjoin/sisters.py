@@ -42,9 +42,9 @@ flank is followed along the junction contig as a chain of collinear hits
     of the other side, which is therefore an insertion relative to the
     sister (a short run between two runs of one chromosome).  The aligner may
     also cross such a run inside one hit, as an insertion in its CIGAR; a hit
-    whose insertions take up most of a flank, leaving less than
-    ``min_flank_bp`` aligned, is split at them (``_split_at_inserts``), since it does not show that the
-    sister holds that flank.
+    with almost nothing but insertions in a flank is split at them
+    (``_split_at_inserts``), since it does not show that the sister holds
+    that flank.
 ``contradicts``
     The two flanks lie on different sister contigs (or far apart on one),
     and at least one of them continues in the sister for ``min_extend`` bp
@@ -782,21 +782,29 @@ def _overlap(a0: int, a1: int, b0: int, b1: int) -> int:
     return max(0, min(a1, b1) - max(a0, b0))
 
 
+# Share of what a hit spans of a flank that insertions take up before the hit is
+# split at them.  At runs a sister lacks it is 0.84 or more; insertions of a few
+# kb (transposons) in a hit that ends 10-20 kb into a flank stay below 0.8.
+_MIN_INSERT_SHARE = 0.8
+
+
 def _split_at_inserts(h: Hit, flanks: Sequence[Tuple[int, int]], min_bp: int) -> List[Hit]:
     """*h*, or its pieces when its insertions empty a flank.
 
     A hit can run across contig sequence the sister lacks (an insertion in
-    its CIGAR).  Where insertions are at least half of what the hit spans of
-    a flank and leave less than *min_bp* of it aligned, the hit is split at
-    them, as if the aligner had ended one hit there and begun another.
-    Other insertions (a transposon in the contig) do not split it.
+    its CIGAR).  Where insertions are at least ``_MIN_INSERT_SHARE`` of what
+    the hit spans of a flank and leave less than *min_bp* of it aligned, the
+    hit is split at them, as if the aligner had ended one hit there and begun
+    another.  Other insertions (a transposon in the contig) do not split it.
+    A hit need not reach the other flank: one crossing a run the sister lacks
+    can start a little inside it.
     """
     cuts = set()
     for lo, hi in flanks:
         spanned = _overlap(h.rstart, h.rend, lo, hi)
         inside = [i for i in h.inserts if _overlap(i[0], i[1], lo, hi)]
         lacking = sum(_overlap(i[0], i[1], lo, hi) for i in inside)
-        if spanned >= min_bp > spanned - lacking and 2 * lacking >= spanned:
+        if spanned >= min_bp > spanned - lacking and lacking >= _MIN_INSERT_SHARE * spanned:
             cuts.update(inside)
     if not cuts:
         return [h]

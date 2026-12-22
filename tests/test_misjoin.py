@@ -1291,11 +1291,52 @@ def test_hit_across_an_inserted_run_does_not_carry_it(tmp_path, strand, ident):
         assert status(j, "100000M", "60000I", "520000M") == carries
 
 
-def test_small_insertion_in_a_barely_aligned_flank_does_not_split_a_hit():
-    h = sis.Hit(0, 111_000, "s", 0, 109_000, 1_000_000, "+", 0.99, True,
-                inserts=((105_000, 107_000, 105_000),))
-    # 11 kb of the flank spanned, 9 kb aligned: the hit still covers most of it
-    assert sis._split_at_inserts(h, [(0, 100_000), (100_000, 180_000)], 10_000) == [h]
+def test_transposon_does_not_split_a_hit():
+    left, right = (0, 300_000), (300_000, 600_000)
+
+    def h(rstart, rend, *ins):
+        """A hit whose insertions *ins* are (contig start, length)."""
+        inserts, at = [], 0
+        for a, n in ins:
+            inserts.append((a, a + n, a - rstart - at))
+            at += n
+        return sis.Hit(rstart, rend, "s", 0, rend - rstart - at, 1_000_000, "+", 0.99, True,
+                       inserts=tuple(inserts))
+
+    def pieces(x, flanks=(left, right)):
+        return [(y.rstart, y.rend) for y in sis._split_at_inserts(x, flanks, 10_000)]
+
+    # a hit ending 13 kb into the flank, with a 7 kb insertion there
+    assert pieces(h(0, 313_000, (302_000, 7_000))) == [(0, 313_000)]
+    # a short (refined) flank with the same insertion
+    assert pieces(h(0, 600_000, (302_000, 7_000)), (left, (300_000, 314_000))) == [(0, 600_000)]
+    # a hit inside one flank with two insertions
+    assert pieces(h(400_000, 418_000, (401_000, 4_000), (408_000, 6_000))) == [(400_000, 418_000)]
+    # almost nothing but insertion in the flank: the sister lacks that sequence
+    assert pieces(h(0, 340_000, (302_000, 36_000))) == [(0, 302_000), (338_000, 340_000)]
+    assert pieces(h(260_000, 600_000, (262_000, 36_000))) == [(260_000, 262_000), (298_000, 600_000)]
+    # also where the hit starts a little inside the run
+    assert pieces(h(300_200, 420_000, (300_500, 80_000)), (left, (300_000, 381_000))) == [
+        (300_200, 300_500), (380_500, 420_000)]
+
+
+@pytest.mark.parametrize("ins", [7_000, 10_500])
+def test_transposon_beside_the_junction_keeps_a_carrier(ins):
+    j = _junction()
+    (l0, l1), (r0, r1) = sis.junction_flanks(j, P.flank)
+    at = l1 - l0 + 1_500          # aligned sister bp before the insertion
+    first = sis.Hit(l0, r0 + 13_000, "s7", 3_000_000, 3_000_000 + r0 + 13_000 - l0 - ins,
+                    9_000_000, "+", 0.99, True,
+                    inserts=((r0 + 1_500, r0 + 1_500 + ins, 3_000_000 + at),))
+    # the sister's alignment goes on in a second hit
+    a = first.send + 5_000
+    second = hit(r0 + 18_000, r1, "s7", a, a + r1 - r0 - 18_000, 9_000_000)
+    assert sis.evaluate_unit(j, [first, second], "u", {"s7"}, P).status == "carries"
+    if ins < 10_000:
+        # or the hit is the only one on that side
+        assert sis.evaluate_unit(j, [first], "u", {"s7"}, P).status == "carries"
+        assert sis.evaluate_unit(j, [first], "u", {"s7"}, P,
+                                 ((l0, l1), (r0, r0 + 14_000))).status == "carries"
 
 
 def _nested_junction():
