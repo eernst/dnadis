@@ -174,6 +174,8 @@ CONFIG_SCHEMA: Dict[str, Dict[str, str]] = {
         "telomere_min_bp": "telomere_min_bp",
         "subgenome_k": "subgenome_k",
         "contig_sets": "contig_sets",
+        "rearrangement_threshold": "rearrangement_threshold",
+        "rearrangement_density_frac": "rearrangement_density_frac",
     },
     "scaffolding": {
         "scaffold": "scaffold",

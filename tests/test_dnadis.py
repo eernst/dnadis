@@ -3901,6 +3901,29 @@ def test_dump_config_lists_every_schema_key(monkeypatch, capsys):
     assert expected <= keys, sorted(expected - keys)
 
 
+@pytest.mark.parametrize("command, argv", [
+    ("assess", ["-r", "{fa}", "-q", "{fa}", "-o", "{dir}/out"]),
+    ("scaffold", ["{dir}"]),
+])
+def test_config_sets_rearrangement_options(tmp_path, command, argv):
+    """The rearrangement candidate thresholds can be set in a config file; the
+    command line still wins."""
+    from dnadis.cli import _parse_pipeline_argv, build_pipeline_parser
+
+    config = tmp_path / "config.toml"
+    config.write_text("[chromosome_scale_detection]\n"
+                      "rearrangement_threshold = 0.2\n"
+                      "rearrangement_density_frac = 0.05\n")
+    fasta = tmp_path / "seq.fa"
+    fasta.write_text(">chr1\nACGT\n")
+    argv = [a.format(fa=fasta, dir=tmp_path) for a in argv]
+    argv += ["--config", str(config), "--rearrangement-density-frac", "0.3"]
+    args, given, _ = _parse_pipeline_argv(build_pipeline_parser(command), argv)
+    assert args.rearrangement_threshold == 0.2
+    assert args.rearrangement_density_frac == 0.3
+    assert {"rearrangement_threshold", "rearrangement_density_frac"} <= set(given)
+
+
 def _config_test_parser():
     import argparse
 
