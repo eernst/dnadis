@@ -42,7 +42,8 @@ examined around each break:
   repeat and reads from the right start at its near edge, so every point has
   reads while none crosses the repeat.  So where enough reads run through
   every point, the fewest reads crossing any window of the interval that
-  reads are cut in (split there, where the whole read would cross it) are
+  reads are cut in (split there, where the whole read would cross it; not
+  reads that fold back on themselves) are
   counted too (``window_reads()``), for the widest window that reads would
   cross in contiguous sequence, from the reads beside the interval
   (``crossable_width()``).  For a repeat break the
@@ -444,7 +445,28 @@ def tiled_reads(bam, contig: str, lo: int, hi: int, p: ReadParams) -> int:
     return _fewest(_through(bam, contig, lo, hi, p), lo, hi)
 
 
-def _cut(bam, contig: str, lo: int, hi: int, width: int, p: ReadParams) -> List[Tuple[int, int]]:
+def _folds_back(aln, right: bool) -> bool:
+    """Whether the read turns back at the alignment's *right* (else left) end
+    on the reference: the next piece of the read aligns to the other strand
+    of the sequence just aligned (at least half of the shorter of the two).
+    Nanopore reads often hold both strands of a molecule this way, so such
+    an end says nothing about what follows it on the contig.  A read that
+    goes on to other sequence and turns back there is cut here all the same."""
+    own, others, _ = read_pieces(aln)
+    if right != own.reverse:                    # the read goes on past own.qend
+        rest = [o for o in others if o.qstart + o.qend > 2 * own.qend]
+        nxt = min(rest, key=lambda o: o.qstart, default=None)
+    else:
+        rest = [o for o in others if o.qstart + o.qend < 2 * own.qstart]
+        nxt = max(rest, key=lambda o: o.qend, default=None)
+    if nxt is None or nxt.contig != own.contig or nxt.reverse == own.reverse:
+        return False
+    both = min(own.end, nxt.end) - max(own.start, nxt.start)
+    return 2 * both >= min(own.end - own.start, nxt.end - nxt.start)
+
+
+def _cut(bam, contig: str, lo: int, hi: int, width: int, p: ReadParams,
+         repeat: Optional[Tuple[int, int]] = None) -> List[Tuple[int, int]]:
     """For each read cut in [lo, hi], the starts of the windows of *width* bp
     it is cut in: its aligned part enters the window from one side and ends
     there, clipped by ``min_clip`` bp or more, and would cross the window (with
@@ -452,7 +474,16 @@ def _cut(bam, contig: str, lo: int, hi: int, width: int, p: ReadParams) -> List[
     that end in the window without a clip are not cut, nor are those whose
     clipped part is not ``split`` (``clip_kind()``): around an insertion the
     assembly lacks, reads end inside it, and those running through may be too
-    short to cross the window as well."""
+    short to cross the window as well.  Reads that fold back on themselves
+    (``_folds_back()``) and ends inside *repeat* (a tandem array, where reads
+    of other arrays align; more than ``flank`` from its edges, as in
+    ``clipped_ends()``) are left out too."""
+    inner = (repeat[0] + p.flank, repeat[1] - p.flank) if repeat else None
+
+    def split(r, right: bool, pos: int, clip: int) -> bool:
+        return (clip >= p.min_clip and not (inner and inner[0] < pos < inner[1])
+                and clip_kind(r, right, p) == "split" and not _folds_back(r, right))
+
     cuts = {}
     for r in bam.fetch(contig, max(0, lo), hi + 1):
         if (r.is_secondary and not p.secondary) or r.is_unmapped or r.mapping_quality < p.min_mapq:
@@ -462,21 +493,22 @@ def _cut(bam, contig: str, lo: int, hi: int, width: int, p: ReadParams) -> List[
             continue
         (start, left), (end, right) = ends
         starts = []
-        if right >= p.min_clip and clip_kind(r, True, p) == "split":
+        if split(r, True, end, right):
             starts.append((max(start + p.flank, end - p.flank - width + 1),
                            min(end, end + right - p.flank - width)))
-        if left >= p.min_clip and clip_kind(r, False, p) == "split":
+        if split(r, False, start, left):
             starts.append((max(start - width, start - left + p.flank),
                            min(start + p.flank - 1, end - p.flank - width)))
         cuts.setdefault(r.query_name, []).extend((a, b + 1) for a, b in starts if a <= b)
     return [(a, b - 1) for iv in cuts.values() for a, b in merge_intervals(iv)[0]]
 
 
-def window_reads(bam, contig: str, lo: int, hi: int, width: int, p: ReadParams) -> Optional[int]:
+def window_reads(bam, contig: str, lo: int, hi: int, width: int, p: ReadParams,
+                 repeat: Optional[Tuple[int, int]] = None) -> Optional[int]:
     """The fewest reads crossing any window of *width* bp within [lo, hi]
     (all of it, when it is shorter), with *flank* bp on both sides, among the
-    windows ``cross_min_cut`` or more reads are cut in (``_cut()``); None
-    without such a window.
+    windows ``cross_min_cut`` or more reads are cut in (``_cut()``; *repeat*:
+    a tandem array at the break); None without such a window.
 
     Read cover is less even than chance, so in correct sequence too a window
     can have no read across it, more often the longer the interval; reads
@@ -486,7 +518,7 @@ def window_reads(bam, contig: str, lo: int, hi: int, width: int, p: ReadParams) 
     events: Counter = Counter({(lo, 0): 0})
     for i, spans in enumerate((
         [(a, b - width) for a, b in _through(bam, contig, lo, hi, p)],
-        _cut(bam, contig, lo, hi, width, p),
+        _cut(bam, contig, lo, hi, width, p, repeat),
     )):
         for a, b in spans:
             a, b = max(a, lo), min(b, last)
@@ -721,7 +753,8 @@ def read_power(
     crossing_low = crossing_count(bam, contig, span_lo, span_hi, low, repeat, whole)
     if crossing_low and not whole and span_hi > span_lo:
         width = crossable_width(bam, contig, contig_len, span_lo, span_hi, p, keep_out)
-        if width is not None and window_reads(bam, contig, span_lo, span_hi, width, low) == 0:
+        if width is not None and window_reads(
+                bam, contig, span_lo, span_hi, width, low, repeat) == 0:
             crossing_low = 0
     return ReadPower(
         controls=controls, expected=m, sd=sd, p_none=p0,
@@ -793,5 +826,6 @@ def read_evidence(
         ev.window_bp = crossable_width(bam, contig, bam.get_reference_length(contig),
                                        span_lo, span_hi, p, keep_out)
         if ev.window_bp is not None:
-            ev.window_reads = window_reads(bam, contig, span_lo, span_hi, ev.window_bp, p)
+            ev.window_reads = window_reads(bam, contig, span_lo, span_hi, ev.window_bp, p,
+                                           repeat)
     return ev

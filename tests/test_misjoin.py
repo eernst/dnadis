@@ -2478,6 +2478,55 @@ def test_reads_ending_in_a_missing_insertion_are_not_cut(tmp_path):
         assert (jc.action, jc.confidence) == ("keep", "high") and "reads_span" in jc.flags
 
 
+def _gap_reads(gap=(96_700, 102_000), read=18_000, step=1_500, length=300_000):
+    """Reads of a correct contig (``_write_sa_bam()`` records) none of which
+    starts in *gap*: reads run through every point of 100-116 kb, but none
+    crosses the windows of 8.7 kb starting around 104 kb."""
+    starts = [93_500] + [s for s in range(0, length - read, step) if not gap[0] <= s <= gap[1]]
+    return [(f"r{s}", "ctg", s, f"{read}M", 0, 60, None) for s in starts]
+
+
+def test_reads_that_fold_back_are_not_cut(tmp_path):
+    """Nanopore reads holding both strands of a molecule: the clipped part
+    aligns to the other strand of the sequence just aligned."""
+    p, iv = rd.ReadParams(), (100_000, 116_000)
+    # [98, 105) kb of the contig, then back over the other strand of it; or
+    # on to that strand of another place
+    fold = [(f"f{i}", "ctg", 98_000 + i, "7000M14000S", 0, 60,
+             f"ctg,{91_001 + i},-,14000M7000S,60,0;") for i in (0, 100)]
+    split = [r[:6] + (r[6].replace("ctg,91", "ctg,191"),) for r in fold]
+    left = [(f"l{i}", "ctg", 107_000 + i, "14000S7000M", 16, 60,
+             f"ctg,{107_001 + i},+,7000S14000M,60,0;") for i in (0, 100)]
+    # on to another contig, which it turns back in: 7 kb of ctg, 5 kb of
+    # other, the same 5 kb and 7 kb on the other strand
+    turn = [(f"t{i}", "ctg", 98_000 + i, "7000M17000S", 0, 60,
+             "other,10001,+,7000S5000M12000S,60,0;other,10001,-,7000S5000M12000S,60,0;"
+             f"ctg,{98_001 + i},-,7000M17000S,60,0;") for i in (0, 100)]
+    for name, extra, cut in (("none", [], False), ("fold", fold, False), ("left", left, False),
+                             ("split", split, True), ("turn", turn, True)):
+        bam = _write_sa_bam(tmp_path / f"{name}.bam", _gap_reads() + extra,
+                            contigs=(("ctg", 300_000), ("other", 50_000)))
+        ev = rd.read_evidence(bam, "ctg", *iv, *iv, p)
+        assert ev.spanning >= p.min_spanning and ev.uncrossed == cut, name
+        low = rd.read_power(bam, "ctg", 300_000, *iv, p).crossing_low
+        assert (low == 0) == cut, name
+
+
+def test_reads_of_another_tandem_array_are_not_cut(tmp_path):
+    """Clipped ends inside a tandem array at the break do not count, as for
+    the split reads; at its edge they do."""
+    p, iv, array = rd.ReadParams(), (100_000, 116_000), (102_000, 108_000)
+    for end, cut in ((105_000, False), (107_000, True)):
+        extra = [(f"f{i}", "ctg", end - 7_000 + i, "7000M14000S", 0, 60, None) for i in (0, 100)]
+        bam = _write_sa_bam(tmp_path / f"a{end}.bam", _gap_reads() + extra,
+                            contigs=(("ctg", 300_000),))
+        ev = rd.read_evidence(bam, "ctg", *iv, *iv, p, repeat=array)
+        assert ev.spanning >= p.min_spanning and ev.uncrossed == cut
+        assert rd.read_evidence(bam, "ctg", *iv, *iv, p).uncrossed      # no array there
+        low = rd.read_power(bam, "ctg", 300_000, *iv, p, repeat=array).crossing_low
+        assert (low == 0) == cut
+
+
 def test_reads_across_an_insertion_are_not_split(tmp_path):
     bam = _write_sa_bam(tmp_path / "i.bam", _insert_reads())
     p = rd.ReadParams()
