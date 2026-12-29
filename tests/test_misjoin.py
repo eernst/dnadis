@@ -6,6 +6,7 @@ import gzip
 import random
 import re
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1731,6 +1732,124 @@ def _write_bam(path, reads, length=200_000):
     return rd.open_alignments(path)
 
 
+def _swap_reads(rep=(100_000, 111_000), cross=0, read=20_000, step=500, length=300_000):
+    """Reads of a contig joined through a repeat copy: those from the left
+    end (clipped) at its far edge, those from the right start at its near
+    edge, except *cross* reads across it."""
+    reads = []
+    for k, s in enumerate(range(0, length - read, step)):
+        lo, hi = s, s + read
+        if lo < rep[0] and hi > rep[1]:             # would cross: ends at an edge
+            lo, hi = (lo, rep[1]) if k % 2 else (rep[0], hi)
+        cigar = [(0, hi - lo)]
+        if hi - lo < read:
+            clip = (4, read - (hi - lo))
+            cigar = cigar + [clip] if hi == rep[1] else [clip] + cigar
+        reads.append((f"r{k}", lo, cigar))
+    return reads + [(f"x{i}", rep[0] - 3_000 - i, [(0, read)]) for i in range(cross)]
+
+
+def test_reads_to_both_edges_of_a_repeat_do_not_cross_it(tmp_path):
+    p, rep = rd.ReadParams(min_split=10), (100_000, 111_000)
+    for cross, keep in ((0, None), (1, "medium"), (3, "high")):
+        bam = _write_bam(tmp_path / f"r{cross}.bam", _swap_reads(rep, cross), length=300_000)
+        assert rd.spanning_reads(bam, "ctg", *rep, p) == cross
+        ev = rd.read_evidence(bam, "ctg", *rep, *rep, p)
+        assert ev.spanning >= p.min_spanning                # every point has reads
+        assert 5_000 < ev.window_bp <= 11_000
+        jc = idf.decide("asm", _junction(), _units(["contradicts"] * 3), idf.IdentifyParams(), [])
+        before = (jc.action, jc.confidence)
+        idf.apply_reads(jc, [ev], p)
+        if keep is None:
+            assert ev.uncrossed and (jc.action, jc.confidence) == before
+            assert "reads_uncrossed" in jc.flags and "reads_span" not in jc.flags
+            assert "(0 across the least crossed" in idf.call_rows(jc)[0]["evidence"]
+            # nor does it hold a break as sequence placed at low MAPQ
+            w = rd.read_power(bam, "ctg", 300_000, *rep, p)
+            assert w.crossing_low == 0 and w.crossing_any >= 3
+        else:
+            assert not ev.uncrossed and (jc.action, jc.confidence) == ("keep", keep)
+            assert "reads_span" in jc.flags
+        # a join the sisters carry keeps their call and confidence
+        jc = idf.decide("asm", _junction(), _units(["carries"] * 2), idf.IdentifyParams(), [])
+        idf.apply_reads(jc, [ev], p)
+        assert (jc.action, jc.confidence) == ("keep", "high")
+
+
+def test_chance_gap_between_reads_is_not_an_uncrossed_window(tmp_path):
+    """Reads that end around a window without being clipped leave it
+    uncrossed by chance, and the reads through every point keep the join."""
+    p, rep = rd.ReadParams(min_split=10), (100_000, 111_000)
+    swap = _swap_reads(rep)
+    for n_cut in (0, 1, 2):
+        # reads from the left, clipped at the far edge of the repeat
+        cut = [i for i, r in enumerate(swap) if r[2][-1][0] == 4 and r[2][-1][1] >= 3_000][:n_cut]
+        reads = [r if i in cut else (r[0], r[1], [c for c in r[2] if c[0] == 0])
+                 for i, r in enumerate(swap)]
+        bam = _write_bam(tmp_path / f"g{n_cut}.bam", reads, length=300_000)
+        assert rd.window_reads(bam, "ctg", *rep, 11_000, replace(p, cross_min_cut=0)) == 0
+        ev = rd.read_evidence(bam, "ctg", *rep, *rep, p)
+        assert ev.uncrossed == (n_cut == 2)
+        jc = idf.decide("asm", _junction(), _units(["contradicts"] * 3), idf.IdentifyParams(), [])
+        idf.apply_reads(jc, [ev], p)
+        assert ("reads_span" in jc.flags) == (n_cut < 2)
+        assert ((jc.action, jc.confidence) == ("keep", "high")) == (n_cut < 2)
+
+
+def test_uncrossed_repeat_beside_a_second_wrong_join(tmp_path):
+    """Another junction 10 kb from the interval, where reads stop too, does
+    not narrow the window until reads cross it inside the repeat."""
+    p, rep, cut = rd.ReadParams(), (100_000, 111_000), 121_000
+    reads = []
+    for name, lo, cigar in _swap_reads(rep):
+        hi = lo + sum(n for op, n in cigar if op == 0)
+        if lo < cut - 1_000 and hi > cut + 1_000:
+            cigar = cigar[:-1] + [(0, cut - lo), (4, hi - cut)]
+        reads.append((name, lo, cigar))
+    bam = _write_bam(tmp_path / "two.bam", reads, length=300_000)
+    ev = rd.read_evidence(bam, "ctg", *rep, *rep, p, keep_out=[(cut, cut + 500)])
+    assert ev.spanning >= p.min_spanning and ev.uncrossed
+
+
+def test_window_reads_and_crossable_width(tmp_path):
+    p = rd.ReadParams()
+    # contiguous: 20 kb reads every 1 kb run through 16 kb each, so 16 - w/1000 cross w
+    reads = [(f"r{s}", s, [(0, 20_000)]) for s in range(0, 280_001, 1_000)]
+    bam = _write_bam(tmp_path / "even.bam", reads, length=300_000)
+    w = rd.crossable_width(bam, "ctg", 300_000, 140_000, 180_000, p)
+    assert 9_000 <= w <= 10_000
+    # the more windows an interval holds, the more reads each needs
+    assert rd.crossable_width(bam, "ctg", 300_000, 140_000, 150_000, p) > w > rd.crossable_width(
+        bam, "ctg", 300_000, 100_000, 200_000, p)
+    assert rd.crossable_width(bam, "ctg", 300_000, 140_000, 180_000,
+                              replace(p, cross_max_p=0.001)) < w
+    assert rd.crossable_width(bam, "ctg", 300_000, 140_000, 143_000, p) == 3_000
+    # no read is cut in any window
+    assert rd.window_reads(bam, "ctg", 140_000, 180_000, w, p) is None
+    p = replace(p, cross_min_cut=0)         # all windows
+    assert rd.window_reads(bam, "ctg", 140_000, 180_000, 0, p) == rd.tiled_reads(
+        bam, "ctg", 140_000, 180_000, p)
+    assert rd.window_reads(bam, "ctg", 140_000, 180_000, w, p) >= 4
+    # wider than the interval: reads across all of it
+    assert rd.window_reads(bam, "ctg", 140_000, 145_000, 50_000, p) == rd.spanning_reads(
+        bam, "ctg", 140_000, 145_000, p)
+    # sides cut short by a gap or another junction are left out; none: not measured
+    out = [(130_500, 139_000), (181_000, 190_000)]
+    assert rd.crossable_width(bam, "ctg", 300_000, 140_000, 180_000, p, out[:1]) is not None
+    assert rd.crossable_width(bam, "ctg", 300_000, 140_000, 180_000, p, out) is None
+    # a side cut short does not narrow the window: only the window starts that
+    # fit count, and a short side counts only without a longer one
+    for cut in (11_000, 20_000, 40_000):
+        right, left = (180_000 + cut, 181_000 + cut), (139_000 - cut, 140_000 - cut)
+        assert rd.crossable_width(bam, "ctg", 300_000, 140_000, 180_000, p, [right]) == pytest.approx(
+            w, abs=300)
+        assert rd.crossable_width(bam, "ctg", 300_000, 140_000, 180_000, p,
+                                  [left, right]) == pytest.approx(w, rel=0.2)
+    # too few reads beside the interval to expect any across it
+    thin = _write_bam(tmp_path / "thin.bam", reads[::8], length=300_000)
+    assert rd.crossable_width(thin, "ctg", 300_000, 140_000, 180_000, p) == 0
+
+
 def test_tiled_reads_need_every_point_of_the_interval(tmp_path):
     # reads tile 50-150 kb, three deep, except for a stretch at 100-110 kb
     # that only one read runs through
@@ -2316,6 +2435,47 @@ def test_clip_kinds_from_sa_tags(tmp_path):
                      **{f"rv{k}": {"insert"} for k in range(2)},
                      **{f"end{s}{k}": {"repeat"} for s in "lr" for k in range(5)},
                      "far": {"split"}, "bare": {"split"}, "part": {"split"}}
+
+
+def _insertion_reads(ins, at=105_000, read=20_000, step=500, length=300_000):
+    """Reads of a correct contig whose sample has *ins* bp of transposon at
+    *at* that the contig lacks: aligned in two pieces across it, or ending in
+    it with the rest on a repeat copy (MAPQ 0)."""
+    recs = []
+    for k, s in enumerate(range(0, length + ins - read, step)):
+        left = max(0, min(s + read, at) - s)                    # bp before and after it
+        right = max(0, s + read - max(s, at + ins))
+        mid = read - left - right
+        if not mid:
+            recs.append((f"r{k}", "ctg", s if left else s - ins, f"{read}M", 0, 60, None))
+            continue
+        a, b = f"{left}M{read - left}S", f"{read - right}S{right}M"
+        te = f"te,1001,+,{left}S{mid}M{right}S,0,0;".replace(",0S", ",").replace("M0S", "M")
+        if left >= 500 and right >= 500:
+            recs.append((f"r{k}", "ctg", at - left, a, 0, 60, f"ctg,{at + 1},+,{b},60,0;{te}"))
+            recs.append((f"r{k}", "ctg", at, b, 2048, 60, f"ctg,{at - left + 1},+,{a},60,0;{te}"))
+        elif left >= 500:
+            recs.append((f"r{k}", "ctg", at - left, a, 0, 60, te))
+        elif right >= 500:
+            recs.append((f"r{k}", "ctg", at, b, 0, 60, te))
+    return recs
+
+
+def test_reads_ending_in_a_missing_insertion_are_not_cut(tmp_path):
+    """Reads run through an insertion the contig lacks but are too short to
+    cross the window too; the others end inside it: the join is kept."""
+    p, iv = rd.ReadParams(), (100_000, 111_000)
+    for ins in (8_000, 10_000, 12_000):
+        bam = _write_sa_bam(tmp_path / f"i{ins}.bam", _insertion_reads(ins),
+                            contigs=(("ctg", 300_000), ("te", 50_000)))
+        assert rd.window_reads(bam, "ctg", *iv, 11_000, replace(p, cross_min_cut=0)) == 0
+        ev = rd.read_evidence(bam, "ctg", *iv, *iv, p)
+        assert ev.split_reads == 0 and ev.split_repeat > 0 and ev.spanning >= p.min_spanning
+        assert ev.window_bp == 11_000 and ev.window_reads is None and not ev.uncrossed
+        assert rd.read_power(bam, "ctg", 300_000, *iv, p).crossing_low == ev.spanning
+        jc = idf.decide("asm", _junction(), _units(["contradicts"] * 3), idf.IdentifyParams(), [])
+        idf.apply_reads(jc, [ev], p)
+        assert (jc.action, jc.confidence) == ("keep", "high") and "reads_span" in jc.flags
 
 
 def test_reads_across_an_insertion_are_not_split(tmp_path):

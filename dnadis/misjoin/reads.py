@@ -36,7 +36,16 @@ examined around each break:
   count is the fewest reads through any point of its interval, since a
   junction can lie anywhere in it; a repeat break needs reads that cover
   the whole shared segment.  Uniquely placed reads through a point show that
-  the sequence is contiguous there in the sample.  For a repeat break the
+  the sequence is contiguous there in the sample.  They do not show that
+  the two ends of the interval are joined: at a join through a repeat copy
+  shared with another contig, reads from the left run to the far edge of the
+  repeat and reads from the right start at its near edge, so every point has
+  reads while none crosses the repeat.  So where enough reads run through
+  every point, the fewest reads crossing any window of the interval that
+  reads are cut in (split there, where the whole read would cross it) are
+  counted too (``window_reads()``), for the widest window that reads would
+  cross in contiguous sequence, from the reads beside the interval
+  (``crossable_width()``).  For a repeat break the
   reads running through the edge itself are also counted (``edge_through``):
   reads that leave one edge of a segment and run through the other place
   the segment with the side they run into.  Where repeat sequence continues
@@ -54,8 +63,10 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass, replace
+from itertools import accumulate, groupby
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
@@ -82,6 +93,11 @@ class ReadParams:
     rejoin_max_gap: int = 20_000
     rejoin_min_past: int = 1_000
     rejoin_max_overlap: int = 1_000     # on the read, between joined pieces
+    # windows of a break interval reads must cross (``crossable_width()``),
+    # where at least cross_min_cut reads are cut (``window_reads()``)
+    cross_max_p: float = 0.05
+    cross_min_cut: int = 2
+    cross_reach: int = 100_000
     # count secondary alignments too: reads whose primary alignment is on
     # another copy of the sequence (``read_power()``'s reads at any MAPQ)
     secondary: bool = False
@@ -99,6 +115,18 @@ class ReadEvidence:
     clipped_pos: Optional[int] = None
     split_insert: int = 0           # rejoin the contig (insertion or deletion in the read)
     split_repeat: int = 0           # clipped part only in repeat copies
+    # single break: width of the windows of its interval that reads should
+    # cross, and the fewest reads crossing one that reads are cut in
+    # (None: not measured, or no such window)
+    window_bp: Optional[int] = None
+    window_reads: Optional[int] = None
+
+    @property
+    def uncrossed(self) -> bool:
+        """Whether no read crosses some window of the break interval that
+        reads are long enough to cross and are cut in: reads through every
+        point then do not show that its two ends are joined."""
+        return self.window_reads == 0
 
     def split_supported(self, p: "ReadParams") -> bool:
         """Whether the clipped-end cluster is evidence of a break."""
@@ -390,11 +418,10 @@ def spanning_reads(bam, contig: str, lo: int, hi: int, p: ReadParams) -> int:
     return sum(1 for a, b in _through(bam, contig, lo, hi, p) if a <= lo and b >= hi)
 
 
-def tiled_reads(bam, contig: str, lo: int, hi: int, p: ReadParams) -> int:
-    """The fewest reads running through any point of [lo, hi] (with *flank*
-    bp on both sides of the point)."""
+def _fewest(spans: Sequence[Tuple[int, int]], lo: int, hi: int) -> int:
+    """The fewest closed intervals *spans* over any point of [lo, hi]."""
     events: Counter = Counter()
-    for a, b in _through(bam, contig, lo, hi, p):
+    for a, b in spans:
         a, b = max(a, lo), min(b, hi)
         if a <= b:
             events[a] += 1
@@ -409,6 +436,114 @@ def tiled_reads(bam, contig: str, lo: int, hi: int, p: ReadParams) -> int:
         if nxt > k:                     # depth holds on [k, nxt - 1]
             least = depth if least is None else min(least, depth)
     return least or 0
+
+
+def tiled_reads(bam, contig: str, lo: int, hi: int, p: ReadParams) -> int:
+    """The fewest reads running through any point of [lo, hi] (with *flank*
+    bp on both sides of the point)."""
+    return _fewest(_through(bam, contig, lo, hi, p), lo, hi)
+
+
+def _cut(bam, contig: str, lo: int, hi: int, width: int, p: ReadParams) -> List[Tuple[int, int]]:
+    """For each read cut in [lo, hi], the starts of the windows of *width* bp
+    it is cut in: its aligned part enters the window from one side and ends
+    there, clipped by ``min_clip`` bp or more, and would cross the window (with
+    *flank* bp on both sides) if the clipped sequence were aligned too.  Reads
+    that end in the window without a clip are not cut, nor are those whose
+    clipped part is not ``split`` (``clip_kind()``): around an insertion the
+    assembly lacks, reads end inside it, and those running through may be too
+    short to cross the window as well."""
+    cuts = {}
+    for r in bam.fetch(contig, max(0, lo), hi + 1):
+        if (r.is_secondary and not p.secondary) or r.is_unmapped or r.mapping_quality < p.min_mapq:
+            continue
+        ends = _clip_ends(r)
+        if not ends:
+            continue
+        (start, left), (end, right) = ends
+        starts = []
+        if right >= p.min_clip and clip_kind(r, True, p) == "split":
+            starts.append((max(start + p.flank, end - p.flank - width + 1),
+                           min(end, end + right - p.flank - width)))
+        if left >= p.min_clip and clip_kind(r, False, p) == "split":
+            starts.append((max(start - width, start - left + p.flank),
+                           min(start + p.flank - 1, end - p.flank - width)))
+        cuts.setdefault(r.query_name, []).extend((a, b + 1) for a, b in starts if a <= b)
+    return [(a, b - 1) for iv in cuts.values() for a, b in merge_intervals(iv)[0]]
+
+
+def window_reads(bam, contig: str, lo: int, hi: int, width: int, p: ReadParams) -> Optional[int]:
+    """The fewest reads crossing any window of *width* bp within [lo, hi]
+    (all of it, when it is shorter), with *flank* bp on both sides, among the
+    windows ``cross_min_cut`` or more reads are cut in (``_cut()``); None
+    without such a window.
+
+    Read cover is less even than chance, so in correct sequence too a window
+    can have no read across it, more often the longer the interval; reads
+    then end around it, but are not cut."""
+    width = min(width, hi - lo)
+    last = hi - width
+    events: Counter = Counter({(lo, 0): 0})
+    for i, spans in enumerate((
+        [(a, b - width) for a, b in _through(bam, contig, lo, hi, p)],
+        _cut(bam, contig, lo, hi, width, p),
+    )):
+        for a, b in spans:
+            a, b = max(a, lo), min(b, last)
+            if a <= b:
+                events[a, i] += 1
+                events[b + 1, i] -= 1
+    n, least = [0, 0], None                     # reads across, reads cut
+    for start, group in groupby(sorted(events), key=lambda e: e[0]):
+        for e in group:
+            n[e[1]] += events[e]
+        if start <= last and n[1] >= p.cross_min_cut:
+            least = n[0] if least is None else min(least, n[0])
+    return least
+
+
+def crossable_width(
+    bam, contig: str, contig_len: int, lo: int, hi: int, p: ReadParams,
+    keep_out: Sequence[Tuple[int, int]] = (),
+) -> Optional[int]:
+    """The widest window (at most hi - lo) that reads would cross everywhere
+    in [lo, hi] if it were contiguous in the sample: the chance that some
+    window of that width has no read is at most ``cross_max_p``.
+
+    A read running through [a, b] crosses the windows of width w starting in
+    [a, b - w].  With n such reads per bp and m of them across a window on
+    average, a window has none with chance exp(-m), and gaps in the cover of
+    the hi - lo - w further starts begin at n * exp(-m) per bp, so the chance
+    of a gap is at most (1 + n * (hi - lo - w)) * exp(-m): the wider the
+    interval, the more reads each window needs.  n and m are measured in the
+    ``cross_reach`` bp on each side of [lo, hi], up to the nearest *keep_out*
+    interval (scaffold gaps, other junctions), over the window starts that
+    fit there.  The narrower of the two widths is taken, since the sides of a
+    wrong join can differ in depth.  A side shorter than half of
+    ``cross_reach`` counts only without a longer one, and then the wider
+    width is taken: reads that stop at another wrong join make a short side
+    look thin.  A side under a tenth of ``cross_reach`` is left out; None
+    without either."""
+    left = max([0, lo - p.cross_reach] + [min(e, lo) for s, e in keep_out if s < lo])
+    right = min([contig_len, hi + p.cross_reach] + [max(s, hi) for s, e in keep_out if e > hi])
+    sides = [(a, b) for a, b in ((left, lo), (hi, right)) if b - a >= p.cross_reach / 10]
+    if not sides:
+        return None
+    full = [(a, b) for a, b in sides if b - a >= p.cross_reach / 2]
+    widths = []
+    for a, b in full or sides:
+        runs = sorted(min(y, b) - max(x, a) for x, y in _through(bam, contig, a, b, p)
+                      if min(y, b) > max(x, a))
+        total = list(accumulate(runs, initial=0))
+        top = min(hi - lo, b - a)
+        for w in [top, *range((top - 1) // 50 * 50, 0, -50), 0]:
+            k = bisect_left(runs, w)            # runs[k:] are at least w long
+            n, starts = len(runs) - k, b - a - w + 1
+            m = (total[-1] - total[k] - n * (w - 1)) / starts
+            if (1 + n / starts * (hi - lo - w)) * math.exp(-m) <= p.cross_max_p:
+                break
+        widths.append(w)
+    return min(widths) if full else max(widths)
 
 
 def crossing_count(
@@ -456,7 +591,8 @@ class ReadPower:
     reads at any MAPQ, secondary alignments included (a read with a primary
     and a secondary alignment across the window counts twice; only whether
     any cross decides a call), ``crossing_low``
-    primary alignments at MAPQ >= 1.
+    primary alignments at MAPQ >= 1 (0 where none of them crosses a window
+    of a break interval that reads should cross, ``crossable_width()``).
     """
 
     controls: List[int]
@@ -581,6 +717,12 @@ def read_power(
             shares.append(min(a))
     m, sd, p0 = p_no_reads(controls)
     shares.sort()
+    low = replace(p, min_mapq=1)
+    crossing_low = crossing_count(bam, contig, span_lo, span_hi, low, repeat, whole)
+    if crossing_low and not whole and span_hi > span_lo:
+        width = crossable_width(bam, contig, contig_len, span_lo, span_hi, p, keep_out)
+        if width is not None and window_reads(bam, contig, span_lo, span_hi, width, low) == 0:
+            crossing_low = 0
     return ReadPower(
         controls=controls, expected=m, sd=sd, p_none=p0,
         anchor_share=anchors(g_lo, g_hi),
@@ -589,8 +731,7 @@ def read_power(
         # another contig shares may have its primary alignment there
         crossing_any=crossing_count(bam, contig, span_lo, span_hi,
                                     replace(p, min_mapq=0, secondary=True), repeat, whole),
-        crossing_low=crossing_count(bam, contig, span_lo, span_hi,
-                                    replace(p, min_mapq=1), repeat, whole),
+        crossing_low=crossing_low,
     )
 
 
@@ -607,6 +748,7 @@ def read_evidence(
     repeat: Optional[Tuple[int, int]] = None, whole: bool = False,
     bounds: Optional[Tuple[Optional[int], Optional[int]]] = None,
     edge: Optional[Tuple[int, int]] = None,
+    keep_out: Sequence[Tuple[int, int]] = (),
 ) -> Optional[ReadEvidence]:
     """Split reads in [lo, hi] (within *bounds*); reads through [span_lo, span_hi].
 
@@ -615,8 +757,11 @@ def read_evidence(
     With *repeat* (a tandem array at the break) they must also cover the
     whole array, and clipped ends inside it are not counted.  With *edge*
     (the edge of a shared segment, widened over repeat sequence outside
-    it), ``edge_through`` counts the reads covering all of it.  Returns
-    None when *contig* is not in the alignment file.
+    it), ``edge_through`` counts the reads covering all of it.  Where
+    ``min_spanning`` reads run through every point of the interval,
+    ``window_reads`` says whether they also cross it (``crossable_width()``,
+    which stays clear of *keep_out*).  Returns None when *contig* is not in
+    the alignment file.
     """
     if contig not in bam.references:
         return None
@@ -644,4 +789,9 @@ def read_evidence(
             edge = (min(edge[0], repeat[0]), max(edge[1], repeat[1]))
         ev.edge_through = spanning_reads(bam, contig, *edge, p)
     ev.spanning = crossing_count(bam, contig, span_lo, span_hi, p, repeat, whole)
+    if not whole and span_hi > span_lo and ev.spanning >= p.min_spanning:
+        ev.window_bp = crossable_width(bam, contig, bam.get_reference_length(contig),
+                                       span_lo, span_hi, p, keep_out)
+        if ev.window_bp is not None:
+            ev.window_reads = window_reads(bam, contig, span_lo, span_hi, ev.window_bp, p)
     return ev

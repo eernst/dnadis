@@ -112,7 +112,13 @@ of the reads at its position, with fewer than two spanning reads, gives
 ``min_spanning`` spanning reads give ``keep`` when no break has a cluster of
 ``min_split`` or more reads that are at least ``min_mixed_share`` of the
 reads there, with a confidence from the reads: ``high`` with no cluster of
-``min_split`` reads at any break, ``medium`` with a smaller share.  Such a
+``min_split`` reads at any break, ``medium`` with a smaller share.  The
+spanning reads of a single break run through every point of its interval;
+when none of them crosses some window of it that reads are long enough to
+cross (``reads.py:crossable_width()``) and are split in, as at a join
+through a repeat that another contig shares, they decide nothing (flag
+``reads_uncrossed``), and when fewer than ``min_spanning`` do, the ``keep``
+is ``medium``.  Such a
 cluster with spanning reads (two or more for a cluster above
 ``min_split_share``, ``min_spanning`` for a smaller one) turns a ``break``
 into ``review`` (flag ``reads_mixed``).
@@ -752,11 +758,19 @@ def apply_reads(jc: JunctionCall, evs: List[Optional[rd.ReadEvidence]], p: rd.Re
         _confirmed(jc)
         jc.flags.append("reads_split")
     elif span >= p.min_spanning:
+        if any(e.uncrossed for e in seen):
+            # reads run through every point of the interval, but none from
+            # one side to the other: a shared repeat looks like that too
+            jc.flags.append("reads_uncrossed")
+            return
         if jc.action != "keep":
             # the reads decide the join, so they set the confidence: lower
-            # where a few reads leave it (below min_mixed_share)
-            jc.confidence = ("medium" if any(e.split_reads >= p.min_split for e in seen)
-                             else "high")
+            # where a few reads leave it (below min_mixed_share), or where
+            # few cross part of its interval
+            jc.confidence = ("medium" if any(
+                e.split_reads >= p.min_split
+                or (e.window_reads is not None and e.window_reads < p.min_spanning)
+                for e in seen) else "high")
         jc.action = "keep"
         jc.flags.append("reads_span")
 
@@ -957,6 +971,8 @@ def _evidence_text(jc: JunctionCall) -> str:
     if seen:
         parts.append("reads: " + "; ".join(
             f"{e.split_reads} split ({e.split_through} through), {e.spanning} spanning"
+            + (f" ({e.window_reads} across the least crossed {e.window_bp:,} bp where reads are split)"
+               if e.window_reads is not None else "")
             + (f", {e.edge_through} through the edge"
                if e.edge_through is not None and jc.kept_edge is None else "")
             + (" (clipped" + (f" at {e.clipped_pos:,}" if e.clipped_pos is not None else "")
@@ -1405,8 +1421,11 @@ def _copy_identities(
 
 def _call_read_evidence(
     bam, jc: JunctionCall, repeats: Sequence[Tuple[int, int, int]], p: rd.ReadParams, name: str,
+    keep_out: Sequence[Tuple[int, int]] = (),
 ) -> Optional[List[Optional[rd.ReadEvidence]]]:
-    """Read evidence at each break of *jc*; None when the reads cannot be used."""
+    """Read evidence at each break of *jc*; None when the reads cannot be
+    used.  *keep_out*: scaffold gaps and the other junctions' intervals on
+    the contig, where reads end whatever *jc* is."""
     j = jc.junction
     evs = []
     try:
@@ -1417,7 +1436,7 @@ def _call_read_evidence(
             span = (jc.core[1], jc.core[2]) if segment else (b.lo, b.hi)
             edge = edge_window(b, repeats, p.flank)
             evs.append(rd.read_evidence(bam, j.contig, b.lo, b.hi, span[0], span[1],
-                                        p, b.tandem, segment, bounds, edge))
+                                        p, b.tandem, segment, bounds, edge, keep_out))
     except Exception as e:  # e.g. a contig missing from the alignment
         logger.warning(f"{name} {j.junction_id}: reads not used: {e}")
         return None
@@ -1753,8 +1772,10 @@ def identify(
             dcalls.append(jc)
         if bam is not None:
             for jc in calls + dcalls:
-                evs = _call_read_evidence(bam, jc, repeats.get((name, jc.junction.junction_id), []),
-                                          read_params, name)
+                others = calls if jc.hic_drop is None else calls + dcalls
+                evs = _call_read_evidence(
+                    bam, jc, repeats.get((name, jc.junction.junction_id), []), read_params, name,
+                    gaps[name].get(jc.junction.contig, []) + _other_intervals(jc, others))
                 if evs is not None:
                     apply_reads(jc, evs, read_params)
             hic_on = name in hic and hic[name].evidence is not None
