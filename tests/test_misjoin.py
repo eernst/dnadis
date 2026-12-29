@@ -1817,9 +1817,9 @@ def test_window_reads_and_crossable_width(tmp_path):
     reads = [(f"r{s}", s, [(0, 20_000)]) for s in range(0, 280_001, 1_000)]
     bam = _write_bam(tmp_path / "even.bam", reads, length=300_000)
     w = rd.crossable_width(bam, "ctg", 300_000, 140_000, 180_000, p)
-    assert 9_000 <= w <= 10_000
+    assert 10_400 <= w <= 11_400
     # the more windows an interval holds, the more reads each needs
-    assert rd.crossable_width(bam, "ctg", 300_000, 140_000, 150_000, p) > w > rd.crossable_width(
+    assert rd.crossable_width(bam, "ctg", 300_000, 140_000, 160_000, p) > w > rd.crossable_width(
         bam, "ctg", 300_000, 100_000, 200_000, p)
     assert rd.crossable_width(bam, "ctg", 300_000, 140_000, 180_000,
                               replace(p, cross_max_p=0.001)) < w

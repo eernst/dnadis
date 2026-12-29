@@ -95,7 +95,7 @@ class ReadParams:
     rejoin_max_overlap: int = 1_000     # on the read, between joined pieces
     # windows of a break interval reads must cross (``crossable_width()``),
     # where at least cross_min_cut reads are cut (``window_reads()``)
-    cross_max_p: float = 0.05
+    cross_max_p: float = 0.2
     cross_min_cut: int = 2
     cross_reach: int = 100_000
     # count secondary alignments too: reads whose primary alignment is on
