@@ -43,7 +43,7 @@ examined around each break:
   reads while none crosses the repeat.  So where enough reads run through
   every point, the fewest reads crossing any window of the interval that
   reads are cut in (split there, where the whole read would cross it; not
-  reads that fold back on themselves) are
+  reads that fold back on themselves, each at a place of its own) are
   counted too (``window_reads()``), for the widest window that reads would
   cross in contiguous sequence, from the reads beside the interval
   (``crossable_width()``).  For a repeat break the
@@ -445,24 +445,33 @@ def tiled_reads(bam, contig: str, lo: int, hi: int, p: ReadParams) -> int:
     return _fewest(_through(bam, contig, lo, hi, p), lo, hi)
 
 
-def _folds_back(aln, right: bool) -> bool:
+def _folds_back(aln, right: bool, p: ReadParams) -> bool:
     """Whether the read turns back at the alignment's *right* (else left) end
     on the reference: the next piece of the read aligns to the other strand
-    of the sequence just aligned (at least half of the shorter of the two).
-    Nanopore reads often hold both strands of a molecule this way, so such
-    an end says nothing about what follows it on the contig.  A read that
-    goes on to other sequence and turns back there is cut here all the same."""
+    of the sequence just aligned (at least half of the shorter of the two),
+    from where the read turned: the unaligned read between the pieces and the
+    distance between their ends on the contig differ by less than
+    ``min_clip`` (an arm can stop short of the turn).  Nanopore reads often
+    hold both strands of a molecule this way, so such an end says nothing
+    about what follows it on the contig.  A read that goes on to other
+    sequence, assembled or not, and turns back there is cut here all the
+    same, and so is one that goes on through a repeat with an inverted copy
+    in the sequence just aligned."""
     own, others, _ = read_pieces(aln)
     if right != own.reverse:                    # the read goes on past own.qend
         rest = [o for o in others if o.qstart + o.qend > 2 * own.qend]
         nxt = min(rest, key=lambda o: o.qstart, default=None)
+        between = nxt.qstart - own.qend if nxt else 0
     else:
         rest = [o for o in others if o.qstart + o.qend < 2 * own.qstart]
         nxt = max(rest, key=lambda o: o.qend, default=None)
+        between = own.qstart - nxt.qend if nxt else 0
     if nxt is None or nxt.contig != own.contig or nxt.reverse == own.reverse:
         return False
     both = min(own.end, nxt.end) - max(own.start, nxt.start)
-    return 2 * both >= min(own.end - own.start, nxt.end - nxt.start)
+    apart = abs(own.end - nxt.end) if right else abs(own.start - nxt.start)
+    return (2 * both >= min(own.end - own.start, nxt.end - nxt.start)
+            and abs(max(0, between) - apart) < p.min_clip)
 
 
 def _cut(bam, contig: str, lo: int, hi: int, width: int, p: ReadParams,
@@ -477,14 +486,17 @@ def _cut(bam, contig: str, lo: int, hi: int, width: int, p: ReadParams,
     short to cross the window as well.  Reads that fold back on themselves
     (``_folds_back()``) and ends inside *repeat* (a tandem array, where reads
     of other arrays align; more than ``flank`` from its edges, as in
-    ``clipped_ends()``) are left out too."""
+    ``clipped_ends()``) are left out too.  Molecules fold back anywhere, so
+    ``min_split`` or more reads that turn within ``bin_bp`` of each other are
+    an inverted duplication in the sample, and are cut there."""
     inner = (repeat[0] + p.flank, repeat[1] - p.flank) if repeat else None
 
     def split(r, right: bool, pos: int, clip: int) -> bool:
         return (clip >= p.min_clip and not (inner and inner[0] < pos < inner[1])
-                and clip_kind(r, right, p) == "split" and not _folds_back(r, right))
+                and clip_kind(r, right, p) == "split")
 
     cuts = {}
+    folds = {True: [], False: []}               # (position, read name, starts) by end
     for r in bam.fetch(contig, max(0, lo), hi + 1):
         if (r.is_secondary and not p.secondary) or r.is_unmapped or r.mapping_quality < p.min_mapq:
             continue
@@ -492,14 +504,25 @@ def _cut(bam, contig: str, lo: int, hi: int, width: int, p: ReadParams,
         if not ends:
             continue
         (start, left), (end, right) = ends
-        starts = []
-        if split(r, True, end, right):
-            starts.append((max(start + p.flank, end - p.flank - width + 1),
-                           min(end, end + right - p.flank - width)))
-        if split(r, False, start, left):
-            starts.append((max(start - width, start - left + p.flank),
-                           min(start + p.flank - 1, end - p.flank - width)))
-        cuts.setdefault(r.query_name, []).extend((a, b + 1) for a, b in starts if a <= b)
+        for at_right, pos, clip in ((True, end, right), (False, start, left)):
+            if not split(r, at_right, pos, clip):
+                continue
+            if at_right:
+                a = max(start + p.flank, end - p.flank - width + 1)
+                b = min(end, end + right - p.flank - width)
+            else:
+                a = max(start - width, start - left + p.flank)
+                b = min(start + p.flank - 1, end - p.flank - width)
+            if _folds_back(r, at_right, p):
+                folds[at_right].append((pos, r.query_name, (a, b)))
+            elif a <= b:
+                cuts.setdefault(r.query_name, []).append((a, b + 1))
+    for ends in folds.values():
+        shared = {x for _, group in _clusters([e[:2] for e in ends], p)
+                  if len({n for _, n in group}) >= p.min_split for x in group}
+        for pos, name, (a, b) in ends:
+            if (pos, name) in shared and a <= b:
+                cuts.setdefault(name, []).append((a, b + 1))
     return [(a, b - 1) for iv in cuts.values() for a, b in merge_intervals(iv)[0]]
 
 

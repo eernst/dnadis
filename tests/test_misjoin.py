@@ -2502,8 +2502,24 @@ def test_reads_that_fold_back_are_not_cut(tmp_path):
     turn = [(f"t{i}", "ctg", 98_000 + i, "7000M17000S", 0, 60,
              "other,10001,+,7000S5000M12000S,60,0;other,10001,-,7000S5000M12000S,60,0;"
              f"ctg,{98_001 + i},-,7000M17000S,60,0;") for i in (0, 100)]
+    # the same with the 5 kb in no contig
+    unplaced = [r[:6] + (r[6][r[6].index("ctg,"):],) for r in turn]
+    # 27 kb of ctg, a 3 kb repeat with an inverted copy 19 kb upstream, then
+    # 12 kb of another contig
+    repeat = [(f"i{i}", "ctg", 78_000 + i, "27000M15000S", 0, 60,
+               f"ctg,{83_001 + i},-,12000S3000M27000S,60,0;other,10001,+,30000S12000M,60,0;")
+              for i in (0, 100)]
+    # an arm that stops 3 kb short of the turn
+    short = [(f"a{i}", "ctg", 98_000 + i, "7000M17000S", 0, 60,
+              f"ctg,{94_001 + i},-,14000M10000S,60,0;") for i in (0, 100)]
+    # an inverted duplication in the sample: reads that turn at one place
+    same = [(f"d{i}", "ctg", 98_000, "7000M14000S", 0, 60, "ctg,91001,-,14000M7000S,60,0;")
+            for i in range(3)]
     for name, extra, cut in (("none", [], False), ("fold", fold, False), ("left", left, False),
-                             ("split", split, True), ("turn", turn, True)):
+                             ("split", split, True), ("turn", turn, True),
+                             ("unplaced", unplaced, True), ("repeat", repeat, True),
+                             ("short", short, False), ("same", same, True),
+                             ("same2", same[:2], False)):
         bam = _write_sa_bam(tmp_path / f"{name}.bam", _gap_reads() + extra,
                             contigs=(("ctg", 300_000), ("other", 50_000)))
         ev = rd.read_evidence(bam, "ctg", *iv, *iv, p)
