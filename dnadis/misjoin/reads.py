@@ -328,13 +328,16 @@ def clipped_ends(
     bam, contig: str, lo: int, hi: int, p: ReadParams,
     repeat: Optional[Tuple[int, int]] = None,
     bounds: Optional[Tuple[Optional[int], Optional[int]]] = None,
+    within: Optional[Sequence[Tuple[int, int]]] = None,
+    arrays: Sequence[Tuple[int, int]] = (),
 ) -> List[Tuple[int, str, str]]:
     """Clipped read ends in [lo - pad, hi + pad]: [(pos, read name, kind)],
     sorted, with the kind from ``clip_kind()``.
 
-    Ends inside *repeat* (a tandem array), more than ``flank`` from its
-    edges, are left out; with *bounds* (either end None: open), so are
-    ends outside them.
+    Ends inside *repeat* (a tandem array) or one of *arrays*, more than
+    ``flank`` from its edges, are left out; with *bounds* (either end None:
+    open), so are ends outside them, and with *within*, ends in none of
+    those (closed) stretches.
     """
     a, b = max(0, lo - p.pad), hi + p.pad
     if bounds is not None:
@@ -342,13 +345,15 @@ def clipped_ends(
             a = max(a, bounds[0])
         if bounds[1] is not None:
             b = min(b, bounds[1])
-    inner = (repeat[0] + p.flank, repeat[1] - p.flank) if repeat else None
+    inner = [(s + p.flank, e - p.flank) for s, e in ([repeat] if repeat else []) + list(arrays)]
     ends: List[Tuple[int, str, str]] = []
     for r in bam.fetch(contig, a, b):
         if (r.is_secondary and not p.secondary) or r.is_unmapped or r.mapping_quality < p.min_mapq:
             continue
         for right, (pos, clip) in zip((False, True), _clip_ends(r)):
-            if inner and inner[0] < pos < inner[1]:
+            if any(s < pos < e for s, e in inner):
+                continue
+            if within is not None and not any(s <= pos <= e for s, e in within):
                 continue
             if a <= pos <= b and clip >= p.min_clip:
                 ends.append((pos, r.query_name, clip_kind(r, right, p)))
@@ -378,11 +383,12 @@ def split_clusters(
     bam, contig: str, lo: int, hi: int, p: ReadParams,
     repeat: Optional[Tuple[int, int]] = None,
     bounds: Optional[Tuple[Optional[int], Optional[int]]] = None,
+    within: Optional[Sequence[Tuple[int, int]]] = None,
 ) -> List[Tuple[int, List[Tuple[int, str]]]]:
     """Clusters of split read ends (``clipped_ends()`` of kind ``split``),
     largest first: [(position, [(pos, read name), ...]), ...]; position is
     the low median of the cluster."""
-    ends = clipped_ends(bam, contig, lo, hi, p, repeat, bounds)
+    ends = clipped_ends(bam, contig, lo, hi, p, repeat, bounds, within)
     return _clusters([(x, n) for x, n, k in ends if k == "split"], p)
 
 
@@ -827,6 +833,8 @@ def read_evidence(
     bounds: Optional[Tuple[Optional[int], Optional[int]]] = None,
     edge: Optional[Tuple[int, int]] = None,
     keep_out: Sequence[Tuple[int, int]] = (),
+    within: Optional[Sequence[Tuple[int, int]]] = None,
+    arrays: Sequence[Tuple[int, int]] = (),
 ) -> Optional[ReadEvidence]:
     """Split reads in [lo, hi] (within *bounds*); reads through [span_lo, span_hi].
 
@@ -838,13 +846,14 @@ def read_evidence(
     it), ``edge_through`` counts the reads covering all of it.  Where
     ``min_spanning`` reads run through every point of the interval,
     ``window_reads`` says whether they also cross it (``crossable_width()``,
-    which stays clear of *keep_out*).  Returns None when *contig* is not in
+    which stays clear of *keep_out*).  *within* and *arrays* limit the
+    clipped ends (``clipped_ends()``).  Returns None when *contig* is not in
     the alignment file.
     """
     if contig not in bam.references:
         return None
     ev = ReadEvidence()
-    ends = clipped_ends(bam, contig, lo, hi, p, repeat, bounds)
+    ends = clipped_ends(bam, contig, lo, hi, p, repeat, bounds, within, arrays)
     clusters = _clusters([(x, n) for x, n, k in ends if k == "split"], p)
     if clusters:
         pos, group = clusters[0]

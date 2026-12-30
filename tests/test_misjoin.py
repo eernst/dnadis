@@ -1833,7 +1833,7 @@ def _between_flanks(tmp_path, skip, breaks, call="misjoin", gaps=()):
     jc.core = ("shared", breaks[0].pos, breaks[1].pos) if len(breaks) == 2 else None
     evs = idf._call_read_evidence(bam, jc, [], p, "asm")
     keeps = idf._reads_would_keep(jc, evs, p)
-    if keeps and idf.widen_uncrossed(bam, jc, None, gaps, p) and jc.sister_interval:
+    if keeps and idf.widen_uncrossed(bam, jc, None, gaps, p, idf.IdentifyParams()) and jc.sister_interval:
         evs = idf._call_read_evidence(bam, jc, [], p, "asm")
     idf.apply_reads(jc, evs, p)
     return jc, bam, keeps
@@ -1895,6 +1895,124 @@ def test_interval_is_not_widened_over_a_scaffold_gap(tmp_path):
     assert keeps and jc.action == "break" and jc.sister_interval is None
     assert "reads_uncrossed_flanks" in jc.flags and "reads_span" not in jc.flags
     assert [(b.pos, b.lo, b.hi) for b in jc.breaks] == [(170_500, 170_000, 171_000)]
+
+
+def _widened_call(tmp_path, reads, clipped=(), seq=None):
+    """The final call of a sister-contradicted junction (flanks at 100 and
+    200 kb, sister interval 178.0-178.5 kb): *reads* as ``_tiled_reads()``
+    gives them, and 20 kb reads clipped at each position of *clipped* that go
+    on elsewhere."""
+    pysam = pytest.importorskip("pysam")
+    length = 600_000
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"},
+              "SQ": [{"SN": "ctg", "LN": length}, {"SN": "other", "LN": length}]}
+    recs = [(s, n, k, q, None) for n, s, k, q in reads]
+    recs += [(x - 6_000 - i, f"c{i}", 20_000, 60, x) for i, x in enumerate(clipped)]
+    path = tmp_path / "r.bam"
+    with pysam.AlignmentFile(str(path), "wb", header=header) as out:
+        for s, n, k, q, x in sorted(recs, key=lambda r: r[:2]):
+            a = pysam.AlignedSegment()
+            a.query_name, a.query_sequence, a.reference_id = n, "A" * k, 0
+            a.reference_start, a.mapping_quality, a.cigartuples = s, q, [(0, k)]
+            if x is not None:
+                m = x - s
+                a.cigartuples = [(0, m), (4, k - m)]
+                a.set_tag("SA", f"other,1000,+,{m}S{k - m}M,60,0;")
+            out.write(a)
+    pysam.index(str(path))
+    bam = rd.open_alignments(path)
+    params, p = idf.IdentifyParams(), rd.ReadParams()
+    jc = idf.decide("asm", _flank_junction(), _units(["contradicts"] * 4), params, [])
+    jc.breaks, jc.core = [idf.Break(178_250, 178_000, 178_500, "single")], None
+    evs = idf._call_read_evidence(bam, jc, [], p, "asm")
+    assert idf._reads_would_keep(jc, evs, p)
+    assert idf.widen_uncrossed(bam, jc, seq, [], p, params) and jc.sister_interval
+    idf.apply_reads(jc, idf._call_read_evidence(bam, jc, [], p, "asm"), p)
+    if idf._needs_power(jc, False):
+        jc.power = idf.break_power(bam, jc, seq, [], [], params, "asm")
+    idf.apply_read_power(jc, True, params)
+    return jc
+
+
+def _mapq0_over(lo, hi, reads):
+    return [(n, s, k, 0 if s < hi and s + k > lo else q) for n, s, k, q in reads]
+
+
+def test_split_reads_where_others_run_through_do_not_break_a_widened_interval(tmp_path):
+    # a heterozygous site at 163 kb, between the array and the sister interval
+    reads = _mapq0_over(120_000, 135_000, _tiled_reads(600_000))
+    jc = _widened_call(tmp_path, reads, clipped=[163_000] * 20)
+    assert (jc.action, jc.confidence) == ("break", "medium") and "reads_split" not in jc.flags
+    assert 120_000 < jc.breaks[0].pos < 135_000 and jc.reads[0].split_reads == 0
+
+
+def test_split_reads_in_the_uncrossed_stretch_break_a_widened_interval(tmp_path):
+    reads = _mapq0_over(120_000, 135_000, _tiled_reads(600_000))
+    jc = _widened_call(tmp_path, reads, clipped=[128_000] * 5)
+    assert (jc.action, jc.confidence) == ("break", "high") and "reads_split" in jc.flags
+    assert jc.breaks[0].pos == 128_000
+    # two reads run through the cluster: neither confirmed nor kept
+    through = [(f"t{i}", 120_000 + i, 20_000, 60) for i in range(2)]
+    jc = _widened_call(tmp_path, reads + through, clipped=[128_000] * 5)
+    assert jc.action == "review" and "reads_mixed" in jc.flags
+
+
+def test_depth_dip_between_the_flanks_is_not_a_high_break(tmp_path):
+    jc = _widened_call(tmp_path, _tiled_reads(600_000, step=700, skip=(152_000, 155_000)))
+    assert (jc.action, jc.confidence) == ("break", "medium") and "reads_absent" in jc.flags
+
+
+def test_ends_inside_any_array_of_a_widened_interval_do_not_count(tmp_path):
+    rng = random.Random(3)
+    seq = rng.choices("ACGT", k=600_000)
+    seq[122_000:134_000] = rng.choices("ACGT", k=180) * 67
+    seq = "".join(seq)[:600_000]
+    # the middle of the uncrossed stretch lies outside the array
+    reads = _mapq0_over(120_000, 165_000, _tiled_reads(600_000))
+    jc = _widened_call(tmp_path, reads, clipped=[128_000] * 5, seq=seq)
+    assert jc.breaks[0].tandem is None and jc.arrays == [(122_000, 134_000)]
+    assert jc.confidence == "medium" and "reads_split" not in jc.flags
+
+
+def test_telomere_in_the_uncrossed_stretch_places_the_widened_break(tmp_path):
+    rng = random.Random(4)
+    array = "TTTAGGG" * 600
+    reads = _mapq0_over(120_000, 135_000, _tiled_reads(600_000))
+    seq = "".join(rng.choices("ACGT", k=600_000))
+    end = 122_000 + len(array)
+    jc = _widened_call(tmp_path, reads, seq=seq[:122_000] + array + seq[end:])
+    assert "interstitial_telomere" in jc.flags and jc.telomere[0] == "left"
+    assert abs(jc.breaks[0].pos - end) <= 10
+    # an array that reads run through is not where the join is wrong
+    jc = _widened_call(tmp_path, reads, seq=seq[:160_000] + array + seq[160_000 + len(array):])
+    assert jc.telomere is None and 120_000 < jc.breaks[0].pos < 135_000
+
+
+def test_unreadable_reads_between_the_flanks_leave_the_other_calls(monkeypatch, tmp_path, caplog):
+    def fail(*a, **k):
+        raise OSError("truncated file")
+    length = 400_000
+    root = tmp_path / "out"
+    _write_assembly(root, "tgt", {"chr1A_f1": _rand(length, random.Random(5))}, [
+        {"contig": "chr1A_f1", "original_name": "ctg", "classification": "chrom_assigned",
+         "assigned_subgenome": "A", "length": length, "reversed": "no"}], [
+        blk("ctg", "chr1A", "+", 0, 190_000, 0, 190_000, length=length),
+        blk("ctg", "chr2A", "+", 210_000, length, 210_000, length, length=length)])
+    _write_tiled_bam(tmp_path / "r.bam", _tiled_reads(length), length).close()
+
+    def call():
+        inputs = idf.IdentifyInputs(targets=sis.discover_assemblies(root), sisters={},
+                                    bams={"tgt": tmp_path / "r.bam"})
+        (jc,) = idf.identify(inputs, tmp_path / "work", idf.IdentifyParams(), threads=1,
+                             use_sisters=False)["tgt"]
+        return jc
+
+    assert call().action == "keep"
+    monkeypatch.setattr(rd, "uncrossed_stretches", fail)
+    with caplog.at_level("WARNING"):
+        jc = call()
+    assert (jc.call, jc.action) == ("reference_only", "review") and jc.reads == []
+    assert "reads between the flanks not read" in caplog.text
 
 
 def test_join_the_sisters_carry_is_not_tested_between_the_flanks(tmp_path):
