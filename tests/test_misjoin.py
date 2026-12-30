@@ -1981,14 +1981,18 @@ def test_chance_dip_between_the_flanks_does_not_undo_a_keep(tmp_path):
     assert rd.stretch_chance(bam, "ctg", 600_000, s, e, 100_000, 500_000, p) < 1e-6
 
 
-def test_reads_that_place_badly_throughout_do_not_undo_a_keep(tmp_path):
-    # 20x of 15 kb reads, 40% of them at MAPQ 0 at random: fewer run through
-    # any point than their depth says
+@pytest.mark.parametrize("beside", [0.4, 0.05])
+def test_reads_that_place_badly_between_the_flanks_do_not_undo_a_keep(tmp_path, beside):
+    # 20x of 15 kb reads, 40% of those between the flanks at MAPQ 0 at random,
+    # and as many or few beside them: fewer run through any point than their
+    # depth says
     p, dips, counted = rd.ReadParams(), 0, 0
     for seed in range(20):
         rng = random.Random(seed)
-        reads = [(f"r{i}", rng.randrange(585_000), 15_000, 0 if rng.random() < 0.4 else 60)
-                 for i in range(800)]
+        starts = [rng.randrange(585_000) for _ in range(800)]
+        reads = [(f"r{i}", x, 15_000,
+                  0 if rng.random() < (0.4 if 200_000 < x + 7_500 < 400_000 else beside) else 60)
+                 for i, x in enumerate(starts)]
         bam = _write_tiled_bam(tmp_path / f"{seed}.bam", reads, 600_000)
         chances = [rd.stretch_chance(bam, "ctg", 600_000, s, e, 200_000, 400_000, p)
                    for s, e in rd.uncrossed_stretches(bam, "ctg", 200_000, 400_000, p)]
