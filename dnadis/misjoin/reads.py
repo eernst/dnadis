@@ -328,16 +328,13 @@ def clipped_ends(
     bam, contig: str, lo: int, hi: int, p: ReadParams,
     repeat: Optional[Tuple[int, int]] = None,
     bounds: Optional[Tuple[Optional[int], Optional[int]]] = None,
-    within: Optional[Sequence[Tuple[int, int]]] = None,
-    arrays: Sequence[Tuple[int, int]] = (),
 ) -> List[Tuple[int, str, str]]:
     """Clipped read ends in [lo - pad, hi + pad]: [(pos, read name, kind)],
     sorted, with the kind from ``clip_kind()``.
 
-    Ends inside *repeat* (a tandem array) or one of *arrays*, more than
-    ``flank`` from its edges, are left out; with *bounds* (either end None:
-    open), so are ends outside them, and with *within*, ends in none of
-    those (closed) stretches.
+    Ends inside *repeat* (a tandem array), more than ``flank`` from its
+    edges, are left out; with *bounds* (either end None: open), so are
+    ends outside them.
     """
     a, b = max(0, lo - p.pad), hi + p.pad
     if bounds is not None:
@@ -345,15 +342,13 @@ def clipped_ends(
             a = max(a, bounds[0])
         if bounds[1] is not None:
             b = min(b, bounds[1])
-    inner = [(s + p.flank, e - p.flank) for s, e in ([repeat] if repeat else []) + list(arrays)]
+    inner = (repeat[0] + p.flank, repeat[1] - p.flank) if repeat else None
     ends: List[Tuple[int, str, str]] = []
     for r in bam.fetch(contig, a, b):
         if (r.is_secondary and not p.secondary) or r.is_unmapped or r.mapping_quality < p.min_mapq:
             continue
         for right, (pos, clip) in zip((False, True), _clip_ends(r)):
-            if any(s < pos < e for s, e in inner):
-                continue
-            if within is not None and not any(s <= pos <= e for s, e in within):
+            if inner and inner[0] < pos < inner[1]:
                 continue
             if a <= pos <= b and clip >= p.min_clip:
                 ends.append((pos, r.query_name, clip_kind(r, right, p)))
@@ -383,12 +378,11 @@ def split_clusters(
     bam, contig: str, lo: int, hi: int, p: ReadParams,
     repeat: Optional[Tuple[int, int]] = None,
     bounds: Optional[Tuple[Optional[int], Optional[int]]] = None,
-    within: Optional[Sequence[Tuple[int, int]]] = None,
 ) -> List[Tuple[int, List[Tuple[int, str]]]]:
     """Clusters of split read ends (``clipped_ends()`` of kind ``split``),
     largest first: [(position, [(pos, read name), ...]), ...]; position is
     the low median of the cluster."""
-    ends = clipped_ends(bam, contig, lo, hi, p, repeat, bounds, within)
+    ends = clipped_ends(bam, contig, lo, hi, p, repeat, bounds)
     return _clusters([(x, n) for x, n, k in ends if k == "split"], p)
 
 
@@ -471,6 +465,58 @@ def uncrossed_stretches(bam, contig: str, lo: int, hi: int, p: ReadParams) -> Li
             else:
                 out.append((k, nxt - 1))
     return out
+
+
+def _beside(
+    contig_len: int, lo: int, hi: int, p: ReadParams, keep_out: Sequence[Tuple[int, int]],
+) -> Tuple[List[Tuple[int, int]], bool]:
+    """The sequence beside [lo, hi] that shows how reads cover the contig:
+    ``cross_reach`` bp on each side, up to the nearest *keep_out* interval;
+    and whether these sides are at least half that long.  A shorter side is
+    given only without a longer one, and not under a tenth of it."""
+    left = max([0, lo - p.cross_reach] + [min(e, lo) for s, e in keep_out if s < lo])
+    right = min([contig_len, hi + p.cross_reach] + [max(s, hi) for s, e in keep_out if e > hi])
+    sides = [(a, b) for a, b in ((left, lo), (hi, right)) if b - a >= p.cross_reach / 10]
+    full = [(a, b) for a, b in sides if b - a >= p.cross_reach / 2]
+    return full or sides, bool(full)
+
+
+def stretch_chance(
+    bam, contig: str, contig_len: int, s: int, e: int, lo: int, hi: int, p: ReadParams,
+    gaps: Sequence[Tuple[int, int]] = (), keep_out: Sequence[Tuple[int, int]] = (),
+) -> Optional[float]:
+    """The chance that contiguous sequence [lo, hi] holds a stretch as long
+    as [s, e] that as few reads run through any part of (at most 1).
+
+    With n reads per bp running through l bp each, n * (e - s + l) of them
+    run through some part of the stretch on average, and the stretch can
+    begin at about 1 + n * (hi - lo - (e - s)) places.  Reads end at scaffold
+    gaps (*gaps*) and at the contig's ends, so beside one only the reads that
+    fit are expected.  n and l are measured beside [lo, hi] (``_beside()``,
+    clear of *gaps* and *keep_out*); of two long sides the one that makes the
+    stretch more likely counts, of two short ones the other, as in
+    ``crossable_width()``.  None without either."""
+    seen = sum(1 for a, b in _through(bam, contig, s, e, p) if a <= e and b >= s)
+    left = max([0] + [y for x, y in gaps if y <= s]) + p.flank
+    right = min([contig_len] + [x for x, y in gaps if x >= e]) - p.flank
+    sides, full = _beside(contig_len, lo, hi, p, [*gaps, *keep_out])
+    chances = []
+    for x, y in sides:
+        spans = _through(bam, contig, x, y, p)
+        n = sum(x <= a < y for a, _ in spans) / (y - x)
+        if not n:
+            chances.append(1.0)
+            continue
+        run = sum(max(0, min(b, y) - max(a, x)) for a, b in spans) / (y - x) / n
+        mean = n * max(0.0, min(e + run, right) - max(s - run, left) - run)
+        term = total = math.exp(-mean)
+        for i in range(1, seen + 1):
+            term *= mean / i
+            total += term
+        chances.append(min(1.0, (1 + n * max(0, hi - lo - (e - s))) * total))
+    if not chances:
+        return None
+    return max(chances) if full else min(chances)
 
 
 def _folds_back(aln, right: bool, p: ReadParams) -> bool:
@@ -607,14 +653,11 @@ def crossable_width(
     width is taken: reads that stop at another wrong join make a short side
     look thin.  A side under a tenth of ``cross_reach`` is left out; None
     without either."""
-    left = max([0, lo - p.cross_reach] + [min(e, lo) for s, e in keep_out if s < lo])
-    right = min([contig_len, hi + p.cross_reach] + [max(s, hi) for s, e in keep_out if e > hi])
-    sides = [(a, b) for a, b in ((left, lo), (hi, right)) if b - a >= p.cross_reach / 10]
+    sides, full = _beside(contig_len, lo, hi, p, keep_out)
     if not sides:
         return None
-    full = [(a, b) for a, b in sides if b - a >= p.cross_reach / 2]
     widths = []
-    for a, b in full or sides:
+    for a, b in sides:
         runs = sorted(min(y, b) - max(x, a) for x, y in _through(bam, contig, a, b, p)
                       if min(y, b) > max(x, a))
         total = list(accumulate(runs, initial=0))
@@ -833,8 +876,6 @@ def read_evidence(
     bounds: Optional[Tuple[Optional[int], Optional[int]]] = None,
     edge: Optional[Tuple[int, int]] = None,
     keep_out: Sequence[Tuple[int, int]] = (),
-    within: Optional[Sequence[Tuple[int, int]]] = None,
-    arrays: Sequence[Tuple[int, int]] = (),
 ) -> Optional[ReadEvidence]:
     """Split reads in [lo, hi] (within *bounds*); reads through [span_lo, span_hi].
 
@@ -846,14 +887,13 @@ def read_evidence(
     it), ``edge_through`` counts the reads covering all of it.  Where
     ``min_spanning`` reads run through every point of the interval,
     ``window_reads`` says whether they also cross it (``crossable_width()``,
-    which stays clear of *keep_out*).  *within* and *arrays* limit the
-    clipped ends (``clipped_ends()``).  Returns None when *contig* is not in
+    which stays clear of *keep_out*).  Returns None when *contig* is not in
     the alignment file.
     """
     if contig not in bam.references:
         return None
     ev = ReadEvidence()
-    ends = clipped_ends(bam, contig, lo, hi, p, repeat, bounds, within, arrays)
+    ends = clipped_ends(bam, contig, lo, hi, p, repeat, bounds)
     clusters = _clusters([(x, n) for x, n, k in ends if k == "split"], p)
     if clusters:
         pos, group = clusters[0]

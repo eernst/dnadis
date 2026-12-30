@@ -120,10 +120,10 @@ through a repeat that another contig shares, they decide nothing (flag
 ``reads_uncrossed``), and when fewer than ``min_spanning`` do, the ``keep``
 is ``medium``.  The interval can lie beside the switch, so reads keep a join
 only when ``min_spanning`` of them also run through every point between the
-two sides' macro blocks; else the interval is widened over the points they
-do not (``widen_uncrossed()``, flag ``reads_uncrossed_flanks``), and the
-break is ``medium`` at most unless reads are split at those points or Hi-C
-contradicts the join.  Such a
+two sides' macro blocks, chance dips in read depth aside.  Else the interval
+is widened over the points they do not (``widen_uncrossed()``, flag
+``reads_uncrossed_flanks``) and the reads decide nothing: the call rests on
+the sisters and Hi-C.  Such a
 cluster with spanning reads (two or more for a cluster above
 ``min_split_share``, ``min_spanning`` for a smaller one) turns a ``break``
 into ``review`` (flag ``reads_mixed``).
@@ -303,15 +303,11 @@ class JunctionCall:
     hic: List = field(default_factory=list)       # per break: hic.evidence.PointEvidence
     agp_edit: str = ""                             # curator_join | curator_break
     hic_drop: object = None                        # hic.evidence.Drop of a hic_drop junction
-    # reads_uncrossed_flanks: the stretch between the flanks that too few
-    # reads run through, and the break interval before it was widened over it
-    # (None: not widened)
-    uncrossed: Optional[Tuple[int, int]] = None
+    # reads_uncrossed_flanks: the stretches between the flanks that too few
+    # reads run through, and the break interval before it was widened over
+    # them (None: not widened)
+    uncrossed: List[Tuple[int, int]] = field(default_factory=list)
     sister_interval: Optional[Tuple[int, int]] = None
-    # widened: where split reads count (every such stretch), and the tandem
-    # arrays there whose clipped ends do not
-    split_within: Optional[List[Tuple[int, int]]] = None
-    arrays: List[Tuple[int, int]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -662,9 +658,9 @@ def mark_telomere(jc: JunctionCall, seq: Optional[str], p: IdentifyParams) -> No
     s, e = max(0, lo - p.telomere_window), min(len(seq), hi + p.telomere_window)
     arrays = [a for a in telomere_arrays(seq[s:e], p.telomere_motif, offset=s)
               if a[2] >= p.telomere_min_bp]
-    if jc.split_within is not None:
+    if jc.sister_interval is not None:
         arrays = [a for a in arrays if any(
-            x <= (a[1] if a[3] == "+" else a[0]) <= y for x, y in jc.split_within)]
+            x <= (a[1] if a[3] == "+" else a[0]) <= y for x, y in jc.uncrossed)]
     # nearest to the break on each side
     left = max((a for a in arrays if a[3] == "+" and a[1] <= hi), key=lambda a: a[1], default=None)
     right = min((a for a in arrays if a[3] == "-" and a[0] >= lo), key=lambda a: a[0], default=None)
@@ -760,10 +756,7 @@ def apply_reads(jc: JunctionCall, evs: List[Optional[rd.ReadEvidence]], p: rd.Re
         return
     split = all(e.split_supported(p) for e in seen)
     span = max(e.spanning for e in seen)
-    # a widened interval holds points no read runs through, so the reads
-    # through the cluster itself say whether the two mix
-    through = span if jc.sister_interval is None else max([span] + [e.split_through for e in seen])
-    if (split and through >= 2) or (span >= p.min_spanning and any(e.split_mixed(p) for e in seen)):
+    if (split and span >= 2) or (span >= p.min_spanning and any(e.split_mixed(p) for e in seen)):
         # reads both leave and cross the junction (two haplotypes, or reads
         # from another copy of a repeat): the break is not confirmed, and
         # neither is the join
@@ -780,10 +773,6 @@ def apply_reads(jc: JunctionCall, evs: List[Optional[rd.ReadEvidence]], p: rd.Re
         _confirmed(jc)
         jc.flags.append("reads_split")
     elif span >= p.min_spanning:
-        if "reads_uncrossed_flanks" in jc.flags:
-            # reads run through the interval, but not through a stretch
-            # between the flanks that a scaffold gap lies in
-            return
         if any(e.uncrossed for e in seen):
             # reads run through every point of the interval, but none from
             # one side to the other: a shared repeat looks like that too
@@ -812,12 +801,12 @@ def _reads_would_keep(jc: JunctionCall, evs: List[Optional[rd.ReadEvidence]],
 
 
 def widen_uncrossed(
-    bam, jc: JunctionCall, seq: Optional[str], gaps: Sequence[Tuple[int, int]], p: rd.ReadParams,
-    params: IdentifyParams,
+    bam, jc: JunctionCall, seq: Optional[str], gaps: Sequence[Tuple[int, int]],
+    keep_out: Sequence[Tuple[int, int]], p: rd.ReadParams, params: IdentifyParams,
 ) -> bool:
-    """Whether fewer than ``min_spanning`` reads run through some point
+    """Whether fewer than ``min_spanning`` reads run through some stretch
     between the flanks of *jc* (flag ``reads_uncrossed_flanks``); its break
-    interval is then widened over those points.
+    interval is then widened over every such stretch.
 
     The sisters' chain ends place the break interval, and in sequence whose
     copies differ between sisters (a satellite array on either chromosome)
@@ -825,44 +814,38 @@ def widen_uncrossed(
     then lies beside the switch, where reads run through correct sequence.
     Reads therefore show the join only when they run through every point
     from the left side's last block to the right side's first
-    (``sis.switch_interval``), the break interval included.  The widened
-    interval is a single break, placed in the middle of the longest stretch
-    reads do not run through, or at a telomere array's outer edge in such a
-    stretch.  An interval is not widened over a scaffold gap, which reads
-    do not run through whatever the join is.
+    (``sis.switch_interval``), the break interval included.  A stretch that
+    contiguous sequence of that length would hold with a chance above
+    ``absence_max_p`` (``rd.stretch_chance()``, clear of *keep_out*, the other
+    junctions' intervals) is a dip in read depth, or lies beside a scaffold
+    gap outside the flanks, and does not count.
 
-    The widened interval also holds sequence that reads do run through, so
-    split reads count only in the stretches they do not
-    (``jc.split_within``), and not inside a tandem array there
-    (``jc.arrays``), wherever in the interval it lies.  *jc* changes only
-    after the last read of *bam*, so an error leaves it as it was."""
-    contig = jc.junction.contig
-    lo, hi = sis.switch_interval(jc.junction)
+    The widened interval is a single break, placed in the middle of the
+    longest stretch, or at a telomere array's outer edge in one.  It is not
+    widened over a scaffold gap, which reads do not run through whatever the
+    join is.  *jc* changes only after the last read of *bam*, so an error
+    leaves it as it was."""
+    j = jc.junction
+    lo, hi = sis.switch_interval(j)
     b_lo, b_hi = min(b.lo for b in jc.breaks), max(b.hi for b in jc.breaks)
     lo, hi = min(lo, b_lo), max(hi, b_hi)
-    runs = rd.uncrossed_stretches(bam, contig, lo, hi, p)
+
+    def by_chance(s: int, e: int) -> bool:
+        if any(g[0] <= e and g[1] > s for g in gaps):
+            return False
+        chance = rd.stretch_chance(bam, j.contig, j.contig_len, s, e, lo, hi, p, gaps, keep_out)
+        return chance is not None and chance > params.absence_max_p
+
+    runs = [r for r in rd.uncrossed_stretches(bam, j.contig, lo, hi, p) if not by_chance(*r)]
     if not runs:
         return False
-    a, b = max(runs, key=lambda r: r[1] - r[0])
+    jc.flags.append("reads_uncrossed_flanks")
+    jc.uncrossed = runs
     new_lo, new_hi = min(b_lo, runs[0][0]), max(b_hi, runs[-1][1])
     if any(g[0] < new_hi and g[1] > new_lo for g in gaps):
-        jc.flags.append("reads_uncrossed_flanks")
-        jc.uncrossed = (a, b)
         return True
-    # reads that end just outside the flanks leave the stretch at their edge
-    within = [(s - p.pad if s == lo else s, e + p.pad if e == hi else e) for s, e in runs]
-    arrays: List[Tuple[int, int]] = []
-    if seq is not None:
-        for pos, group in rd.split_clusters(bam, contig, new_lo, new_hi, p, within=within):
-            if len({n for _, n in group}) < p.min_split:
-                break                               # largest clusters first
-            if not any(s <= pos <= e for s, e in arrays):
-                run = rd.tandem_run(seq, pos, p)
-                if run:
-                    arrays.append(run)
-    jc.flags.append("reads_uncrossed_flanks")
-    jc.uncrossed, jc.sister_interval = (a, b), (b_lo, b_hi)
-    jc.split_within, jc.arrays = within, sorted(arrays)
+    jc.sister_interval = (b_lo, b_hi)
+    a, b = max(runs, key=lambda r: r[1] - r[0])
     jc.breaks = [Break((a + b) // 2, new_lo, new_hi, "single")]
     if jc.call == "repeat_misjoin":
         jc.call = "misjoin"
@@ -871,6 +854,30 @@ def widen_uncrossed(
     mark_tandem(jc, seq, p)
     mark_telomere(jc, seq, params)
     return True
+
+
+def use_reads(
+    bam, jc: JunctionCall, evs: List[Optional[rd.ReadEvidence]], seq: Optional[str],
+    repeats: Sequence[Tuple[int, int, int]], gaps: Sequence[Tuple[int, int]],
+    keep_out: Sequence[Tuple[int, int]], p: rd.ReadParams, params: IdentifyParams, name: str,
+) -> None:
+    """Let the reads decide *jc* (``apply_reads()``), unless they would keep
+    a join they do not run through between its flanks (``widen_uncrossed()``):
+    they then decide nothing, neither for the join nor, in an interval widened
+    over sequence they do run through, against it."""
+    if jc.hic_drop is None and _reads_would_keep(jc, evs, p):
+        try:
+            uncrossed = widen_uncrossed(bam, jc, seq, gaps, keep_out, p, params)
+        except Exception as e:  # e.g. a damaged block of the alignment
+            logger.warning(f"{name} {jc.junction.junction_id}: reads between the flanks not "
+                           f"read, so reads not used: {e}")
+            return
+        if uncrossed:
+            if jc.sister_interval is not None:
+                evs = _call_read_evidence(bam, jc, repeats, p, name, [*gaps, *keep_out]) or []
+            jc.reads = evs
+            return
+    apply_reads(jc, evs, p)
 
 
 _READ_CONFIRMED = ("reads_split", "reads_one_edge")
@@ -1082,8 +1089,9 @@ def _evidence_text(jc: JunctionCall) -> str:
                if e.split_insert or e.split_repeat else "")
             for e in seen))
     if jc.uncrossed:
-        lo, hi = jc.uncrossed
-        parts.append(f"too few reads run through {lo:,}-{hi:,} between the flanks")
+        lo, hi = max(jc.uncrossed, key=lambda r: r[1] - r[0])
+        parts.append(f"too few reads run through {lo:,}-{hi:,} between the flanks, so the reads "
+                     f"decide nothing")
         if jc.sister_interval:
             lo, hi = jc.sister_interval
             parts.append(f"break interval widened over it from {lo:,}-{hi:,}")
@@ -1543,8 +1551,7 @@ def _call_read_evidence(
             span = (jc.core[1], jc.core[2]) if segment else (b.lo, b.hi)
             edge = edge_window(b, repeats, p.flank)
             evs.append(rd.read_evidence(bam, j.contig, b.lo, b.hi, span[0], span[1],
-                                        p, b.tandem, segment, bounds, edge, keep_out,
-                                        jc.split_within, jc.arrays))
+                                        p, b.tandem, segment, bounds, edge, keep_out))
     except Exception as e:  # e.g. a contig missing from the alignment
         logger.warning(f"{name} {j.junction_id}: reads not used: {e}")
         return None
@@ -1879,33 +1886,20 @@ def identify(
             mark_telomere(jc, seqs.get((name, j.contig)), params)
             dcalls.append(jc)
         if bam is not None:
-            def evidence(jc: JunctionCall) -> Optional[List[Optional[rd.ReadEvidence]]]:
-                others = calls if jc.hic_drop is None else calls + dcalls
-                return _call_read_evidence(
-                    bam, jc, repeats.get((name, jc.junction.junction_id), []), read_params, name,
-                    gaps[name].get(jc.junction.contig, []) + _other_intervals(jc, others))
-
-            read_evs = [(jc, evidence(jc)) for jc in calls + dcalls]
             # intervals change only once every call has its evidence, which
             # keeps out of the other calls' intervals
-            keeps = [jc for jc, evs in read_evs if evs is not None and jc.hic_drop is None
-                     and _reads_would_keep(jc, evs, read_params)]
-            unread = set()
-            for jc in keeps:
-                try:
-                    widen_uncrossed(bam, jc, seqs.get((name, jc.junction.contig)),
-                                    gaps[name].get(jc.junction.contig, []), read_params, params)
-                except Exception as e:  # e.g. a damaged block of the alignment
-                    logger.warning(f"{name} {jc.junction.junction_id}: reads between the "
-                                   f"flanks not read, so reads not used: {e}")
-                    unread.add(id(jc))
-            for jc, evs in read_evs:
-                if id(jc) in unread:
-                    continue
-                if jc.sister_interval is not None:
-                    evs = evidence(jc)
+            read_evs = []
+            for jc in calls + dcalls:
+                key = (name, jc.junction.junction_id)
+                j_gaps = gaps[name].get(jc.junction.contig, [])
+                others = _other_intervals(jc, calls if jc.hic_drop is None else calls + dcalls)
+                evs = _call_read_evidence(bam, jc, repeats.get(key, []), read_params, name,
+                                          j_gaps + others)
+                read_evs.append((jc, evs, repeats.get(key, []), j_gaps, others))
+            for jc, evs, reps, j_gaps, others in read_evs:
                 if evs is not None:
-                    apply_reads(jc, evs, read_params)
+                    use_reads(bam, jc, evs, seqs.get((name, jc.junction.contig)), reps, j_gaps,
+                              others, read_params, params, name)
             hic_on = name in hic and hic[name].evidence is not None
             for jc in calls:
                 if _needs_power(jc, hic_on):
