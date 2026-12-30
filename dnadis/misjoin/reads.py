@@ -493,23 +493,36 @@ def stretch_chance(
     begin at about 1 + n * (hi - lo - (e - s)) places.  Reads end at scaffold
     gaps (*gaps*) and at the contig's ends, so beside one only the reads that
     fit are expected.  n and l are measured beside [lo, hi] (``_beside()``,
-    clear of *gaps* and *keep_out*) at any MAPQ: reads that place badly there
-    are no lack of depth, and would make every stretch look like chance.  Of
-    two long sides the one that makes the
-    stretch more likely counts, of two short ones the other, as in
+    clear of *gaps* and *keep_out*) at any MAPQ, and n is scaled by the share
+    of reads that place (MAPQ >= ``min_mapq``): the largest of the shares on
+    each side and between, outside the stretch.  Reads that place badly along
+    one side only are no lack of depth there, but where a share of them does
+    everywhere, fewer run through any stretch.  Of two long sides the one that
+    makes the stretch more likely counts, of two short ones the other, as in
     ``crossable_width()``.  None without either."""
     seen = sum(1 for a, b in _through(bam, contig, s, e, p) if a <= e and b >= s)
     left = max([0] + [y for x, y in gaps if y <= s]) + p.flank
     right = min([contig_len] + [x for x, y in gaps if x >= e]) - p.flank
     sides, full = _beside(contig_len, lo, hi, p, [*gaps, *keep_out])
+    any_mapq = replace(p, min_mapq=0)
+
+    def cover(q: ReadParams, *parts: Tuple[int, int]) -> int:
+        return sum(max(0, min(b, y) - max(a, x)) for x, y in parts
+                   for a, b in _through(bam, contig, x, y, q))
+
+    places = [[side] for side in sides]
+    if s - lo + hi - e >= p.cross_reach / 10:
+        places.append([(x, y) for x, y in ((lo, s), (e, hi)) if y > x])
+    placed = max((min(1.0, cover(p, *parts) / max(1, cover(any_mapq, *parts)))
+                  for parts in places), default=0.0)
     chances = []
     for x, y in sides:
-        spans = _through(bam, contig, x, y, replace(p, min_mapq=0))
-        n = sum(x <= a < y for a, _ in spans) / (y - x)
-        if not n:
+        starts = sum(x <= a < y for a, _ in _through(bam, contig, x, y, any_mapq))
+        if not starts:
             chances.append(1.0)
             continue
-        run = sum(max(0, min(b, y) - max(a, x)) for a, b in spans) / (y - x) / n
+        run = cover(any_mapq, (x, y)) / starts
+        n = placed * starts / (y - x)
         mean = n * max(0.0, min(e + run, right) - max(s - run, left) - run)
         term = total = math.exp(-mean)
         for i in range(1, seen + 1):

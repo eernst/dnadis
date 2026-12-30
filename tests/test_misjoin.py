@@ -1981,6 +1981,23 @@ def test_chance_dip_between_the_flanks_does_not_undo_a_keep(tmp_path):
     assert rd.stretch_chance(bam, "ctg", 600_000, s, e, 100_000, 500_000, p) < 1e-6
 
 
+def test_reads_that_place_badly_throughout_do_not_undo_a_keep(tmp_path):
+    # 20x of 15 kb reads, 40% of them at MAPQ 0 at random: fewer run through
+    # any point than their depth says
+    p, dips, counted = rd.ReadParams(), 0, 0
+    for seed in range(20):
+        rng = random.Random(seed)
+        reads = [(f"r{i}", rng.randrange(585_000), 15_000, 0 if rng.random() < 0.4 else 60)
+                 for i in range(800)]
+        bam = _write_tiled_bam(tmp_path / f"{seed}.bam", reads, 600_000)
+        chances = [rd.stretch_chance(bam, "ctg", 600_000, s, e, 200_000, 400_000, p)
+                   for s, e in rd.uncrossed_stretches(bam, "ctg", 200_000, 400_000, p)]
+        dips += bool(chances)
+        counted += any(c <= 0.05 for c in chances)
+        bam.close()
+    assert dips >= 5 and counted <= 1
+
+
 @pytest.mark.parametrize("side", [(200_000, 320_000), (0, 98_000)])
 def test_uncrossed_array_beside_a_flank_where_reads_place_badly(tmp_path, side):
     # reads place at MAPQ 0 along one flank: that is no lack of read depth
