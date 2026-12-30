@@ -818,7 +818,8 @@ def widen_uncrossed(
     contiguous sequence of that length would hold with a chance above
     ``absence_max_p`` (``rd.stretch_chance()``, clear of *keep_out*, the other
     junctions' intervals) is a dip in read depth, or lies beside a scaffold
-    gap outside the flanks, and does not count.
+    gap outside the flanks, and does not count, unless ``cross_min_cut`` or
+    more reads are split at one place in it: at a dip reads just end.
 
     The widened interval is a single break, placed in the middle of the
     longest stretch, or at a telomere array's outer edge in one.  It is not
@@ -832,6 +833,9 @@ def widen_uncrossed(
 
     def by_chance(s: int, e: int) -> bool:
         if any(g[0] <= e and g[1] > s for g in gaps):
+            return False
+        cuts = rd.split_clusters(bam, j.contig, s, e, p, bounds=(s, e))
+        if cuts and len({n for _, n in cuts[0][1]}) >= p.cross_min_cut:
             return False
         chance = rd.stretch_chance(bam, j.contig, j.contig_len, s, e, lo, hi, p, gaps, keep_out)
         return chance is not None and chance > params.absence_max_p
@@ -883,13 +887,20 @@ def use_reads(
 _READ_CONFIRMED = ("reads_split", "reads_one_edge")
 
 
+def _beside_gap(jc: JunctionCall) -> bool:
+    """Whether reads do not run through all points between the flanks and a
+    scaffold gap there kept the interval from being widened
+    (``widen_uncrossed()``): reads through that interval say nothing."""
+    return bool(jc.uncrossed) and jc.sister_interval is None
+
+
 def _needs_power(jc: JunctionCall, hic_on: bool) -> bool:
     """Read power is measured at a sisters' ``break`` that reads did not
     confirm, and, with Hi-C, at a ``misjoin`` held for ``review`` that a
     Hi-C contradiction would break (``hic.HIC_LIFTS``), so that the
     low-MAPQ hold applies to it too.  Not at a scaffold gap: reads do not
-    cross N."""
-    if "scaffold_gap" in jc.flags or any(f in jc.flags for f in _READ_CONFIRMED):
+    cross N; nor with one between the flanks (``_beside_gap()``)."""
+    if "scaffold_gap" in jc.flags or _beside_gap(jc) or any(f in jc.flags for f in _READ_CONFIRMED):
         return False
     if jc.action == "break":
         return True
@@ -918,7 +929,8 @@ def apply_read_power(jc: JunctionCall, read_evidence: bool, p: IdentifyParams) -
     reads at low MAPQ span it (``reads_span_low_mapq``, below).  A break at
     a scaffold gap on sisters alone (only with ``break_scaffold_gaps``) is
     not tested by reads, so it is ``medium`` at most, its ``scaffold_gap``
-    flag saying why.  Every other break rests on
+    flag saying why; so is one with a scaffold gap between its flanks
+    (``_beside_gap()``, flag ``reads_uncrossed_flanks``).  Every other break rests on
     sister assemblies alone, which cannot tell a misjoin from a structural
     variant private to this assembly, so it is ``medium`` at most, with a
     flag saying what the reads showed (*jc.power*, one ``ReadPower`` per
@@ -955,7 +967,7 @@ def apply_read_power(jc: JunctionCall, read_evidence: bool, p: IdentifyParams) -
     if mh.HIC_CONFIRMED in jc.flags:
         return
     cap = {"high": "medium"}
-    if "scaffold_gap" in jc.flags:
+    if "scaffold_gap" in jc.flags or _beside_gap(jc):
         jc.confidence = cap.get(jc.confidence, jc.confidence)
         return
     if not read_evidence:

@@ -1981,15 +1981,53 @@ def test_chance_dip_between_the_flanks_does_not_undo_a_keep(tmp_path):
     assert rd.stretch_chance(bam, "ctg", 600_000, s, e, 100_000, 500_000, p) < 1e-6
 
 
-def test_scaffold_gap_just_outside_the_flanks_does_not_undo_a_keep(tmp_path):
-    gap = (98_500, 98_600)
-    reads = []
-    for n, s, k, q in _tiled_reads(600_000):    # reads end at the gap
+@pytest.mark.parametrize("side", [(200_000, 320_000), (0, 98_000)])
+def test_uncrossed_array_beside_a_flank_where_reads_place_badly(tmp_path, side):
+    # reads place at MAPQ 0 along one flank: that is no lack of read depth
+    jc = _flank_call(tmp_path, _mapq_over(120_000, 135_000, 0, _mapq_over(*side, 0)))
+    assert (jc.action, jc.confidence) == ("break", "medium")
+    assert (116_001, 138_999) in jc.uncrossed and jc.sister_interval
+
+
+def test_split_reads_tell_a_wrong_join_from_a_dip_in_read_depth(tmp_path):
+    # 8x of 20 kb reads, those at 150 kb cut there; then two of them split
+    x = 150_000
+    reads = [(n, s, min(k, x - s) if s < x else k, q)
+             for n, s, k, q in _tiled_reads(600_000, step=2_500)]
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    bam = _write_tiled_bam(tmp_path / "a" / "x.bam", reads, 600_000)
+    p = rd.ReadParams()
+    (run,) = [r for r in rd.uncrossed_stretches(bam, "ctg", 100_000, 200_000, p) if r[0] <= x <= r[1]]
+    limit = idf.IdentifyParams().absence_max_p
+    assert rd.stretch_chance(bam, "ctg", 600_000, *run, 100_000, 200_000, p) > limit
+    jc = _flank_call(tmp_path / "a", reads)
+    assert (jc.action, jc.confidence) == ("keep", "high") and not jc.uncrossed
+    jc = _flank_call(tmp_path / "b", reads, clipped=[x] * p.cross_min_cut)
+    assert (jc.action, jc.confidence) == ("break", "medium") and jc.uncrossed == [run]
+
+
+def _cut_at_gap(reads, gap):
+    out = []
+    for n, s, k, q in reads:                    # reads end at the gap
         if s < gap[0]:
             k = min(k, gap[0] - s)
         elif s < gap[1]:
             s, k = gap[1], s + k - gap[1]
-        reads.append((n, s, k, q))
+        out.append((n, s, k, q))
+    return out
+
+
+def test_scaffold_gap_between_the_flanks_leaves_the_call_to_the_sisters(tmp_path):
+    gap = (129_000, 129_100)
+    jc = _flank_call(tmp_path, _cut_at_gap(_mapq_over(120_000, 140_000, 0), gap), gaps=[gap])
+    assert (jc.action, jc.confidence) == ("break", "medium") and jc.power == []
+    assert "reads_uncrossed_flanks" in jc.flags and "reads_span_low_mapq" not in jc.flags
+
+
+def test_scaffold_gap_just_outside_the_flanks_does_not_undo_a_keep(tmp_path):
+    gap = (98_500, 98_600)
+    reads = _cut_at_gap(_tiled_reads(600_000), gap)
     jc = _flank_call(tmp_path, reads, gaps=[gap])
     assert (jc.action, jc.confidence) == ("keep", "high") and not jc.uncrossed
     # reads also missing over an array beside that gap

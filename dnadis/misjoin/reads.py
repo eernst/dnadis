@@ -493,7 +493,9 @@ def stretch_chance(
     begin at about 1 + n * (hi - lo - (e - s)) places.  Reads end at scaffold
     gaps (*gaps*) and at the contig's ends, so beside one only the reads that
     fit are expected.  n and l are measured beside [lo, hi] (``_beside()``,
-    clear of *gaps* and *keep_out*); of two long sides the one that makes the
+    clear of *gaps* and *keep_out*) at any MAPQ: reads that place badly there
+    are no lack of depth, and would make every stretch look like chance.  Of
+    two long sides the one that makes the
     stretch more likely counts, of two short ones the other, as in
     ``crossable_width()``.  None without either."""
     seen = sum(1 for a, b in _through(bam, contig, s, e, p) if a <= e and b >= s)
@@ -502,7 +504,7 @@ def stretch_chance(
     sides, full = _beside(contig_len, lo, hi, p, [*gaps, *keep_out])
     chances = []
     for x, y in sides:
-        spans = _through(bam, contig, x, y, p)
+        spans = _through(bam, contig, x, y, replace(p, min_mapq=0))
         n = sum(x <= a < y for a, _ in spans) / (y - x)
         if not n:
             chances.append(1.0)
