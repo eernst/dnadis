@@ -445,6 +445,28 @@ def tiled_reads(bam, contig: str, lo: int, hi: int, p: ReadParams) -> int:
     return _fewest(_through(bam, contig, lo, hi, p), lo, hi)
 
 
+def uncrossed_stretches(bam, contig: str, lo: int, hi: int, p: ReadParams) -> List[Tuple[int, int]]:
+    """Stretches (closed) of [lo, hi] at whose points fewer than
+    ``min_spanning`` reads run through (as ``tiled_reads()`` counts them)."""
+    events: Counter = Counter({lo: 0})
+    for a, b in _through(bam, contig, lo, hi, p):
+        a, b = max(a, lo), min(b, hi)
+        if a <= b:
+            events[a] += 1
+            events[b + 1] -= 1
+    out: List[Tuple[int, int]] = []
+    keys = sorted(k for k in events if k <= hi)
+    depth = 0
+    for k, nxt in zip(keys, keys[1:] + [hi + 1]):
+        depth += events[k]
+        if depth < p.min_spanning:
+            if out and out[-1][1] == k - 1:
+                out[-1] = (out[-1][0], nxt - 1)
+            else:
+                out.append((k, nxt - 1))
+    return out
+
+
 def _folds_back(aln, right: bool, p: ReadParams) -> bool:
     """Whether the read turns back at the alignment's *right* (else left) end
     on the reference: the next piece of the read aligns to the other strand

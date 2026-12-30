@@ -1811,6 +1811,98 @@ def test_uncrossed_repeat_beside_a_second_wrong_join(tmp_path):
     assert ev.spanning >= p.min_spanning and ev.uncrossed
 
 
+def _flank_junction(left_end=100_000, right_start=200_000, length=600_000):
+    (j,) = find_junctions({"ctg": [
+        blk("ctg", "chr10A", "+", 0, left_end, 2_000_000, 2_000_000 + left_end, length=length),
+        blk("ctg", "chr15A", "+", right_start, length, 8_000_000,
+            8_000_000 + length - right_start, length=length)]})
+    return j
+
+
+def _between_flanks(tmp_path, skip, breaks, call="misjoin", gaps=()):
+    """A sister-contradicted junction (flanks at 100 and 200 kb) with reads of
+    20 kb every 1 kb, those over *skip* at MAPQ 0, after the read rules."""
+    length = 600_000
+    reads = _tiled_reads(length)
+    if skip:
+        reads = [(n, s, k, 0 if s < skip[1] and s + k > skip[0] else q) for n, s, k, q in reads]
+    bam = _write_tiled_bam(tmp_path / "r.bam", reads, length)
+    p = rd.ReadParams()
+    jc = idf.decide("asm", _flank_junction(), _units(["contradicts"] * 4), idf.IdentifyParams(), [])
+    jc.breaks, jc.call = breaks, call
+    jc.core = ("shared", breaks[0].pos, breaks[1].pos) if len(breaks) == 2 else None
+    evs = idf._call_read_evidence(bam, jc, [], p, "asm")
+    keeps = idf._reads_would_keep(jc, evs, p)
+    if keeps and idf.widen_uncrossed(bam, jc, None, gaps, p) and jc.sister_interval:
+        evs = idf._call_read_evidence(bam, jc, [], p, "asm")
+    idf.apply_reads(jc, evs, p)
+    return jc, bam, keeps
+
+
+def test_uncrossed_stretches(tmp_path):
+    length = 300_000
+    bam = _write_tiled_bam(tmp_path / "r.bam", _tiled_reads(length, skip=(120_000, 130_000)), length)
+    p = rd.ReadParams()
+    ((a, b),) = rd.uncrossed_stretches(bam, "ctg", 50_000, 250_000, p)
+    # fewer than three reads run through with 2 kb on each side
+    assert 114_000 <= a <= 118_000 and 132_000 <= b <= 136_000
+    assert rd.tiled_reads(bam, "ctg", 50_000, a - 1, p) >= p.min_spanning
+    assert rd.tiled_reads(bam, "ctg", b + 1, 250_000, p) >= p.min_spanning
+    assert rd.uncrossed_stretches(bam, "ctg", 150_000, 250_000, p) == []
+    # no reads at all: the whole stretch
+    assert rd.uncrossed_stretches(bam, "ctg", 122_000, 128_000, p) == [(122_000, 128_000)]
+
+
+def test_reads_beside_an_array_do_not_keep_the_join(tmp_path):
+    """Sister chains put the break beside a repeat array between the flanks:
+    reads run through the interval, but none is placed across the array."""
+    array = (120_000, 140_000)
+    jc, bam, keeps = _between_flanks(tmp_path, array, [idf.Break(170_500, 170_000, 171_000, "single")])
+    assert keeps                                    # judged on the interval alone
+    assert (jc.call, jc.action) == ("misjoin", "break")
+    assert "reads_uncrossed_flanks" in jc.flags and "reads_span" not in jc.flags
+    (b,) = jc.breaks
+    assert array[0] < b.pos < array[1]              # the break is in the array
+    assert b.lo < array[0] and b.hi == 171_000      # and its interval holds both
+    assert jc.sister_interval == (170_000, 171_000)
+    ev = idf.call_rows(jc)[0]["evidence"]
+    assert "break interval widened over it from 170,000-171,000" in ev
+    # the reads are there, at MAPQ 0: no evidence that the join is absent
+    jc.power = idf.break_power(bam, jc, None, [], [], idf.IdentifyParams(), "asm")
+    idf.apply_read_power(jc, True, idf.IdentifyParams())
+    assert (jc.action, jc.confidence) == ("break", "medium") and "reads_absent" not in jc.flags
+
+
+def test_reads_through_every_point_between_the_flanks_keep_the_join(tmp_path):
+    for skip in (None, (300_000, 320_000)):         # an array outside the flanks
+        jc, _, _ = _between_flanks(tmp_path, skip, [idf.Break(170_500, 170_000, 171_000, "single")])
+        assert (jc.action, jc.confidence) == ("keep", "high") and "reads_span" in jc.flags
+        assert jc.uncrossed is None and [(b.lo, b.hi) for b in jc.breaks] == [(170_000, 171_000)]
+
+
+def test_repeat_segment_beside_an_array_becomes_one_break(tmp_path):
+    edges = [idf.Break(170_000, 170_000, 170_000, "shared_left_edge"),
+             idf.Break(173_000, 173_000, 173_000, "shared_right_edge")]
+    jc, _, keeps = _between_flanks(tmp_path, (120_000, 140_000), edges, "repeat_misjoin")
+    assert keeps and (jc.call, jc.action) == ("misjoin", "break")
+    assert [b.kind for b in jc.breaks] == ["single"] and jc.breaks[0].hi == 173_000
+
+
+def test_interval_is_not_widened_over_a_scaffold_gap(tmp_path):
+    jc, _, keeps = _between_flanks(tmp_path, (120_000, 140_000),
+                                   [idf.Break(170_500, 170_000, 171_000, "single")],
+                                   gaps=[(129_000, 129_100)])
+    assert keeps and jc.action == "break" and jc.sister_interval is None
+    assert "reads_uncrossed_flanks" in jc.flags and "reads_span" not in jc.flags
+    assert [(b.pos, b.lo, b.hi) for b in jc.breaks] == [(170_500, 170_000, 171_000)]
+
+
+def test_join_the_sisters_carry_is_not_tested_between_the_flanks(tmp_path):
+    jc = idf.decide("asm", _flank_junction(), _units(["carries"] * 2), idf.IdentifyParams(), [])
+    ev = rd.ReadEvidence(spanning=9)
+    assert not idf._reads_would_keep(jc, [ev] * len(jc.breaks), rd.ReadParams())
+
+
 def test_window_reads_and_crossable_width(tmp_path):
     p = rd.ReadParams()
     # contiguous: 20 kb reads every 1 kb run through 16 kb each, so 16 - w/1000 cross w
