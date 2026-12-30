@@ -496,9 +496,10 @@ def stretch_chance(
     clear of *gaps* and *keep_out*) at any MAPQ, and n is scaled by the share
     of reads that place (MAPQ >= ``min_mapq``) in [lo, hi] outside the
     stretch: where many place badly, in repeats, fewer run through any point.
-    That share counts as at least half of the better side's, so that an array
-    filling most of [lo, hi] does not pass for chance; the side's share alone
-    is used when under a tenth of ``cross_reach`` is left outside the stretch.
+    Where that is under a tenth of ``cross_reach``, [lo, hi] is widened on
+    both sides until it is not.  The share counts as at least half of the
+    better side's, so that an array filling most of [lo, hi] does not pass
+    for chance.
     Of two long sides the one that makes the stretch more likely counts, of
     two short ones the other, as in ``crossable_width()``.  None without
     either."""
@@ -516,8 +517,9 @@ def stretch_chance(
         return min(1.0, cover(p, *parts) / max(1, cover(any_mapq, *parts)))
 
     placed = max((share(side) for side in sides), default=0.0)
-    if s - lo + hi - e >= p.cross_reach / 10:
-        placed = max(share(*((x, y) for x, y in ((lo, s), (e, hi)) if y > x)), placed / 2)
+    short = max(0, p.cross_reach // 10 - (s - lo + hi - e))
+    around = (max(0, lo - (short + 1) // 2), s), (e, min(contig_len, hi + (short + 1) // 2))
+    placed = max(share(*((x, y) for x, y in around if y > x)), placed / 2)
     chances = []
     for x, y in sides:
         starts = sum(x <= a < y for a, _ in _through(bam, contig, x, y, any_mapq))

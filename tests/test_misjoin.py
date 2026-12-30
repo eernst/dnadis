@@ -2002,6 +2002,30 @@ def test_reads_that_place_badly_between_the_flanks_do_not_undo_a_keep(tmp_path, 
     assert dips >= 5 and counted <= 1
 
 
+def test_reads_that_place_badly_between_near_flanks_do_not_undo_a_keep(tmp_path):
+    # 12.5x of 15 kb reads, half of those over a 10 kb hull at MAPQ 0 at
+    # random: too little of it is left outside a dip to show how reads place
+    p, lo, hi, dips, counted = rd.ReadParams(), 295_000, 305_000, 0, 0
+    for seed in range(40):
+        rng = random.Random(seed)
+        starts = [rng.randrange(585_000) for _ in range(500)]
+        reads = [(f"r{i}", x, 15_000,
+                  0 if rng.random() < (0.5 if lo - 5_000 < x + 7_500 < hi + 5_000 else 0.05) else 60)
+                 for i, x in enumerate(starts)]
+        bam = _write_tiled_bam(tmp_path / f"{seed}.bam", reads, 600_000)
+        chances = [rd.stretch_chance(bam, "ctg", 600_000, s, e, lo, hi, p)
+                   for s, e in rd.uncrossed_stretches(bam, "ctg", lo, hi, p)]
+        dips += bool(chances)
+        counted += any(c <= 0.05 for c in chances)
+        bam.close()
+    assert dips >= 10 and counted <= 1
+    # an array filling the hull, no read placed over it, is not chance
+    reads = _mapq_over(296_000, 304_000, 0)
+    bam = _write_tiled_bam(tmp_path / "array.bam", reads, 600_000)
+    (run,) = rd.uncrossed_stretches(bam, "ctg", lo, hi, p)
+    assert rd.stretch_chance(bam, "ctg", 600_000, *run, lo, hi, p) < 0.01
+
+
 @pytest.mark.parametrize("side", [(200_000, 320_000), (0, 98_000)])
 def test_uncrossed_array_beside_a_flank_where_reads_place_badly(tmp_path, side):
     # reads place at MAPQ 0 along one flank: that is no lack of read depth
