@@ -123,9 +123,8 @@ only when ``min_spanning`` of them also run through every point between the
 two sides' macro blocks, chance dips in read depth aside.  Else the interval
 is widened over the points they do not (``widen_uncrossed()``, flag
 ``reads_uncrossed_flanks``) and the reads decide nothing: the call rests on
-the sisters and Hi-C.  When all those points lie at one scaffold gap, the
-break moves to the gap; when only some do, or reads are split elsewhere
-between the blocks, the call is held for review.
+the sisters and Hi-C.  With a scaffold gap in that interval the call is held
+for review instead.
 Such a cluster with spanning reads (two or more for a cluster above
 ``min_split_share``, ``min_spanning`` for a smaller one) turns a ``break``
 into ``review`` (flag ``reads_mixed``).
@@ -307,14 +306,14 @@ class JunctionCall:
     hic_drop: object = None                        # hic.evidence.Drop of a hic_drop junction
     # reads_uncrossed_flanks: the stretches between the flanks that too few
     # reads run through, and the break interval before it was widened over
-    # them or moved to a scaffold gap (None: neither)
+    # them (None: not widened)
     uncrossed: List[Tuple[int, int]] = field(default_factory=list)
     sister_interval: Optional[Tuple[int, int]] = None
 
     @property
     def beside_gap(self) -> bool:
-        """Whether the wrong join can be at a scaffold gap between the flanks
-        or elsewhere between them (``widen_uncrossed()``): the breaks are
+        """Whether reads do not run through everything between the flanks and
+        a scaffold gap lies there (``widen_uncrossed()``): the breaks are
         still the sisters', which reads run through, and are not cut."""
         return bool(self.uncrossed) and self.sister_interval is None
 
@@ -560,7 +559,10 @@ def decide(
     if sis.nested(j):
         _mark_nested(jc)
     if core and core[0] == "scaffold_gap":
-        _mark_scaffold_gap(jc, p)
+        jc.flags.append("scaffold_gap")
+        if jc.action == "break" and not p.break_scaffold_gaps:
+            # a join the scaffolder made: left to it unless asked for
+            jc.action, jc.confidence = "review", "low"
     if _side_density(j.left) < p.min_side_density and _side_density(j.right) < p.min_side_density:
         # neither side is a chromosome segment: scattered repeat hits (knobs,
         # satellite or transposon-rich regions) that the reference places on
@@ -576,15 +578,6 @@ def decide(
         if action == "break" and "scaffold_gap" not in jc.flags:
             jc.action, jc.confidence = "review", "low"
     return jc
-
-
-def _mark_scaffold_gap(jc: JunctionCall, p: IdentifyParams) -> None:
-    """The break is at a scaffold gap, a join the scaffolder made: left to it
-    unless ``break_scaffold_gaps`` asks for it (or Hi-C contradicts it too,
-    ``hic.apply_hic()``)."""
-    jc.flags.append("scaffold_gap")
-    if jc.action == "break" and not p.break_scaffold_gaps:
-        jc.action, jc.confidence = "review", "low"
 
 
 def _mark_nested(jc: JunctionCall) -> None:
@@ -839,17 +832,10 @@ def widen_uncrossed(
     The widened interval is a single break, placed in the middle of the
     longest stretch, or at a telomere array's outer edge in one.
 
-    Reads do not run through a scaffold gap whatever the join is.  When they
-    run through everything between the flanks but one, a wrong join can only
-    be there: the break moves to the gap (``scaffold_gap``, with the rules
-    of such breaks).  The stretch at a gap reaches ``flank`` past it,
-    where reads that end there stop counting, and may reach
-    ``repeat_edge_tol`` further, as in ``place_breaks()``.  With a gap and
-    any other such stretch, or ``cross_min_cut`` or more reads split at one
-    place away from the gaps (at a join through a repeat that another contig
-    shares, reads run through every point, those of each side to the far edge
-    of the repeat), nothing says which of them holds the join: the break
-    stays where it was and is held for review (``JunctionCall.beside_gap``).
+    With a scaffold gap in the widened interval the break stays where it was
+    and is held for review (``JunctionCall.beside_gap``), Hi-C contradiction
+    or not: reads can stop at a gap whatever the join is, so they do not
+    tell whether a wrong join is there or elsewhere between the flanks.
 
     *jc* changes only after the last read of *bam*, so an error leaves it as
     it was."""
@@ -871,30 +857,15 @@ def widen_uncrossed(
     if not runs:
         return False
     new_lo, new_hi = min(b_lo, runs[0][0]), max(b_hi, runs[-1][1])
-    between = [g for g in gaps if g[0] < new_hi and g[1] > new_lo]
-    reach = p.flank + params.repeat_edge_tol
-    at = [g for g in between if g[0] - reach <= runs[0][0] and runs[-1][1] <= g[1] + reach]
-    if at and any(
-            len({n for _, n in ends}) >= p.cross_min_cut
-            and not any(g[0] - reach <= x <= g[1] + reach for g in gaps)
-            for x, ends in rd.split_clusters(bam, j.contig, lo, hi, p)):
-        at = []
     jc.flags.append("reads_uncrossed_flanks")
     jc.uncrossed = runs
-    if between and not at:
+    if any(g[0] < new_hi and g[1] > new_lo for g in gaps):
         if jc.action == "break":
             jc.action, jc.confidence = "review", "low"
         return True
     jc.sister_interval = (b_lo, b_hi)
-    if at:
-        mid = (b_lo + b_hi) // 2
-        g = min(at, key=lambda g: (abs((g[0] + g[1]) // 2 - mid), g[0]))
-        jc.breaks = [Break(g[0], g[0], g[1], "scaffold_gap")]
-        jc.core, jc.core_copies = ("scaffold_gap", g[0], g[1]), None
-        _mark_scaffold_gap(jc, params)
-    else:
-        a, b = max(runs, key=lambda r: r[1] - r[0])
-        jc.breaks = [Break((a + b) // 2, new_lo, new_hi, "single")]
+    a, b = max(runs, key=lambda r: r[1] - r[0])
+    jc.breaks = [Break((a + b) // 2, new_lo, new_hi, "single")]
     if jc.call == "repeat_misjoin":
         jc.call = "misjoin"
     jc.flags = [f for f in jc.flags if f not in ("tandem_repeat", "interstitial_telomere")]
@@ -936,7 +907,7 @@ def _needs_power(jc: JunctionCall, hic_on: bool) -> bool:
     confirm, and, with Hi-C, at a ``misjoin`` held for ``review`` that a
     Hi-C contradiction would break (``hic.HIC_LIFTS``), so that the
     low-MAPQ hold applies to it too.  Not at a scaffold gap: reads do not
-    cross N; nor at a break whose place a gap leaves open
+    cross N; nor at a call held for a gap between the flanks
     (``JunctionCall.beside_gap``), which Hi-C does not lift."""
     if "scaffold_gap" in jc.flags or jc.beside_gap or any(f in jc.flags for f in _READ_CONFIRMED):
         return False
@@ -1142,12 +1113,11 @@ def _evidence_text(jc: JunctionCall) -> str:
         parts.append(f"too few reads run through {lo:,}-{hi:,} between the flanks, so the reads "
                      f"decide nothing")
         if jc.beside_gap:
-            parts.append("a scaffold gap there is not the only place a wrong join can be")
+            parts.append("held for review: a wrong join can be at a scaffold gap between the "
+                         "flanks or elsewhere there")
         else:
             lo, hi = jc.sister_interval
-            parts.append((f"break moved to the scaffold gap in it from {lo:,}-{hi:,}"
-                          if "scaffold_gap" in jc.flags else
-                          f"break interval widened over it from {lo:,}-{hi:,}"))
+            parts.append(f"break interval widened over it from {lo:,}-{hi:,}")
     if jc.kept_edge:
         pos, n = jc.kept_edge
         parts.append(f"other edge of the segment ({pos:,}) not broken: {n} reads run through it")
