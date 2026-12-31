@@ -1894,7 +1894,7 @@ def test_interval_is_not_widened_over_a_scaffold_gap(tmp_path):
     assert keeps and (jc.action, jc.confidence) == ("review", "low") and jc.beside_gap
     assert "reads_uncrossed_flanks" in jc.flags and "reads_span" not in jc.flags
     assert "scaffold_gap" not in jc.flags
-    assert "where a wrong join lies is not known" in idf.call_rows(jc)[0]["evidence"]
+    assert "not the only place a wrong join can be" in idf.call_rows(jc)[0]["evidence"]
     assert [(b.pos, b.lo, b.hi) for b in jc.breaks] == [(170_500, 170_000, 171_000)]
 
 
@@ -2111,6 +2111,44 @@ def test_break_is_held_where_a_scaffold_gap_is_not_the_only_place(tmp_path, hic,
                          break_scaffold_gaps=not hic)
         assert (jc.call, jc.action, jc.confidence) == ("misjoin", "review", "low"), name
         assert jc.beside_gap and jc.power == [] and "scaffold_gap" not in jc.flags, name
+
+
+def _through_shared_repeat(reads, rep):
+    """*reads* at a wrong join through the repeat *rep*, which another contig
+    shares: those of each side run to its far edge."""
+    out = []
+    for n, s, k, q in reads:
+        if s < rep[0] and s + k > rep[1]:
+            out += [(n + "l", s, rep[1] - s, q), (n + "r", rep[0], s + k - rep[0], q)]
+        else:
+            out.append((n, s, k, q))
+    return out
+
+
+@pytest.mark.parametrize("n_split, held", [(1, False), (2, True), (6, True)])
+@pytest.mark.parametrize("hic", [False, True])
+def test_break_does_not_move_to_a_gap_when_reads_split_elsewhere(tmp_path, n_split, held, hic):
+    gap, rep = (129_000, 129_100), (150_000, 164_000)
+    reads = _cut_at_gap(_through_shared_repeat(_tiled_reads(600_000), rep), gap)
+    jc = _flank_call(tmp_path, reads, clipped=[rep[1]] * n_split, gaps=[gap], hic=hic,
+                     break_scaffold_gaps=not hic)
+    # reads run through the repeat: only the gap is uncrossed
+    assert len(jc.uncrossed) == 1 and jc.uncrossed[0][0] < gap[0] < jc.uncrossed[0][1]
+    if held:
+        assert (jc.action, jc.confidence) == ("review", "low") and jc.beside_gap
+        assert [b.kind for b in jc.breaks] == ["single"] and "scaffold_gap" not in jc.flags
+    else:
+        assert jc.action == "break" and [b.kind for b in jc.breaks] == ["scaffold_gap"]
+
+
+@pytest.mark.parametrize("at", [129_000, 98_500])
+def test_reads_split_at_a_gap_do_not_hold_the_break(tmp_path, at):
+    # reads end at the gap the break moves to, and at one just outside the flanks
+    gaps = [(98_500, 98_600), (129_000, 129_100)]
+    jc = _flank_call(tmp_path, _cut_at_gap(_tiled_reads(600_000), gaps[1]), clipped=[at] * 6,
+                     gaps=gaps, hic=True)
+    assert (jc.action, jc.confidence) == ("break", "high")
+    assert [(b.pos, b.kind) for b in jc.breaks] == [(129_000, "scaffold_gap")]
 
 
 def test_scaffold_gap_just_outside_the_flanks_does_not_undo_a_keep(tmp_path):

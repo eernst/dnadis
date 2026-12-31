@@ -124,7 +124,8 @@ two sides' macro blocks, chance dips in read depth aside.  Else the interval
 is widened over the points they do not (``widen_uncrossed()``, flag
 ``reads_uncrossed_flanks``) and the reads decide nothing: the call rests on
 the sisters and Hi-C.  When all those points lie at one scaffold gap, the
-break moves to the gap; when only some do, the call is held for review.
+break moves to the gap; when only some do, or reads are split elsewhere
+between the blocks, the call is held for review.
 Such a cluster with spanning reads (two or more for a cluster above
 ``min_split_share``, ``min_spanning`` for a smaller one) turns a ``break``
 into ``review`` (flag ``reads_mixed``).
@@ -844,9 +845,11 @@ def widen_uncrossed(
     of such breaks).  The stretch at a gap reaches ``flank`` past it,
     where reads that end there stop counting, and may reach
     ``repeat_edge_tol`` further, as in ``place_breaks()``.  With a gap and
-    any other such stretch, nothing says which of them holds the join: the
-    break stays where it was and is held for review
-    (``JunctionCall.beside_gap``).
+    any other such stretch, or ``cross_min_cut`` or more reads split at one
+    place away from the gaps (at a join through a repeat that another contig
+    shares, reads run through every point, those of each side to the far edge
+    of the repeat), nothing says which of them holds the join: the break
+    stays where it was and is held for review (``JunctionCall.beside_gap``).
 
     *jc* changes only after the last read of *bam*, so an error leaves it as
     it was."""
@@ -867,12 +870,17 @@ def widen_uncrossed(
     runs = [r for r in rd.uncrossed_stretches(bam, j.contig, lo, hi, p) if not by_chance(*r)]
     if not runs:
         return False
-    jc.flags.append("reads_uncrossed_flanks")
-    jc.uncrossed = runs
     new_lo, new_hi = min(b_lo, runs[0][0]), max(b_hi, runs[-1][1])
     between = [g for g in gaps if g[0] < new_hi and g[1] > new_lo]
     reach = p.flank + params.repeat_edge_tol
     at = [g for g in between if g[0] - reach <= runs[0][0] and runs[-1][1] <= g[1] + reach]
+    if at and any(
+            len({n for _, n in ends}) >= p.cross_min_cut
+            and not any(g[0] - reach <= x <= g[1] + reach for g in gaps)
+            for x, ends in rd.split_clusters(bam, j.contig, lo, hi, p)):
+        at = []
+    jc.flags.append("reads_uncrossed_flanks")
+    jc.uncrossed = runs
     if between and not at:
         if jc.action == "break":
             jc.action, jc.confidence = "review", "low"
@@ -1134,7 +1142,7 @@ def _evidence_text(jc: JunctionCall) -> str:
         parts.append(f"too few reads run through {lo:,}-{hi:,} between the flanks, so the reads "
                      f"decide nothing")
         if jc.beside_gap:
-            parts.append("scaffold gap there too, so where a wrong join lies is not known")
+            parts.append("a scaffold gap there is not the only place a wrong join can be")
         else:
             lo, hi = jc.sister_interval
             parts.append((f"break moved to the scaffold gap in it from {lo:,}-{hi:,}"
