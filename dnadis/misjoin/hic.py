@@ -225,6 +225,9 @@ def apply_hic(jc, keep_scaffold_gaps: bool = False) -> None:
       lineage structural variant), ``keep`` when reads span it;
     * a ``sister_supported`` (or read-kept) join that Hi-C contradicts goes
       to ``review``;
+    * a call whose break has no place (``JunctionCall.beside_gap``: a wrong
+      join at a scaffold gap between the flanks or elsewhere between them)
+      stays in ``review``;
     * other calls are only flagged; an uninformative Hi-C changes nothing.
     """
     v = junction_verdict(jc.hic)
@@ -245,7 +248,7 @@ def apply_hic(jc, keep_scaffold_gaps: bool = False) -> None:
         at_gap = "scaffold_gap" in jc.flags
         if jc.action == "break":
             jc.confidence = "high"
-        elif jc.action == "review" and not reads_joined and (
+        elif jc.action == "review" and not reads_joined and not jc.beside_gap and (
                 (at_gap and not keep_scaffold_gaps)
                 or (not at_gap and any(f in jc.flags for f in HIC_LIFTS))):
             jc.action, jc.confidence = "break", "high"

@@ -1890,16 +1890,22 @@ def test_interval_is_not_widened_over_a_scaffold_gap(tmp_path):
     jc, _, keeps = _between_flanks(tmp_path, (120_000, 140_000),
                                    [idf.Break(170_500, 170_000, 171_000, "single")],
                                    gaps=[(129_000, 129_100)])
-    assert keeps and jc.action == "break" and jc.sister_interval is None
+    # the wrong join can be at the gap or in the array around it
+    assert keeps and (jc.action, jc.confidence) == ("review", "low") and jc.beside_gap
     assert "reads_uncrossed_flanks" in jc.flags and "reads_span" not in jc.flags
+    assert "scaffold_gap" not in jc.flags
+    assert "where a wrong join lies is not known" in idf.call_rows(jc)[0]["evidence"]
     assert [(b.pos, b.lo, b.hi) for b in jc.breaks] == [(170_500, 170_000, 171_000)]
 
 
-def _flank_call(tmp_path, reads, clipped=(), seq=None, gaps=()):
+def _flank_call(tmp_path, reads, clipped=(), seq=None, gaps=(), hic=False, flags=(), **settings):
     """The final call of a sister-contradicted junction (flanks at 100 and
     200 kb, sister interval 178.0-178.5 kb) that reads would keep on that
     interval: *reads* as ``_tiled_reads()`` gives them, and 20 kb reads
-    clipped at each position of *clipped* that go on elsewhere."""
+    clipped at each position of *clipped* that go on elsewhere.  *hic*: Hi-C
+    contradicts the join; *settings*: ``IdentifyParams`` fields; a call with
+    *flags* is held for review by them."""
+    from dnadis.misjoin import hic as mh
     pysam = pytest.importorskip("pysam")
     length = 600_000
     header = {"HD": {"VN": "1.6", "SO": "coordinate"},
@@ -1919,14 +1925,20 @@ def _flank_call(tmp_path, reads, clipped=(), seq=None, gaps=()):
             out.write(a)
     pysam.index(str(path))
     bam = rd.open_alignments(path)
-    params, p = idf.IdentifyParams(), rd.ReadParams()
+    params, p = idf.IdentifyParams(**settings), rd.ReadParams()
     jc = idf.decide("asm", _flank_junction(), _units(["contradicts"] * 4), params, [])
+    if flags:
+        jc.flags, jc.action, jc.confidence = list(flags), "review", "low"
     jc.breaks, jc.core = [idf.Break(178_250, 178_000, 178_500, "single")], None
     evs = idf._call_read_evidence(bam, jc, [], p, "asm", gaps)
     assert idf._reads_would_keep(jc, evs, p)
     idf.use_reads(bam, jc, evs, seq, [], gaps, [], p, params, "asm")
-    if idf._needs_power(jc, False):
+    if idf._needs_power(jc, hic):
         jc.power = idf.break_power(bam, jc, seq, gaps, [], params, "asm")
+    idf.mark_low_mapq_span(jc, params)
+    if hic:
+        _contradicting_hic(jc)
+        mh.apply_hic(jc, params.keep_scaffold_gaps)
     idf.apply_read_power(jc, True, params)
     return jc
 
@@ -2063,11 +2075,42 @@ def _cut_at_gap(reads, gap):
     return out
 
 
-def test_scaffold_gap_between_the_flanks_leaves_the_call_to_the_sisters(tmp_path):
+@pytest.mark.parametrize("hic, settings, action, confidence", [
+    (False, {}, "review", "low"),                       # a join the scaffolder made
+    (False, {"break_scaffold_gaps": True}, "break", "medium"),
+    (True, {}, "break", "high"),
+    (True, {"keep_scaffold_gaps": True}, "review", "low"),
+])
+def test_break_moves_to_the_one_place_reads_do_not_run_through(
+        tmp_path, hic, settings, action, confidence):
     gap = (129_000, 129_100)
-    jc = _flank_call(tmp_path, _cut_at_gap(_mapq_over(120_000, 140_000, 0), gap), gaps=[gap])
-    assert (jc.action, jc.confidence) == ("break", "medium") and jc.power == []
-    assert "reads_uncrossed_flanks" in jc.flags and "reads_span_low_mapq" not in jc.flags
+    jc = _flank_call(tmp_path, _cut_at_gap(_tiled_reads(600_000), gap), gaps=[gap], hic=hic,
+                     **settings)
+    assert (jc.call, jc.action, jc.confidence) == ("misjoin", action, confidence)
+    assert [(b.pos, b.lo, b.hi, b.kind) for b in jc.breaks] == [(*gap[:1], *gap, "scaffold_gap")]
+    assert {"scaffold_gap", "reads_uncrossed_flanks"} <= set(jc.flags) and jc.power == []
+    assert "reads_span" not in jc.flags
+    ev = idf.call_rows(jc)[0]["evidence"]
+    assert "break moved to the scaffold gap in it from 178,000-178,500" in ev
+    assert "100 bp scaffold gap" in ev
+
+
+@pytest.mark.parametrize("hic", [False, True])
+@pytest.mark.parametrize("flags", [(), ("nested_runs",)])
+def test_break_is_held_where_a_scaffold_gap_is_not_the_only_place(tmp_path, hic, flags):
+    gap, gap2 = (129_000, 129_100), (160_000, 160_100)
+    cut = _cut_at_gap(_tiled_reads(600_000), gap)
+    cases = {
+        "gap in an array": (_cut_at_gap(_mapq_over(120_000, 140_000, 0), gap), [gap]),
+        "gap and an array": (_mapq_over(150_000, 165_000, 0, cut), [gap]),
+        "two gaps": (_cut_at_gap(cut, gap2), [gap, gap2]),
+    }
+    for name, (reads, gaps) in cases.items():
+        (tmp_path / name).mkdir()
+        jc = _flank_call(tmp_path / name, reads, gaps=gaps, hic=hic, flags=flags,
+                         break_scaffold_gaps=not hic)
+        assert (jc.call, jc.action, jc.confidence) == ("misjoin", "review", "low"), name
+        assert jc.beside_gap and jc.power == [] and "scaffold_gap" not in jc.flags, name
 
 
 def test_scaffold_gap_just_outside_the_flanks_does_not_undo_a_keep(tmp_path):
