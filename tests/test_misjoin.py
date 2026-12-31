@@ -1811,6 +1811,354 @@ def test_uncrossed_repeat_beside_a_second_wrong_join(tmp_path):
     assert ev.spanning >= p.min_spanning and ev.uncrossed
 
 
+def _flank_junction(left_end=100_000, right_start=200_000, length=600_000):
+    (j,) = find_junctions({"ctg": [
+        blk("ctg", "chr10A", "+", 0, left_end, 2_000_000, 2_000_000 + left_end, length=length),
+        blk("ctg", "chr15A", "+", right_start, length, 8_000_000,
+            8_000_000 + length - right_start, length=length)]})
+    return j
+
+
+def _between_flanks(tmp_path, skip, breaks, call="misjoin", gaps=()):
+    """A sister-contradicted junction (flanks at 100 and 200 kb) with reads of
+    20 kb every 1 kb, those over *skip* at MAPQ 0, after the read rules."""
+    length = 600_000
+    reads = _tiled_reads(length)
+    if skip:
+        reads = [(n, s, k, 0 if s < skip[1] and s + k > skip[0] else q) for n, s, k, q in reads]
+    bam = _write_tiled_bam(tmp_path / "r.bam", reads, length)
+    p = rd.ReadParams()
+    jc = idf.decide("asm", _flank_junction(), _units(["contradicts"] * 4), idf.IdentifyParams(), [])
+    jc.breaks, jc.call = breaks, call
+    jc.core = ("shared", breaks[0].pos, breaks[1].pos) if len(breaks) == 2 else None
+    evs = idf._call_read_evidence(bam, jc, [], p, "asm")
+    keeps = idf._reads_would_keep(jc, evs, p)
+    idf.use_reads(bam, jc, evs, None, [], gaps, [], p, idf.IdentifyParams(), "asm")
+    return jc, bam, keeps
+
+
+def test_uncrossed_stretches(tmp_path):
+    length = 300_000
+    bam = _write_tiled_bam(tmp_path / "r.bam", _tiled_reads(length, skip=(120_000, 130_000)), length)
+    p = rd.ReadParams()
+    ((a, b),) = rd.uncrossed_stretches(bam, "ctg", 50_000, 250_000, p)
+    # fewer than three reads run through with 2 kb on each side
+    assert 114_000 <= a <= 118_000 and 132_000 <= b <= 136_000
+    assert rd.tiled_reads(bam, "ctg", 50_000, a - 1, p) >= p.min_spanning
+    assert rd.tiled_reads(bam, "ctg", b + 1, 250_000, p) >= p.min_spanning
+    assert rd.uncrossed_stretches(bam, "ctg", 150_000, 250_000, p) == []
+    # no reads at all: the whole stretch
+    assert rd.uncrossed_stretches(bam, "ctg", 122_000, 128_000, p) == [(122_000, 128_000)]
+
+
+def test_reads_beside_an_array_do_not_keep_the_join(tmp_path):
+    """Sister chains put the break beside a repeat array between the flanks:
+    reads run through the interval, but none is placed across the array."""
+    array = (120_000, 140_000)
+    jc, bam, keeps = _between_flanks(tmp_path, array, [idf.Break(170_500, 170_000, 171_000, "single")])
+    assert keeps                                    # judged on the interval alone
+    assert (jc.call, jc.action) == ("misjoin", "break")
+    assert "reads_uncrossed_flanks" in jc.flags and "reads_span" not in jc.flags
+    (b,) = jc.breaks
+    assert array[0] < b.pos < array[1]              # the break is in the array
+    assert b.lo < array[0] and b.hi == 171_000      # and its interval holds both
+    assert jc.sister_interval == (170_000, 171_000)
+    ev = idf.call_rows(jc)[0]["evidence"]
+    assert "break interval widened over it from 170,000-171,000" in ev
+    # the reads are there, at MAPQ 0: no evidence that the join is absent
+    jc.power = idf.break_power(bam, jc, None, [], [], idf.IdentifyParams(), "asm")
+    idf.apply_read_power(jc, True, idf.IdentifyParams())
+    assert (jc.action, jc.confidence) == ("break", "medium") and "reads_absent" not in jc.flags
+
+
+def test_reads_through_every_point_between_the_flanks_keep_the_join(tmp_path):
+    for skip in (None, (300_000, 320_000)):         # an array outside the flanks
+        jc, _, _ = _between_flanks(tmp_path, skip, [idf.Break(170_500, 170_000, 171_000, "single")])
+        assert (jc.action, jc.confidence) == ("keep", "high") and "reads_span" in jc.flags
+        assert not jc.uncrossed and [(b.lo, b.hi) for b in jc.breaks] == [(170_000, 171_000)]
+
+
+def test_repeat_segment_beside_an_array_becomes_one_break(tmp_path):
+    edges = [idf.Break(170_000, 170_000, 170_000, "shared_left_edge"),
+             idf.Break(173_000, 173_000, 173_000, "shared_right_edge")]
+    jc, _, keeps = _between_flanks(tmp_path, (120_000, 140_000), edges, "repeat_misjoin")
+    assert keeps and (jc.call, jc.action) == ("misjoin", "break")
+    assert [b.kind for b in jc.breaks] == ["single"] and jc.breaks[0].hi == 173_000
+
+
+def test_interval_is_not_widened_over_a_scaffold_gap(tmp_path):
+    jc, _, keeps = _between_flanks(tmp_path, (120_000, 140_000),
+                                   [idf.Break(170_500, 170_000, 171_000, "single")],
+                                   gaps=[(129_000, 129_100)])
+    # the wrong join can be at the gap or in the array around it
+    assert keeps and (jc.action, jc.confidence) == ("review", "low") and jc.beside_gap
+    assert "reads_uncrossed_flanks" in jc.flags and "reads_span" not in jc.flags
+    assert "scaffold_gap" not in jc.flags
+    assert "at a scaffold gap between the flanks or elsewhere there" in idf.call_rows(jc)[0]["evidence"]
+    assert [(b.pos, b.lo, b.hi) for b in jc.breaks] == [(170_500, 170_000, 171_000)]
+
+
+def _flank_call(tmp_path, reads, clipped=(), seq=None, gaps=(), hic=False, flags=(), **settings):
+    """The final call of a sister-contradicted junction (flanks at 100 and
+    200 kb, sister interval 178.0-178.5 kb) that reads would keep on that
+    interval: *reads* as ``_tiled_reads()`` gives them, and 20 kb reads
+    clipped at each position of *clipped* that go on elsewhere.  *hic*: Hi-C
+    contradicts the join; *settings*: ``IdentifyParams`` fields; a call with
+    *flags* is held for review by them."""
+    from dnadis.misjoin import hic as mh
+    pysam = pytest.importorskip("pysam")
+    length = 600_000
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"},
+              "SQ": [{"SN": "ctg", "LN": length}, {"SN": "other", "LN": length}]}
+    recs = [(s, n, k, q, None) for n, s, k, q in reads]
+    recs += [(x - 6_000 - i, f"c{i}", 20_000, 60, x) for i, x in enumerate(clipped)]
+    path = tmp_path / "r.bam"
+    with pysam.AlignmentFile(str(path), "wb", header=header) as out:
+        for s, n, k, q, x in sorted(recs, key=lambda r: r[:2]):
+            a = pysam.AlignedSegment()
+            a.query_name, a.query_sequence, a.reference_id = n, "A" * k, 0
+            a.reference_start, a.mapping_quality, a.cigartuples = s, q, [(0, k)]
+            if x is not None:
+                m = x - s
+                a.cigartuples = [(0, m), (4, k - m)]
+                a.set_tag("SA", f"other,1000,+,{m}S{k - m}M,60,0;")
+            out.write(a)
+    pysam.index(str(path))
+    bam = rd.open_alignments(path)
+    params, p = idf.IdentifyParams(**settings), rd.ReadParams()
+    jc = idf.decide("asm", _flank_junction(), _units(["contradicts"] * 4), params, [])
+    if flags:
+        jc.flags, jc.action, jc.confidence = list(flags), "review", "low"
+    jc.breaks, jc.core = [idf.Break(178_250, 178_000, 178_500, "single")], None
+    evs = idf._call_read_evidence(bam, jc, [], p, "asm", gaps)
+    assert idf._reads_would_keep(jc, evs, p)
+    idf.use_reads(bam, jc, evs, seq, [], gaps, [], p, params, "asm")
+    if idf._needs_power(jc, hic):
+        jc.power = idf.break_power(bam, jc, seq, gaps, [], params, "asm")
+    idf.mark_low_mapq_span(jc, params)
+    if hic:
+        _contradicting_hic(jc)
+        mh.apply_hic(jc, params.keep_scaffold_gaps)
+    idf.apply_read_power(jc, True, params)
+    return jc
+
+
+def _mapq_over(lo, hi, q, reads=None):
+    """*reads* (default: 20 kb reads every 1 kb) with MAPQ *q* over [lo, hi)."""
+    return [(n, s, k, q if s < hi and s + k > lo else m)
+            for n, s, k, m in reads or _tiled_reads(600_000)]
+
+
+@pytest.mark.parametrize("pos", [
+    99_000,         # just outside the flanks
+    128_000,        # where reads do not run through
+    163_000,        # where they do: a heterozygous site
+])
+def test_split_reads_do_not_confirm_a_widened_break(tmp_path, pos):
+    reads = _mapq_over(98_000, 135_000, 0)
+    jc = _flank_call(tmp_path, reads, clipped=[pos] * 20)
+    assert (jc.action, jc.confidence) == ("break", "medium") and "reads_split" not in jc.flags
+    assert 100_000 < jc.breaks[0].pos < 137_000
+
+
+def test_low_mapq_reads_through_a_widened_interval_hold_the_break(tmp_path):
+    jc = _flank_call(tmp_path, _mapq_over(120_000, 135_000, 5), clipped=[128_000] * 5)
+    assert jc.action == "review"
+    assert {"reads_uncrossed_flanks", "reads_span_low_mapq"} <= set(jc.flags)
+
+
+def test_missing_reads_do_not_confirm_a_widened_break(tmp_path):
+    jc = _flank_call(tmp_path, _tiled_reads(600_000, step=700, skip=(152_000, 155_000)))
+    assert (jc.action, jc.confidence) == ("break", "medium") and "reads_absent" in jc.flags
+
+
+def test_chance_dip_between_the_flanks_does_not_undo_a_keep(tmp_path):
+    # 15x of 15 kb reads at random places, seeds with a dip below three reads
+    dips = 0
+    for seed in range(40):
+        rng = random.Random(seed)
+        reads = [(f"r{i}", rng.randrange(585_000), 15_000, 60) for i in range(600)]
+        bam = _write_tiled_bam(tmp_path / f"{seed}.bam", reads, 600_000)
+        p = rd.ReadParams()
+        runs = rd.uncrossed_stretches(bam, "ctg", 100_000, 500_000, p)
+        for s, e in runs:
+            dips += 1
+            assert rd.stretch_chance(bam, "ctg", 600_000, s, e, 100_000, 500_000, p) > 0.05
+        bam.close()
+    assert dips >= 3
+    # reads missing over 30 kb at that depth are not chance
+    reads = [r for r in reads if r[1] + r[2] < 200_000 or r[1] > 230_000]
+    bam = _write_tiled_bam(tmp_path / "m.bam", reads, 600_000)
+    s, e = max(rd.uncrossed_stretches(bam, "ctg", 100_000, 500_000, p), key=lambda r: r[1] - r[0])
+    assert rd.stretch_chance(bam, "ctg", 600_000, s, e, 100_000, 500_000, p) < 1e-6
+
+
+@pytest.mark.parametrize("beside", [0.4, 0.05])
+def test_reads_that_place_badly_between_the_flanks_do_not_undo_a_keep(tmp_path, beside):
+    # 20x of 15 kb reads, 40% of those between the flanks at MAPQ 0 at random,
+    # and as many or few beside them: fewer run through any point than their
+    # depth says
+    p, dips, counted = rd.ReadParams(), 0, 0
+    for seed in range(20):
+        rng = random.Random(seed)
+        starts = [rng.randrange(585_000) for _ in range(800)]
+        reads = [(f"r{i}", x, 15_000,
+                  0 if rng.random() < (0.4 if 200_000 < x + 7_500 < 400_000 else beside) else 60)
+                 for i, x in enumerate(starts)]
+        bam = _write_tiled_bam(tmp_path / f"{seed}.bam", reads, 600_000)
+        chances = [rd.stretch_chance(bam, "ctg", 600_000, s, e, 200_000, 400_000, p)
+                   for s, e in rd.uncrossed_stretches(bam, "ctg", 200_000, 400_000, p)]
+        dips += bool(chances)
+        counted += any(c <= 0.05 for c in chances)
+        bam.close()
+    assert dips >= 5 and counted <= 1
+
+
+def test_reads_that_place_badly_between_near_flanks_do_not_undo_a_keep(tmp_path):
+    # 12.5x of 15 kb reads, half of those over a 10 kb hull at MAPQ 0 at
+    # random: too little of it is left outside a dip to show how reads place
+    p, lo, hi, dips, counted = rd.ReadParams(), 295_000, 305_000, 0, 0
+    for seed in range(40):
+        rng = random.Random(seed)
+        starts = [rng.randrange(585_000) for _ in range(500)]
+        reads = [(f"r{i}", x, 15_000,
+                  0 if rng.random() < (0.5 if lo - 5_000 < x + 7_500 < hi + 5_000 else 0.05) else 60)
+                 for i, x in enumerate(starts)]
+        bam = _write_tiled_bam(tmp_path / f"{seed}.bam", reads, 600_000)
+        chances = [rd.stretch_chance(bam, "ctg", 600_000, s, e, lo, hi, p)
+                   for s, e in rd.uncrossed_stretches(bam, "ctg", lo, hi, p)]
+        dips += bool(chances)
+        counted += any(c <= 0.05 for c in chances)
+        bam.close()
+    assert dips >= 10 and counted <= 1
+    # an array filling the hull, no read placed over it, is not chance
+    reads = _mapq_over(296_000, 304_000, 0)
+    bam = _write_tiled_bam(tmp_path / "array.bam", reads, 600_000)
+    (run,) = rd.uncrossed_stretches(bam, "ctg", lo, hi, p)
+    assert rd.stretch_chance(bam, "ctg", 600_000, *run, lo, hi, p) < 0.01
+
+
+@pytest.mark.parametrize("side", [(200_000, 320_000), (0, 98_000)])
+def test_uncrossed_array_beside_a_flank_where_reads_place_badly(tmp_path, side):
+    # reads place at MAPQ 0 along one flank: that is no lack of read depth
+    jc = _flank_call(tmp_path, _mapq_over(120_000, 135_000, 0, _mapq_over(*side, 0)))
+    assert (jc.action, jc.confidence) == ("break", "medium")
+    assert (116_001, 138_999) in jc.uncrossed and jc.sister_interval
+
+
+def test_split_reads_tell_a_wrong_join_from_a_dip_in_read_depth(tmp_path):
+    # 8x of 20 kb reads, those at 150 kb cut there; then two of them split
+    x = 150_000
+    reads = [(n, s, min(k, x - s) if s < x else k, q)
+             for n, s, k, q in _tiled_reads(600_000, step=2_500)]
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    bam = _write_tiled_bam(tmp_path / "a" / "x.bam", reads, 600_000)
+    p = rd.ReadParams()
+    (run,) = [r for r in rd.uncrossed_stretches(bam, "ctg", 100_000, 200_000, p) if r[0] <= x <= r[1]]
+    limit = idf.IdentifyParams().absence_max_p
+    assert rd.stretch_chance(bam, "ctg", 600_000, *run, 100_000, 200_000, p) > limit
+    jc = _flank_call(tmp_path / "a", reads)
+    assert (jc.action, jc.confidence) == ("keep", "high") and not jc.uncrossed
+    jc = _flank_call(tmp_path / "b", reads, clipped=[x] * p.cross_min_cut)
+    assert (jc.action, jc.confidence) == ("break", "medium") and jc.uncrossed == [run]
+
+
+def _cut_at_gap(reads, gap):
+    out = []
+    for n, s, k, q in reads:                    # reads end at the gap
+        if s < gap[0]:
+            k = min(k, gap[0] - s)
+        elif s < gap[1]:
+            s, k = gap[1], s + k - gap[1]
+        out.append((n, s, k, q))
+    return out
+
+
+@pytest.mark.parametrize("hic", [False, True])
+@pytest.mark.parametrize("flags", [(), ("nested_runs",)])
+def test_break_is_held_with_a_scaffold_gap_between_the_flanks(tmp_path, hic, flags):
+    gap, gap2, rep = (129_000, 129_100), (160_000, 160_100), (150_000, 164_000)
+    tiled = _tiled_reads(600_000)
+    cut = _cut_at_gap(tiled, gap)
+    # a wrong join through a repeat that another contig shares: reads of each
+    # side run to its far edge, and so through every point
+    shared = [r for n, s, k, q in tiled for r in (
+        [(n + "l", s, rep[1] - s, q), (n + "r", rep[0], s + k - rep[0], q)]
+        if s < rep[0] and s + k > rep[1] else [(n, s, k, q)])]
+    cases = {
+        "gap alone": (cut, [gap], []),
+        "gap in an array": (_cut_at_gap(_mapq_over(120_000, 140_000, 0), gap), [gap], []),
+        "gap and an array": (_mapq_over(150_000, 165_000, 0, cut), [gap], []),
+        "gap and a shared repeat": (_cut_at_gap(shared, gap), [gap], [rep[1]] * 6),
+        "two gaps": (_cut_at_gap(cut, gap2), [gap, gap2], []),
+    }
+    for name, (reads, gaps, clipped) in cases.items():
+        (tmp_path / name).mkdir()
+        jc = _flank_call(tmp_path / name, reads, clipped=clipped, gaps=gaps, hic=hic, flags=flags,
+                         break_scaffold_gaps=not hic)
+        assert (jc.call, jc.action, jc.confidence) == ("misjoin", "review", "low"), name
+        assert jc.beside_gap and jc.power == [] and "scaffold_gap" not in jc.flags, name
+        assert [(b.lo, b.hi) for b in jc.breaks] == [(178_000, 178_500)], name
+
+
+def test_scaffold_gap_just_outside_the_flanks_does_not_undo_a_keep(tmp_path):
+    gap = (98_500, 98_600)
+    reads = _cut_at_gap(_tiled_reads(600_000), gap)
+    jc = _flank_call(tmp_path, reads, gaps=[gap])
+    assert (jc.action, jc.confidence) == ("keep", "high") and not jc.uncrossed
+    # reads also missing over an array beside that gap
+    jc = _flank_call(tmp_path, _mapq_over(98_600, 135_000, 0, reads), gaps=[gap])
+    assert (jc.action, jc.confidence) == ("break", "medium") and jc.sister_interval
+
+
+def test_telomere_in_an_uncrossed_stretch_places_the_widened_break(tmp_path):
+    rng = random.Random(4)
+    array = "TTTAGGG" * 600
+    reads = _mapq_over(120_000, 135_000, 0)
+    seq = "".join(rng.choices("ACGT", k=600_000))
+    end = 122_000 + len(array)
+    jc = _flank_call(tmp_path, reads, seq=seq[:122_000] + array + seq[end:])
+    assert "interstitial_telomere" in jc.flags and jc.telomere[0] == "left"
+    assert abs(jc.breaks[0].pos - end) <= 10
+    # an array that reads run through is not where the join is wrong
+    jc = _flank_call(tmp_path, reads, seq=seq[:160_000] + array + seq[160_000 + len(array):])
+    assert jc.telomere is None and 120_000 < jc.breaks[0].pos < 135_000
+
+
+def test_unreadable_reads_between_the_flanks_leave_the_other_calls(monkeypatch, tmp_path, caplog):
+    def fail(*a, **k):
+        raise OSError("truncated file")
+    length = 400_000
+    root = tmp_path / "out"
+    _write_assembly(root, "tgt", {"chr1A_f1": _rand(length, random.Random(5))}, [
+        {"contig": "chr1A_f1", "original_name": "ctg", "classification": "chrom_assigned",
+         "assigned_subgenome": "A", "length": length, "reversed": "no"}], [
+        blk("ctg", "chr1A", "+", 0, 190_000, 0, 190_000, length=length),
+        blk("ctg", "chr2A", "+", 210_000, length, 210_000, length, length=length)])
+    _write_tiled_bam(tmp_path / "r.bam", _tiled_reads(length), length).close()
+
+    def call():
+        inputs = idf.IdentifyInputs(targets=sis.discover_assemblies(root), sisters={},
+                                    bams={"tgt": tmp_path / "r.bam"})
+        (jc,) = idf.identify(inputs, tmp_path / "work", idf.IdentifyParams(), threads=1,
+                             use_sisters=False)["tgt"]
+        return jc
+
+    assert call().action == "keep"
+    monkeypatch.setattr(rd, "uncrossed_stretches", fail)
+    with caplog.at_level("WARNING"):
+        jc = call()
+    assert (jc.call, jc.action) == ("reference_only", "review") and jc.reads == []
+    assert "reads between the flanks not read" in caplog.text
+
+
+def test_join_the_sisters_carry_is_not_tested_between_the_flanks(tmp_path):
+    jc = idf.decide("asm", _flank_junction(), _units(["carries"] * 2), idf.IdentifyParams(), [])
+    ev = rd.ReadEvidence(spanning=9)
+    assert not idf._reads_would_keep(jc, [ev] * len(jc.breaks), rd.ReadParams())
+
+
 def test_window_reads_and_crossable_width(tmp_path):
     p = rd.ReadParams()
     # contiguous: 20 kb reads every 1 kb run through 16 kb each, so 16 - w/1000 cross w

@@ -445,6 +445,100 @@ def tiled_reads(bam, contig: str, lo: int, hi: int, p: ReadParams) -> int:
     return _fewest(_through(bam, contig, lo, hi, p), lo, hi)
 
 
+def uncrossed_stretches(bam, contig: str, lo: int, hi: int, p: ReadParams) -> List[Tuple[int, int]]:
+    """Stretches (closed) of [lo, hi] at whose points fewer than
+    ``min_spanning`` reads run through (as ``tiled_reads()`` counts them)."""
+    events: Counter = Counter({lo: 0})
+    for a, b in _through(bam, contig, lo, hi, p):
+        a, b = max(a, lo), min(b, hi)
+        if a <= b:
+            events[a] += 1
+            events[b + 1] -= 1
+    out: List[Tuple[int, int]] = []
+    keys = sorted(k for k in events if k <= hi)
+    depth = 0
+    for k, nxt in zip(keys, keys[1:] + [hi + 1]):
+        depth += events[k]
+        if depth < p.min_spanning:
+            if out and out[-1][1] == k - 1:
+                out[-1] = (out[-1][0], nxt - 1)
+            else:
+                out.append((k, nxt - 1))
+    return out
+
+
+def _beside(
+    contig_len: int, lo: int, hi: int, p: ReadParams, keep_out: Sequence[Tuple[int, int]],
+) -> Tuple[List[Tuple[int, int]], bool]:
+    """The sequence beside [lo, hi] that shows how reads cover the contig:
+    ``cross_reach`` bp on each side, up to the nearest *keep_out* interval;
+    and whether these sides are at least half that long.  A shorter side is
+    given only without a longer one, and not under a tenth of it."""
+    left = max([0, lo - p.cross_reach] + [min(e, lo) for s, e in keep_out if s < lo])
+    right = min([contig_len, hi + p.cross_reach] + [max(s, hi) for s, e in keep_out if e > hi])
+    sides = [(a, b) for a, b in ((left, lo), (hi, right)) if b - a >= p.cross_reach / 10]
+    full = [(a, b) for a, b in sides if b - a >= p.cross_reach / 2]
+    return full or sides, bool(full)
+
+
+def stretch_chance(
+    bam, contig: str, contig_len: int, s: int, e: int, lo: int, hi: int, p: ReadParams,
+    gaps: Sequence[Tuple[int, int]] = (), keep_out: Sequence[Tuple[int, int]] = (),
+) -> Optional[float]:
+    """The chance that contiguous sequence [lo, hi] holds a stretch as long
+    as [s, e] that as few reads run through any part of (at most 1).
+
+    With n reads per bp running through l bp each, n * (e - s + l) of them
+    run through some part of the stretch on average, and the stretch can
+    begin at about 1 + n * (hi - lo - (e - s)) places.  Reads end at scaffold
+    gaps (*gaps*) and at the contig's ends, so beside one only the reads that
+    fit are expected.  n and l are measured beside [lo, hi] (``_beside()``,
+    clear of *gaps* and *keep_out*) at any MAPQ, and n is scaled by the share
+    of reads that place (MAPQ >= ``min_mapq``) in [lo, hi] outside the
+    stretch: where many place badly, in repeats, fewer run through any point.
+    Where that is under a tenth of ``cross_reach``, [lo, hi] is widened on
+    both sides until it is not.  The share counts as at least half of the
+    better side's, so that an array filling most of [lo, hi] does not pass
+    for chance.
+    Of two long sides the one that makes the stretch more likely counts, of
+    two short ones the other, as in ``crossable_width()``.  None without
+    either."""
+    seen = sum(1 for a, b in _through(bam, contig, s, e, p) if a <= e and b >= s)
+    left = max([0] + [y for x, y in gaps if y <= s]) + p.flank
+    right = min([contig_len] + [x for x, y in gaps if x >= e]) - p.flank
+    sides, full = _beside(contig_len, lo, hi, p, [*gaps, *keep_out])
+    any_mapq = replace(p, min_mapq=0)
+
+    def cover(q: ReadParams, *parts: Tuple[int, int]) -> int:
+        return sum(max(0, min(b, y) - max(a, x)) for x, y in parts
+                   for a, b in _through(bam, contig, x, y, q))
+
+    def share(*parts: Tuple[int, int]) -> float:
+        return min(1.0, cover(p, *parts) / max(1, cover(any_mapq, *parts)))
+
+    placed = max((share(side) for side in sides), default=0.0)
+    short = max(0, p.cross_reach // 10 - (s - lo + hi - e))
+    around = (max(0, lo - (short + 1) // 2), s), (e, min(contig_len, hi + (short + 1) // 2))
+    placed = max(share(*((x, y) for x, y in around if y > x)), placed / 2)
+    chances = []
+    for x, y in sides:
+        starts = sum(x <= a < y for a, _ in _through(bam, contig, x, y, any_mapq))
+        if not starts:
+            chances.append(1.0)
+            continue
+        run = cover(any_mapq, (x, y)) / starts
+        n = placed * starts / (y - x)
+        mean = n * max(0.0, min(e + run, right) - max(s - run, left) - run)
+        term = total = math.exp(-mean)
+        for i in range(1, seen + 1):
+            term *= mean / i
+            total += term
+        chances.append(min(1.0, (1 + n * max(0, hi - lo - (e - s))) * total))
+    if not chances:
+        return None
+    return max(chances) if full else min(chances)
+
+
 def _folds_back(aln, right: bool, p: ReadParams) -> bool:
     """Whether the read turns back at the alignment's *right* (else left) end
     on the reference: the next piece of the read aligns to the other strand
@@ -579,14 +673,11 @@ def crossable_width(
     width is taken: reads that stop at another wrong join make a short side
     look thin.  A side under a tenth of ``cross_reach`` is left out; None
     without either."""
-    left = max([0, lo - p.cross_reach] + [min(e, lo) for s, e in keep_out if s < lo])
-    right = min([contig_len, hi + p.cross_reach] + [max(s, hi) for s, e in keep_out if e > hi])
-    sides = [(a, b) for a, b in ((left, lo), (hi, right)) if b - a >= p.cross_reach / 10]
+    sides, full = _beside(contig_len, lo, hi, p, keep_out)
     if not sides:
         return None
-    full = [(a, b) for a, b in sides if b - a >= p.cross_reach / 2]
     widths = []
-    for a, b in full or sides:
+    for a, b in sides:
         runs = sorted(min(y, b) - max(x, a) for x, y in _through(bam, contig, a, b, p)
                       if min(y, b) > max(x, a))
         total = list(accumulate(runs, initial=0))

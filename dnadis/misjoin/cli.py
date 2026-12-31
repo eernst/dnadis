@@ -301,7 +301,9 @@ def add_identify_parameter_arguments(p, prefix: str = "", telomere_motif: bool =
                         "uninformative at a break")
     g.add_argument(o("absence-max-p"), dest=k("absence_max_p"), type=float, default=d.absence_max_p,
                    help="largest chance of no crossing read at a real join for which no "
-                        "crossing read makes a sister-supported break high")
+                        "crossing read makes a sister-supported break high, and of a stretch "
+                        "between the flanks that too few reads run through for it to stop reads "
+                        "keeping a join")
     g.add_argument(o("anchor-min-ratio"), dest=k("anchor_min_ratio"), type=float, default=d.anchor_min_ratio,
                    help="share of reads at MAPQ >= --min-mapq at a break's anchors, relative "
                         "to the control windows, below which reads are uninformative")
